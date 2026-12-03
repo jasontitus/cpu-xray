@@ -360,7 +360,7 @@ static int mid_compress_inner(CodecCtx *ctx, const unsigned char *src, int n) {
     while (ip + 8 < n) {
         unsigned int v = ((unsigned int)src[ip]) | ((unsigned int)src[ip + 1] << 8);
         unsigned int h = (v * 2654435761U) >> (32 - HASH_LOG);
-        unsigned int pos = ctx->hashTable[h];
+            unsigned int pos = ctx->hashTable[h];
         ctx->hashTable[h] = (unsigned int)ip;
         if (pos < (unsigned int)ip && src[pos] == src[ip]) {
             acc += (int)(ip - pos);
@@ -442,6 +442,54 @@ size_t copy_xor(const unsigned char *src, size_t n, unsigned char *dst, size_t c
             self.assertTrue(res.ok)
             self.assertTrue(res.parity_passed)
             self.assertTrue(res.byte_identical)
+
+
+    def test_mca_prefers_dominant_hash_loop_over_tiny_copy_subloop(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            c_file = Path(d) / "multi_loop.c"
+            c_file.write_text(
+                """
+#include <stdint.h>
+#include <stddef.h>
+
+int probe_and_copy(uint32_t *ht4, uint32_t *ht8, const uint8_t *src, uint8_t *dst, size_t n) {
+    size_t ip = 0, op = 0;
+    uint32_t acc = 0;
+    while (ip + 16 < n) {
+        uint32_t v4 = ((uint32_t)src[ip]) | ((uint32_t)src[ip+1] << 8) | ((uint32_t)src[ip+2] << 16) | ((uint32_t)src[ip+3] << 24);
+        uint32_t h4 = (v4 * 2654435761U) >> 18;
+        uint32_t p4 = ht4[h4];
+        ht4[h4] = (uint32_t)ip;
+        uint64_t v8 = (uint64_t)v4 | ((uint64_t)src[ip+4] << 32);
+        uint32_t h8 = (uint32_t)((v8 * 11400714785074694791ULL) >> 50);
+        uint32_t p8 = ht8[h8];
+        ht8[h8] = (uint32_t)ip;
+        acc ^= (p4 + p8);
+        if ((acc & 63) == 0 && op + 32 < n) {
+            /* Tiny copy sub-loop that must NOT hijack llvm-mca away from the main hash4/hash8 loop */
+            uint8_t *end = dst + op + 24;
+            uint8_t *d_ptr = dst + op;
+            const uint8_t *s_ptr = src + ip;
+            do {
+                for (int k = 0; k < 8; k++) d_ptr[k] = s_ptr[k];
+                d_ptr += 8;
+                s_ptr += 8;
+            } while (d_ptr < end);
+            op += 24;
+        }
+        ip += 1 + (acc & 3);
+    }
+    return (int)(acc + op);
+}
+""",
+                encoding="utf-8",
+            )
+            sprof = analyze_source_function(c_file, "probe_and_copy", cpu="m2_max")
+            if sprof.mca.available:
+                # Must pick the main ~15-35 insn hash4/hash8 loop (containing `mul`), NOT the 3-4 insn `do..while` copy subloop!
+                self.assertGreaterEqual(sprof.mca.loop_asm_insns, 10)
+                joined_preview = "\n".join(sprof.mca.loop_asm_preview).lower()
+                self.assertIn("mul", joined_preview)
 
 
 if __name__ == "__main__":

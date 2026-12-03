@@ -67,9 +67,15 @@ cpu-xray host-status --mem-probe --max-kb 65536
 cpu-xray discover --cwd ../lz4r -- ../lz4r/target/release/lz4r-bench spin ../lz4r/testdata/silesia/dickens 9 1 1
 
 #    Or profile / ABBA-test ANY C/C++ library API expression directly with zero boilerplate (`c-harness`):
+#    - Discover mode (profiles exact single-threaded API path + corpus):
 cpu-xray c-harness ../lz4/lib/lz4.c ../lz4/lib/lz4hc.c \
   --call 'LZ4_compress_HC((const char*)IN, (char*)OUT, (int)IN_LEN, (int)OUT_CAP, 1)' \
   --corpus ../lz4r/testdata/silesia/dickens
+#    - Compare mode (pass the COMPLETE comma-separated TU list needed to link the candidate in `--candidate-sources`):
+cpu-xray c-harness ../lz4/lib/lz4.c ../lz4/lib/lz4hc.c \
+  --candidate-sources ../lz4/lib/lz4.c,/tmp/cand_lz4hc.c \
+  --call 'LZ4_compress_HC((const char*)IN, (char*)OUT, (int)IN_LEN, (int)OUT_CAP, 1)' \
+  --corpus ../lz4r/testdata/silesia/dickens --rounds 3
 
 #    Or scan a source tree statically restricted to an entry API's reachable call graph (`--entry`):
 cpu-xray discover --source-dir ../lz4/lib --entry LZ4_compress_HC

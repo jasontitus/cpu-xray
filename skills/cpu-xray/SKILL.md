@@ -31,9 +31,16 @@ Do not run acceptance timings while heavy builds, tests, or background jobs infl
   ```
 - **If targeting a specific C/C++ library API without a dedicated CLI benchmark**, use `c-harness` (zero boilerplate C files needed!):
   ```bash
+  # Discover hotspots on exact API call:
   ./scripts/cpu-xray c-harness ../lz4/lib/lz4.c ../lz4/lib/lz4hc.c \
     --call 'LZ4_compress_HC((const char*)IN, (char*)OUT, (int)IN_LEN, (int)OUT_CAP, 1)' \
     --corpus <corpus_file> --seconds 1
+
+  # Compare baseline vs candidate (NOTE: `--candidate-sources` takes the FULL comma-separated TU list needed to link, not a diff):
+  ./scripts/cpu-xray c-harness ../lz4/lib/lz4.c ../lz4/lib/lz4hc.c \
+    --candidate-sources ../lz4/lib/lz4.c,/tmp/cand_lz4hc.c \
+    --call 'LZ4_compress_HC((const char*)IN, (char*)OUT, (int)IN_LEN, (int)OUT_CAP, 1)' \
+    --corpus <corpus_file> --rounds 5
   ```
 - **If scanning statically before running**, ALWAYS pass `--entry <api_fn>` so unreachable paths (e.g. decompression when optimizing compression) are pruned:
   ```bash

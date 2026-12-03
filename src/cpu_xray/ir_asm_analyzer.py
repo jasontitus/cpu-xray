@@ -17,6 +17,7 @@ Computes:
 """
 from __future__ import annotations
 
+import collections
 from dataclasses import asdict, dataclass, field
 import hashlib
 import os
@@ -783,60 +784,163 @@ def disassemble_binary_symbol(binary_path: str | Path, target_fn: str) -> tuple[
     return matched, asm_lines, isa
 
 
+_ASM_BB_LABEL_RE = re.compile(r"^(LBB\w+|\.LBB\w+):\s*(?:[;#@](.*))?$")
+_ASM_BB_COMMENT_RE = re.compile(r"^[;#]\s*%bb\.(\d+):\s*(?:[;#](.*))?$")
+_ASM_LOOP_HDR_REF_RE = re.compile(r"Header=BB(\d+_\d+)")
+_ASM_THIS_HDR_RE = re.compile(r"=>This (?:Inner )?Loop Header:\s*Depth=(\d+)")
+
+
+def _sanitize_mca_insns(raw_insns: list[str]) -> list[str]:
+    out: list[str] = []
+    for ln in raw_insns:
+        op = ln.split()[0].lower()
+        if op in ("b", "jmp", "ret", "retq") or op.startswith(("b.", "cbz", "cbnz", "tbz", "tbnz", "bl", "call", "j")):
+            continue
+        out.append("\t" + ln)
+    return out
+
+
+def _score_asm_loop_cluster(insns: list[str]) -> float:
+    """Rank assembly loop clusters by algorithmic weight so main hash/parser/SIMD loops beat 3-insn `wildCopy8` loops."""
+    n = len(insns)
+    if n == 0:
+        return 0.0
+    bonus = 0.0
+    for ins in insns:
+        low = ins.lower()
+        op = low.split()[0]
+        if op.startswith(("mul", "imull", "imulq", "eor", "xor", "lsr", "shrq", "shrl", "rbit", "clz", "ctz", "tzcnt")):
+            bonus += 3.0
+        elif op.startswith(("ld1", "st1", "ldp", "stp", "vmov", "vp", "pxor", "pcmpeq", "cmeq", "tbl", "zip")):
+            bonus += 2.5
+    # Trivial <= 5-instruction memcpy/memset sub-loops stay low-priority whenever a real outer/main loop exists
+    scale = 0.25 if n <= 5 else 1.0
+    return (float(n) + bonus) * scale
+
+
 def _extract_innermost_asm_loop(asm_lines: list[str]) -> list[str]:
-    """Find the tightest backward-branch basic-block loop in `asm_lines` for `llvm-mca`."""
-    label_positions: dict[str, int] = {}
-    cleaned: list[str] = []
+    """Extract the steady-state hot-cycle trace of the dominant loop in `asm_lines` for `llvm-mca`."""
+    bbs: list[dict[str, Any]] = []
+    bb_map: dict[str, int] = {}
+    cur_bb: dict[str, Any] | None = None
+    synth_idx = 0
+    br_target_re = re.compile(r"\b(LBB\w+|\.LBB\w+)\b")
+
     for raw in asm_lines:
         s = raw.strip()
-        if not s or s.startswith((";", "//", "#", ".loc", ".cfi_", ".p2align", ".align", ".file", ".data_region")):
+        if not s or s.startswith((".loc", ".cfi_", ".p2align", ".align", ".file", ".data_region", ".loh", "Ltmp", "Lloh", "Lfunc")):
             continue
-        cleaned.append(s)
-        lm = _ASM_LABEL_DEF_RE.match(s)
-        if lm:
-            label_positions[lm.group(1)] = len(cleaned) - 1
 
-    best_span: tuple[int, int] | None = None
-    br_target_re = re.compile(r"\b(LBB\w+|\.LBB\w+)\b")
-    for idx, s in enumerate(cleaned):
-        if _ASM_LABEL_DEF_RE.match(s):
+        m_lbl = _ASM_BB_LABEL_RE.match(s)
+        m_cmt = _ASM_BB_COMMENT_RE.match(s)
+        if m_lbl or m_cmt:
+            if m_lbl:
+                bname, cmt = m_lbl.group(1), (m_lbl.group(2) or "")
+            else:
+                synth_idx += 1
+                bname, cmt = f"__ft_bb_{m_cmt.group(1)}_{synth_idx}", (m_cmt.group(2) or "")
+            cur_bb = {"name": bname, "cmt": cmt, "insns": [], "br_targets": [], "uncond": False}
+            bbs.append(cur_bb)
+            bb_map[bname] = len(bbs) - 1
             continue
-        for tgt in br_target_re.findall(s):
-            if tgt in label_positions and label_positions[tgt] < idx:
-                start = label_positions[tgt]
-                span_len = idx - start
-                if 2 <= span_len <= 320:
-                    if best_span is None or span_len < (best_span[1] - best_span[0]):
-                        best_span = (start, idx)
 
-    if best_span is not None:
-        s_i, e_i = best_span
-        # Exclude label and final backward branch jump if pure unconditional/loop latch?
-        # Keeping conditional branch without label target issues in mca: replace unknown jump label with local `1b` or omit label if mca prefers straight loop body
-        body = [
-            ln for ln in cleaned[s_i + 1 : e_i + 1]
-            if not _ASM_LABEL_DEF_RE.match(ln) and not ln.startswith(("bl ", "callq ", "call "))
-        ]
-        # Strip trailing branch target label operand only if it references an external block not in snippet
-        sanitized: list[str] = []
-        for ln in body:
-            op = ln.split()[0].lower()
-            if op.startswith(("b.", "cbz", "cbnz", "tbz", "tbnz", "j")) or op in ("b", "jmp"):
-                continue
-            sanitized.append("\t" + ln)
-        if sanitized:
-            return sanitized
+        if _ASM_LABEL_DEF_RE.match(s) or s.startswith((";", "//", "#")):
+            continue
 
-    # Fallback: main straight-line instruction body (excluding prologue/epilogue calls/ret)
-    fallback: list[str] = []
-    for ln in cleaned:
-        if _ASM_LABEL_DEF_RE.match(ln):
+        ins_clean = re.sub(r"(?:;.*|//.*|\s+#\s+.*)$", "", s).strip()
+        if not ins_clean:
             continue
-        op = ln.split()[0].lower()
-        if op in ("ret", "retq") or op.startswith(("b.", "cbz", "cbnz", "tbz", "tbnz", "bl", "call", "j")):
-            continue
-        fallback.append("\t" + ln)
-    return fallback[:80]
+
+        if cur_bb is None:
+            cur_bb = {"name": "__entry", "cmt": "", "insns": [], "br_targets": [], "uncond": False}
+            bbs.append(cur_bb)
+            bb_map["__entry"] = 0
+
+        cur_bb["insns"].append(ins_clean)
+        op = ins_clean.split()[0].lower()
+        for tgt in br_target_re.findall(ins_clean):
+            cur_bb["br_targets"].append(tgt)
+        if op in ("b", "jmp", "ret", "retq"):
+            cur_bb["uncond"] = True
+
+    if bbs:
+        succs: dict[str, list[str]] = {b["name"]: [] for b in bbs}
+        loop_clusters: dict[str, set[str]] = collections.defaultdict(set)
+
+        for idx, b in enumerate(bbs):
+            bname = b["name"]
+            for tgt in b["br_targets"]:
+                if tgt in bb_map and tgt not in succs[bname]:
+                    succs[bname].append(tgt)
+            if not b["uncond"] and idx + 1 < len(bbs):
+                nxt_name = bbs[idx + 1]["name"]
+                if nxt_name not in succs[bname]:
+                    succs[bname].append(nxt_name)
+
+            hm = _ASM_LOOP_HDR_REF_RE.search(b["cmt"])
+            if hm:
+                hid = hm.group(1)
+                for cand_h in (f"LBB{hid}", f".LBB{hid}"):
+                    if cand_h in bb_map:
+                        loop_clusters[cand_h].add(bname)
+                        loop_clusters[cand_h].add(cand_h)
+                        break
+            elif _ASM_THIS_HDR_RE.search(b["cmt"]):
+                loop_clusters[bname].add(bname)
+
+        # Fallback to exact CFG Dominator natural loops on ASM blocks if MachineLoopInfo comments weren't emitted
+        if not loop_clusters:
+            _, _, _, dom_loops = _compute_natural_loops([b["name"] for b in bbs], succs)
+            for h_name, _, lset in dom_loops:
+                loop_clusters[h_name] |= lset
+
+        if loop_clusters:
+            ranked_headers = sorted(
+                loop_clusters.items(),
+                key=lambda kv: _score_asm_loop_cluster([ins for bn in kv[1] for ins in bbs[bb_map[bn]]["insns"]]),
+                reverse=True,
+            )
+            for best_hdr, cluster_nodes in ranked_headers:
+                # BFS simple cycles `best_hdr -> ... -> best_hdr` within `cluster_nodes`
+                q: collections.deque[list[str]] = collections.deque([[best_hdr]])
+                cycles: list[list[str]] = []
+                visited_states = 0
+                while q and len(cycles) < 10 and visited_states < 400:
+                    visited_states += 1
+                    path = q.popleft()
+                    u = path[-1]
+                    for v in succs.get(u, []):
+                        if v == best_hdr:
+                            cycles.append(path)
+                        elif v in cluster_nodes and v not in path and len(path) < 14:
+                            q.append(path + [v])
+
+                best_cycle_insns: list[str] = []
+                best_cycle_score = -1.0
+                for cyc in cycles:
+                    raw_c = [ins for bn in cyc for ins in bbs[bb_map[bn]]["insns"]]
+                    san_c = _sanitize_mca_insns(raw_c)
+                    if 2 <= len(san_c) <= 140:
+                        sc = _score_asm_loop_cluster([x.strip() for x in san_c])
+                        # Prefer realistic steady-state hot path (8..64 insns) over bloated slow-path detours
+                        if 8 <= len(san_c) <= 64:
+                            sc *= 1.35
+                        if sc > best_cycle_score:
+                            best_cycle_score = sc
+                            best_cycle_insns = san_c
+                if best_cycle_insns:
+                    return best_cycle_insns
+
+                # Single-header / non-cyclic fallback over header + immediate cluster blocks
+                cluster_ordered = [b["name"] for b in bbs if b["name"] in cluster_nodes]
+                raw_all = [ins for bn in cluster_ordered for ins in bbs[bb_map[bn]]["insns"]]
+                san_all = _sanitize_mca_insns(raw_all)[:96]
+                if san_all:
+                    return san_all
+
+    # Fallback: straight-line instruction body (excluding prologue/epilogue calls/ret)
+    all_raw = [ins for b in bbs for ins in b["insns"]]
+    return _sanitize_mca_insns(all_raw)[:80]
 
 
 def run_llvm_mca_on_loop(loop_insns: list[str], cpu: CPUProfile, *, iterations: int = 50) -> MCALoopSimulation:
