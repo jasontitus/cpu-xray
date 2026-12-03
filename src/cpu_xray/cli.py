@@ -9,6 +9,11 @@ import sys
 from typing import Any
 
 from . import __version__
+from .autotuner import (
+    build_llm_optimization_prompt,
+    evaluate_and_sweep_llm_response,
+    splice_candidate_into_file_text,
+)
 from .cost_model import (
     evaluate_cpu_cost,
     render_compact_turn2_digest,
@@ -223,6 +228,61 @@ def cmd_abba(args: argparse.Namespace) -> int:
     return 0 if res.ok else 2
 
 
+def cmd_prompt(args: argparse.Namespace) -> int:
+    cpus = [c.strip() for c in args.cpus.split(",") if c.strip()]
+    prompt = build_llm_optimization_prompt(
+        args.source,
+        args.function,
+        target_cpus=cpus,
+        working_set_kb=args.working_set_kb,
+        family=args.family,
+        include_full_dossier=not args.lean,
+    )
+    print(prompt)
+    return 0
+
+
+def cmd_autotune(args: argparse.Namespace) -> int:
+    raw_resp = sys.stdin.read() if args.response == "-" else Path(args.response).read_text(encoding="utf-8")
+    cpus = [c.strip() for c in args.cpus.split(",") if c.strip()]
+    report = evaluate_and_sweep_llm_response(
+        raw_resp,
+        source_path=args.source,
+        function_name=args.function,
+        target_cpus=cpus,
+        working_set_kb=args.working_set_kb,
+        family=args.family,
+        baseline_standalone_file=args.baseline_file or None,
+        diff_abi=args.abi,
+        project_root=args.project_root or None,
+        test_cmd=args.test_cmd or None,
+        build_cmd=args.build_cmd or None,
+        baseline_bench_cmd=args.base_bench or None,
+        candidate_bench_cmd=args.cand_bench or None,
+        abba_rounds=args.rounds,
+    )
+
+    applied_to: str | None = None
+    if args.apply_winner and report.parity_passed and report.winning_code:
+        allow_apply = True
+        if report.abba_result is not None and report.abba_result.verdict != "VERIFIED_FASTER":
+            allow_apply = False
+        if allow_apply:
+            src = Path(args.source).resolve()
+            chunk = extract_optimization_chunk(src.parent if src.is_file() else src, args.function)
+            orig_txt = Path(chunk.file_path).read_text(encoding="utf-8")
+            Path(chunk.file_path).write_text(
+                splice_candidate_into_file_text(orig_txt, chunk.start_line, chunk.end_line, report.winning_code),
+                encoding="utf-8",
+            )
+            applied_to = chunk.file_path
+
+    out = report.to_dict()
+    out["applied_to_file"] = applied_to
+    print(json.dumps(out, indent=2))
+    return 0 if (report.compiling_variants_count > 0 and report.parity_passed) else 2
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="cpu-xray",
@@ -292,6 +352,33 @@ def build_parser() -> argparse.ArgumentParser:
     pab.add_argument("--base-label", default="baseline")
     pab.add_argument("--cand-label", default="candidate")
     pab.set_defaults(func=cmd_abba)
+
+    ppr = sub.add_parser("prompt", help="Emit complete Turn-1 LLM optimization prompt (dossier + chunk + `tuning` output contract)")
+    ppr.add_argument("source", help="Source file or crate directory")
+    ppr.add_argument("--function", required=True, help="Target function name or `file.rs:line`")
+    ppr.add_argument("--cpus", default="m2_max,intel_kabylake", help="Comma-separated target CPU IDs")
+    ppr.add_argument("--working-set-kb", type=float, default=None, help="Override hot working-set size in KiB")
+    ppr.add_argument("--family", default="", help="Algorithmic family hint")
+    ppr.add_argument("--lean", action="store_true", help="Emit lean Turn-1 guardrails + chunk without full IR/MCA dossier")
+    ppr.set_defaults(func=cmd_prompt)
+
+    pat = sub.add_parser("autotune", help="Parse LLM response (`rust`/`c` + `tuning` JSON), compile-gate, verify parity, and ABBA-sweep")
+    pat.add_argument("source", help="Source file or crate directory")
+    pat.add_argument("--function", required=True, help="Target function name")
+    pat.add_argument("--response", required=True, help="Path to file containing LLM markdown response (or `-` for stdin)")
+    pat.add_argument("--cpus", default="m2_max,intel_kabylake", help="Comma-separated target CPU IDs")
+    pat.add_argument("--working-set-kb", type=float, default=None, help="Override hot working-set size in KiB")
+    pat.add_argument("--family", default="")
+    pat.add_argument("--baseline-file", default="", help="Optional standalone baseline `.rs`/`.c` file for 7-regime canary diff-fuzzing")
+    pat.add_argument("--abi", choices=["byte_transform", "byte_reduce"], default="byte_transform")
+    pat.add_argument("--project-root", default="", help="Project root for `--test-cmd` / `--build-cmd`")
+    pat.add_argument("--test-cmd", default="", help="Optional test command (e.g. `cargo test -p lz4r-core --quiet`)")
+    pat.add_argument("--build-cmd", default="", help="Optional release build command before ABBA")
+    pat.add_argument("--base-bench", default="", help="Frozen baseline benchmark command for ABBA")
+    pat.add_argument("--cand-bench", default="", help="Rebuilt candidate benchmark command for ABBA")
+    pat.add_argument("--rounds", type=int, default=2, help="ABBA rounds per passing specialization")
+    pat.add_argument("--apply-winner", action="store_true", help="Write winning specialization back to target source file if verified")
+    pat.set_defaults(func=cmd_autotune)
 
     return p
 

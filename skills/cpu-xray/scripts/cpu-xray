@@ -1,0 +1,12 @@
+#!/bin/sh
+# Self-contained launcher for `cpu-xray` (resolves symlinks from `~/.agents/skills/cpu-xray`).
+set -e
+REPO_ROOT="$(/usr/bin/python3 -c 'import os, pathlib, sys; print(pathlib.Path(os.path.realpath(sys.argv[1])).parents[3])' "$0")"
+if [ -d "$REPO_ROOT/src/cpu_xray" ]; then
+    PYTHONPATH="$REPO_ROOT/src${PYTHONPATH:+:$PYTHONPATH}" exec /usr/bin/python3 -m cpu_xray.cli "$@"
+fi
+if command -v cpu-xray >/dev/null 2>&1; then
+    exec cpu-xray "$@"
+fi
+echo "Error: could not locate cpu_xray package from $0" >&2
+exit 1

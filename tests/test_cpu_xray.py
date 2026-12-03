@@ -5,6 +5,12 @@ from pathlib import Path
 import tempfile
 import unittest
 
+from cpu_xray.autotuner import (
+    apply_const_overrides,
+    build_llm_optimization_prompt,
+    evaluate_and_sweep_llm_response,
+    parse_llm_optimization_response,
+)
 from cpu_xray.cost_model import (
     evaluate_cpu_cost,
     render_compact_turn2_digest,
@@ -238,6 +244,81 @@ pub fn xor_transform(inp: &[u8], out: &mut [u8]) -> usize {
         sample = exec_with_counters(["/usr/bin/true"], label="true_probe")
         self.assertEqual(sample.exit_code, 0)
         self.assertGreater(sample.wall_ms, 0.0)
+
+    def test_autotuner_prompt_parser_compile_gate_and_sweep(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            td = Path(d)
+            (td / "lib.rs").write_text("#![forbid(unsafe_code)]\npub mod kern;\n", encoding="utf-8")
+            base_rs = td / "kern.rs"
+            base_rs.write_text(
+                """
+pub fn scale_xor(inp: &[u8], out: &mut [u8]) -> usize {
+    for i in 0..inp.len() {
+        out[i] = inp[i].wrapping_mul(5) ^ 0x3C;
+    }
+    inp.len()
+}
+""",
+                encoding="utf-8",
+            )
+            prompt = build_llm_optimization_prompt(td, "scale_xor", target_cpus=["m2_max", "intel_kabylake"])
+            self.assertIn("CPU X-RAY OUTPUT CONTRACT", prompt)
+            self.assertIn("```tuning", prompt)
+
+            mock_llm_reply = """
+<think>Let's vectorize with a tunable tile constant and include one broken specialization to test compile-gating.</think>
+Here is the tiled safe-Rust implementation:
+
+```rust
+const XRAY_TILE: usize = 32;
+
+pub fn scale_xor(inp: &[u8], out: &mut [u8]) -> usize {
+    let n = inp.len();
+    let head = (n / XRAY_TILE) * XRAY_TILE;
+    for (dst, src) in out[..head].chunks_exact_mut(XRAY_TILE).zip(inp[..head].chunks_exact(XRAY_TILE)) {
+        let mut buf = [0u8; XRAY_TILE];
+        for j in 0..XRAY_TILE {
+            buf[j] = src[j].wrapping_mul(5) ^ 0x3C;
+        }
+        dst.copy_from_slice(&buf);
+    }
+    for i in head..n {
+        out[i] = inp[i].wrapping_mul(5) ^ 0x3C;
+    }
+    n
+}
+```
+
+```tuning
+[
+  {"label": "tile16", "defines": {"XRAY_TILE": 16}},
+  {"label": "tile64", "defines": {"XRAY_TILE": 64}},
+  {"label": "broken_zero", "defines": {"XRAY_TILE": -4}}
+]
+```
+"""
+            parsed = parse_llm_optimization_response(mock_llm_reply)
+            self.assertTrue(parsed.ok)
+            self.assertNotIn("<think>", parsed.rationale)
+            self.assertEqual(len(parsed.tuning_specs), 3)
+            overridden = apply_const_overrides(parsed.code, {"XRAY_TILE": 64}, lang="rust")
+            self.assertIn("const XRAY_TILE: usize = 64;", overridden)
+
+            sweep = evaluate_and_sweep_llm_response(
+                mock_llm_reply,
+                source_path=td,
+                function_name="scale_xor",
+                target_cpus=["m2_max", "intel_kabylake"],
+                baseline_standalone_file=base_rs,
+                diff_abi="byte_transform",
+                abba_rounds=1,
+            )
+            self.assertTrue(sweep.ok)
+            # `default` (32), `tile16`, `tile64` compile; `broken_zero` (-4 in `usize`) is filtered by compile-gate!
+            self.assertEqual(sweep.parsed_variants_count, 4)
+            self.assertEqual(sweep.compiling_variants_count, 3)
+            self.assertTrue(sweep.parity_passed)
+            self.assertIn("TURN-2 FORENSICS", sweep.turn2_prompt)
 
 
 if __name__ == "__main__":

@@ -33,6 +33,11 @@ Unlike GPU kernels (which are already isolated `kernel void` shaders with explic
   - Runs a prefetcher-defeating **Sattolo single-cycle pointer-chase ladder** (`16 KiB` -> `96 MiB`) measuring both `ns/load` and hardware `cycles/load`, an `MLP=1` vs. `MLP=8` parallel-chain MSHR probe, streaming read GB/s, and palindromic **ABBA** comparisons.
 - **`diff_tester.py` — Canary-Guarded 7-Regime Differential Micro-Fuzzer:**
   - Verifies candidate Rust or C functions against a baseline on `empty_0b`, `tiny_1b`, `subvec_15b`, `aligned_64b`, `odd_prime_79b`, `rle_overlap_257b`, and `mixed_text_and_noise_521b` with `0xDE`/`0xEF` pre/post guard canaries and `0xA5` poison output buffers (`<250 ms`), pinpointing `CANARY_OOB_OVERWRITE`, `EMPTY_OR_SUB_VECTOR_BUG`, `ODD_TAIL_MASK_BUG`, and `OVERLAP_RLE_CORRUPTION`.
+- **`autotuner.py` & `benchmarks/run_llm_optimize.py` — Headless LLM Output Parser, Crate Splicer & Specialization Sweeper:**
+  - Emits Turn-1 optimization prompts (`cpu-xray prompt`) instructing an LLM to return a `rust`/`c` replacement block + a ```` ```tuning [...] ``` ```` JSON array of compile-time `const`/`#define` tuples.
+  - Parses LLM replies (`<think>`-tolerant), statically compile-gates & ranks all specializations across target CPUs via `rustc`/`clang` + `llvm-mca`, runs canary parity or full-crate `--test-cmd` + palindromic ABBA (`cpu-xray autotune`), and generates Turn-2 surgical feedback.
+- **`skills/cpu-xray/SKILL.md` — Installable Coding-Agent Skill:**
+  - Plug-and-play agent runbook + [5-Regime Playbook](skills/cpu-xray/references/REGIME_PLAYBOOK.md) + zero-install `./scripts/cpu-xray` wrapper for Antigravity, Claude Code, and Codex (`ln -sfn $(pwd)/skills/cpu-xray ~/.agents/skills/cpu-xray`).
 
 ---
 
@@ -42,6 +47,9 @@ Requires macOS or Linux with Clang (`/usr/bin/clang`) and Python 3.9+. Optional 
 
 ```bash
 pip install -e .
+
+# Optional: install the global coding-agent skill (works across any repo without pip install)
+ln -sfn "$(pwd)/skills/cpu-xray" ~/.agents/skills/cpu-xray
 
 # Run the self-contained unit + live integration test suite (<4s)
 PYTHONPATH=src python3 -m unittest discover -s tests -p "test_*.py" -v
@@ -77,6 +85,15 @@ cpu-xray diff-test --baseline ref.rs --candidate cand.rs --function xor_transfor
 
 # 7. Palindromic ABBA hardware-counter comparison between any two binaries/commands
 cpu-xray abba --rounds 3 --base "./bin_v1 bench" --cand "./bin_v2 bench"
+
+# 8. Headless LLM Prompt + Autotune Sweep (`rust`/`c` block + `tuning` JSON specializations)
+cpu-xray prompt ../lz4r/crates/lz4r-core/src --function interleave8 --cpus m2_max,intel_kabylake > turn1_prompt.txt
+cpu-xray autotune ../lz4r/crates/lz4r-core/src --function interleave8 --response llm_reply.md \
+  --project-root ../lz4r --test-cmd "cargo test -p lz4r-core --quiet"
+
+# 9. Full 2-Turn OpenAI/DeepInfra/Local-API Optimization Loop
+python3 benchmarks/run_llm_optimize.py ../lz4r/crates/lz4r-core/src --function interleave8 \
+  --model deepseek-ai/DeepSeek-V4.1-Flash-1017 --project-root ../lz4r --test-cmd "cargo test -p lz4r-core --quiet"
 ```
 
 ---
