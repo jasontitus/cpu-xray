@@ -14,6 +14,7 @@ from .autotuner import (
     evaluate_and_sweep_llm_response,
     splice_candidate_into_file_text,
 )
+from .c_harness import run_c_api_harness
 from .cost_model import (
     evaluate_cpu_cost,
     render_compact_turn2_digest,
@@ -59,7 +60,7 @@ def cmd_discover(args: argparse.Namespace) -> int:
             include_system=args.include_system,
         )
     elif args.source_dir:
-        rep = discover_static_candidates(args.source_dir, top_k=args.top)
+        rep = discover_static_candidates(args.source_dir, top_k=args.top, entry_fn=args.entry or None)
     else:
         print("Error: provide `-- <cmd> [args...]`, `--trace <file.trace>`, or `--source-dir <dir>`.", file=sys.stderr)
         return 2
@@ -71,6 +72,8 @@ def cmd_discover(args: argparse.Namespace) -> int:
     lines = [
         f"=== CPU X-RAY OUTER-LAYER HOTSPOT DISCOVERY (mode={rep.mode}, total={rep.total_weight} {rep.weight_unit}) ==="
     ]
+    for w in rep.warnings:
+        lines.append(f"WARNING: {w}")
     if rep.exec_counters:
         ec = rep.exec_counters
         lines.append(
@@ -283,6 +286,25 @@ def cmd_autotune(args: argparse.Namespace) -> int:
     return 0 if (report.compiling_variants_count > 0 and report.parity_passed) else 2
 
 
+def cmd_c_harness(args: argparse.Namespace) -> int:
+    hdrs = [h.strip() for h in args.headers.split(",") if h.strip()] if args.headers else []
+    incs = [d.strip() for d in args.include_dirs.split(",") if d.strip()] if args.include_dirs else []
+    cands = [c.strip() for c in args.candidate_sources.split(",") if c.strip()] if args.candidate_sources else None
+    res = run_c_api_harness(
+        args.sources,
+        call_expr=args.call,
+        headers=hdrs,
+        include_dirs=incs,
+        corpus_path=args.corpus or None,
+        candidate_sources=cands,
+        verify_call_expr=args.verify_call or None,
+        sample_seconds=args.seconds,
+        abba_rounds=args.rounds,
+    )
+    print(json.dumps(res.to_dict(), indent=2))
+    return 0 if res.ok and (res.parity_passed is not False) else 2
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="cpu-xray",
@@ -298,6 +320,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     pdisc = sub.add_parser("discover", help="Outer Layer Step 1: Discover hot functions & Amdahl leverage from live command, `.trace`, or source tree")
     pdisc.add_argument("--source-dir", default="", help="Source directory for static candidate scan")
+    pdisc.add_argument("--entry", default="", help="Optional entry API function name to restrict `--source-dir` static scan to reachable call graph")
     pdisc.add_argument("--trace", default="", help="Path to Instruments `.trace` bundle")
     pdisc.add_argument("--table", default="auto", help="Instruments schema (`auto`, `cpu-profile`, `time-profile`, `CountingModeSamples`)")
     pdisc.add_argument("--cwd", default=None, help="Working directory for live target command")
@@ -379,6 +402,21 @@ def build_parser() -> argparse.ArgumentParser:
     pat.add_argument("--rounds", type=int, default=2, help="ABBA rounds per passing specialization")
     pat.add_argument("--apply-winner", action="store_true", help="Write winning specialization back to target source file if verified")
     pat.set_defaults(func=cmd_autotune)
+
+    pch = sub.add_parser(
+        "c-harness",
+        help="Zero-boilerplate C/C++ library call profiler, canary/roundtrip parity verifier & ABBA timer",
+    )
+    pch.add_argument("sources", nargs="+", help="Baseline `.c`/`.cpp` implementation files (e.g. `../lz4/lib/lz4.c ../lz4/lib/lz4hc.c`)")
+    pch.add_argument("--call", required=True, help="C call expression over `(IN, IN_LEN, OUT, OUT_CAP)`, e.g. `LZ4_compress_HC((const char*)IN, (char*)OUT, (int)IN_LEN, (int)OUT_CAP, 1)`")
+    pch.add_argument("--headers", default="", help="Comma-separated header names (auto-inferred from `.c` stems if omitted)")
+    pch.add_argument("--include-dirs", default="", help="Comma-separated `-I` directories")
+    pch.add_argument("--corpus", default="", help="Optional corpus file path (up to 16 MiB)")
+    pch.add_argument("--candidate-sources", default="", help="Comma-separated candidate `.c`/`.cpp` files to compare against baseline")
+    pch.add_argument("--verify-call", default="", help="Optional roundtrip verification expression over `(OUT, RET, VERIFY_BUF, IN_LEN)`")
+    pch.add_argument("--seconds", type=int, default=1, help="Live sampling duration in discover mode")
+    pch.add_argument("--rounds", type=int, default=3, help="Palindromic ABBA rounds in compare mode")
+    pch.set_defaults(func=cmd_c_harness)
 
     return p
 

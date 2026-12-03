@@ -104,6 +104,7 @@ class StaticCodeProfile:
     loop_select_branchless_ops: int = 0
     loop_bounds_check_edges: int = 0
     loop_calls: int = 0
+    loop_dependent_gather_loads: int = 0
     has_loop_carried_load_chain: bool = False
     has_loop_carried_cursor_chain: bool = False
 
@@ -159,21 +160,47 @@ def _find_cargo_deps_dirs(entry_rs: Path) -> list[Path]:
     return out
 
 
+def _instrument_c_target_for_retention(src_text: str, target_fn: str) -> str:
+    """Ensure a `static` or `FORCE_INLINE` C/C++ target function is emitted intact at `-O3` without preventing its callees from inlining."""
+    if not target_fn or not re.match(r"^[A-Za-z_]\w*$", target_fn):
+        return src_text
+    # Match top-level definition of `target_fn(...) {` (not `;` prototype!)
+    pat = re.compile(
+        rf"(^[ \t]*)(?P<quals>(?:(?:static|inline|__inline__|__forceinline|LZ4_FORCE_INLINE|MEM_FORCE_INLINE|FORCE_INLINE)\s+)*)"
+        rf"(?P<ret>[A-Za-z_][\w \t\*]*?\s+)(?P<fn>{re.escape(target_fn)})\b(?P<params>\s*\([^;{{}}]*\)\s*\{{)",
+        flags=re.MULTILINE,
+    )
+
+    def _repl(m: re.Match[str]) -> str:
+        indent = m.group(1)
+        quals = m.group("quals") or ""
+        keep_static = "static " if "static" in quals else ""
+        ret = m.group("ret")
+        # Strip inline/force-inline macros on the target function itself while keeping its body at -O3
+        ret_clean = re.sub(r"\b(inline|__inline__|__forceinline|LZ4_FORCE_INLINE|MEM_FORCE_INLINE|FORCE_INLINE)\b", "", ret)
+        return f"{indent}{keep_static}__attribute__((used, noinline)) {ret_clean}{m.group('fn')}{m.group('params')}"
+
+    modified, count = pat.subn(_repl, src_text, count=1)
+    return modified if count > 0 else src_text
+
+
 def compile_source_to_ir_and_asm(
     source_path: str | Path,
     *,
     cpu: CPUProfile | str | None = None,
     extra_defines: dict[str, Any] | None = None,
+    retain_symbol: str | None = None,
 ) -> tuple[str, str, list[str], str]:
     """Compile `.rs`, `.c`, or `.cpp` to `(llvm_ir_text, asm_text, compiler_remarks, backend_tag)`."""
     src = Path(source_path).resolve()
     prof = resolve_cpu_profile(cpu) if not isinstance(cpu, CPUProfile) else cpu
     defs = dict(extra_defines or {})
 
-    # Cache key includes source mtime/hash + target CPU + defines
+    # Cache key includes source mtime/hash + target CPU + defines + retained symbol
     h = hashlib.sha256()
-    h.update(b"cpu_xray_ir_v1\0")
+    h.update(b"cpu_xray_ir_v2\0")
     h.update(prof.cpu_id.encode("utf-8"))
+    h.update((retain_symbol or "").encode("utf-8"))
     h.update(str(sorted(defs.items())).encode("utf-8"))
 
     if src.suffix == ".rs":
@@ -269,6 +296,8 @@ def compile_source_to_ir_and_asm(
         base_flags = [
             "-O3",
             "-gline-tables-only",
+            "-I",
+            str(src.parent),
             "-Rpass=loop-vectorize",
             "-Rpass-missed=loop-vectorize",
             "-Rpass-analysis=loop-vectorize",
@@ -284,10 +313,18 @@ def compile_source_to_ir_and_asm(
         def_flags = [f"-D{k}={v}" for k, v in defs.items()]
 
         with tempfile.TemporaryDirectory() as tmpd:
+            compile_input = src
+            if retain_symbol:
+                orig_c = src.read_text(encoding="utf-8", errors="ignore")
+                inst_c = _instrument_c_target_for_retention(orig_c, retain_symbol)
+                if inst_c != orig_c:
+                    compile_input = Path(tmpd) / src.name
+                    compile_input.write_text(inst_c, encoding="utf-8")
+
             ll_out = Path(tmpd) / "out.ll"
             s_out = Path(tmpd) / "out.s"
             p_ir = subprocess.run(
-                [clang, *base_flags, *cross_flags, *def_flags, "-S", "-emit-llvm", str(src), "-o", str(ll_out)],
+                [clang, *base_flags, *cross_flags, *def_flags, "-S", "-emit-llvm", str(compile_input), "-o", str(ll_out)],
                 capture_output=True,
                 text=True,
                 timeout=30,
@@ -296,7 +333,7 @@ def compile_source_to_ir_and_asm(
             active_target_flags = cross_flags if used_cross else []
             if not used_cross:
                 p_ir = subprocess.run(
-                    [clang, *base_flags, *def_flags, "-S", "-emit-llvm", str(src), "-o", str(ll_out)],
+                    [clang, *base_flags, *def_flags, "-S", "-emit-llvm", str(compile_input), "-o", str(ll_out)],
                     capture_output=True,
                     text=True,
                     timeout=30,
@@ -304,7 +341,7 @@ def compile_source_to_ir_and_asm(
                 if p_ir.returncode != 0:
                     raise RuntimeError(f"clang IR compile failed: {p_ir.stderr[-600:]}")
             p_asm = subprocess.run(
-                [clang, *base_flags, *active_target_flags, *def_flags, "-S", str(src), "-o", str(s_out)],
+                [clang, *base_flags, *active_target_flags, *def_flags, "-S", str(compile_input), "-o", str(s_out)],
                 capture_output=True,
                 text=True,
                 timeout=30,
@@ -619,6 +656,24 @@ def analyze_ir_function(ir_txt: str, target_fn: str, *, file_stem_hint: str = ""
                     if ssa_rhs.get(reg, "").startswith("add "):
                         has_cursor_chain = True
 
+    # Detect 2-stage dependent gather loads (`pos = table[h]` -> `val = window[pos]` within the loop)
+    all_loop_load_vars: set[str] = {lhs for lhs, rhs in ssa_rhs.items() if rhs.startswith("load ")}
+    tainted_by_load: set[str] = set(all_loop_load_vars)
+    addr_ops = ("getelementptr", "zext ", "sext ", "add ", "sub ", "shl ", "lshr ", "and ", "or ", "inttoptr ")
+    for _pass in range(4):
+        for lhs, rhs in ssa_rhs.items():
+            if lhs not in all_loop_load_vars and rhs.startswith(addr_ops):
+                if set(reg_re.findall(rhs)) & tainted_by_load:
+                    tainted_by_load.add(lhs)
+    dep_gather_loads = 0
+    for lhs in all_loop_load_vars:
+        rhs = ssa_rhs[lhs]
+        used_regs = set(reg_re.findall(rhs)) - {lhs}
+        if used_regs & (tainted_by_load - all_loop_load_vars):
+            dep_gather_loads += 1
+        elif used_regs & all_loop_load_vars:
+            dep_gather_loads += 1
+
     return {
         "found": True,
         "matched_symbol": matched,
@@ -639,6 +694,7 @@ def analyze_ir_function(ir_txt: str, target_fn: str, *, file_stem_hint: str = ""
         "loop_select_branchless_ops": select_ops,
         "loop_bounds_check_edges": bounds_edges,
         "loop_calls": loop_calls,
+        "loop_dependent_gather_loads": dep_gather_loads,
         "has_loop_carried_load_chain": has_load_chain,
         "has_loop_carried_cursor_chain": has_cursor_chain,
     }
@@ -871,7 +927,12 @@ def analyze_source_function(
     """Compile `source_path` and build a full `StaticCodeProfile` (IR CFG + remarks + ASM + `llvm-mca`)."""
     src = Path(source_path).resolve()
     prof = resolve_cpu_profile(cpu) if not isinstance(cpu, CPUProfile) else cpu
-    ir_txt, asm_txt, remarks, backend = compile_source_to_ir_and_asm(src, cpu=prof, extra_defines=extra_defines)
+    ir_txt, asm_txt, remarks, backend = compile_source_to_ir_and_asm(
+        src,
+        cpu=prof,
+        extra_defines=extra_defines,
+        retain_symbol=function_name,
+    )
 
     ir_info = analyze_ir_function(ir_txt, function_name, file_stem_hint=src.stem)
     asm_funcs = _extract_asm_functions(asm_txt)
@@ -904,8 +965,8 @@ def analyze_source_function(
         vec_ok = [r for r in remarks if "vectorized loop" in r][:2]
 
     loop_body = _extract_innermost_asm_loop(asm_lines)
-    # Run llvm-mca only when ASM ISA matches requested CPU ISA
-    asm_isa = "aarch64" if "aarch64" in backend else ("x86_64" if "x86_64" in backend else resolve_cpu_profile("local").isa)
+    # Run llvm-mca: Clang cross-target produces matching ISA ASM directly!
+    asm_isa = "x86_64" if "x86_64" in backend else ("aarch64" if "aarch64" in backend else resolve_cpu_profile("local").isa)
     mca_cpu = prof if prof.isa == asm_isa else resolve_cpu_profile("local")
     mca_res = run_llvm_mca_on_loop(loop_body, mca_cpu)
 
@@ -932,6 +993,7 @@ def analyze_source_function(
         loop_select_branchless_ops=int(ir_info.get("loop_select_branchless_ops", 0)),
         loop_bounds_check_edges=int(ir_info.get("loop_bounds_check_edges", 0)),
         loop_calls=int(ir_info.get("loop_calls", 0)),
+        loop_dependent_gather_loads=int(ir_info.get("loop_dependent_gather_loads", 0)),
         has_loop_carried_load_chain=bool(ir_info.get("has_loop_carried_load_chain", False)),
         has_loop_carried_cursor_chain=bool(ir_info.get("has_loop_carried_cursor_chain", False)),
         asm_total_insns=asm_total,

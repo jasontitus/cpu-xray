@@ -66,8 +66,13 @@ cpu-xray host-status --mem-probe --max-kb 65536
 # 2. Outer Layer Step 1: Profile a live workload (PMU IPC + P-core % + DWARF lines + Amdahl leverage)
 cpu-xray discover --cwd ../lz4r -- ../lz4r/target/release/lz4r-bench spin ../lz4r/testdata/silesia/dickens 9 1 1
 
-#    Or scan a source tree statically with zero binary execution:
-cpu-xray discover --source-dir ../lz4r/crates/lz4r-core/src
+#    Or profile / ABBA-test ANY C/C++ library API expression directly with zero boilerplate (`c-harness`):
+cpu-xray c-harness ../lz4/lib/lz4.c ../lz4/lib/lz4hc.c \
+  --call 'LZ4_compress_HC((const char*)IN, (char*)OUT, (int)IN_LEN, (int)OUT_CAP, 1)' \
+  --corpus ../lz4r/testdata/silesia/dickens
+
+#    Or scan a source tree statically restricted to an entry API's reachable call graph (`--entry`):
+cpu-xray discover --source-dir ../lz4/lib --entry LZ4_compress_HC
 
 # 3. Outer Layer Step 2: Extract a self-contained optimization chunk (unwraps thin dispatchers automatically)
 cpu-xray extract-chunk ../lz4r/crates/lz4r-core/src --function decode_mapped_input

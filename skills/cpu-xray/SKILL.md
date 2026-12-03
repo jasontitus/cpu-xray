@@ -23,13 +23,22 @@ Verify `quiet_for_timing: true` and inspect actual L1D -> L2 -> SLC/L3 -> DRAM p
 ```
 Do not run acceptance timings while heavy builds, tests, or background jobs inflate `loadavg_1m`.
 
-### Step 2: Outer Layer — Discover Amdahl Hotspots
-Build the target project's release benchmark binary (with debug line tables if possible) and rank functions by hardware PMU telemetry (`cycles`, `instructions`, `IPC`, `P-core %`) and Amdahl's-law leverage:
-```bash
-./scripts/cpu-xray discover --cwd <repo_dir> -- <bench_binary> <args...>
-```
-- If no runnable benchmark exists yet, scan statically: `./scripts/cpu-xray discover --source-dir <src_dir>`.
-- If an Instruments `.trace` exists: `./scripts/cpu-xray discover --trace <path.trace>`.
+### Step 2: Outer Layer — Discover Amdahl Hotspots (Match the Real Workload!)
+**CRITICAL:** A profile is only as truthful as the workload command you hand it (e.g. `lz4 -b1` runs multithreaded frame compression, NOT `LZ4_compress_HC(..., 1)`).
+- **If a matching benchmark binary/flag exists**, run live PMU + 1 ms DWARF stack sampling (`atos -i` automatically unwinds `-O3` inlined `static` C and Rust LTO frames):
+  ```bash
+  ./scripts/cpu-xray discover --cwd <repo_dir> -- <bench_binary> <args...>
+  ```
+- **If targeting a specific C/C++ library API without a dedicated CLI benchmark**, use `c-harness` (zero boilerplate C files needed!):
+  ```bash
+  ./scripts/cpu-xray c-harness ../lz4/lib/lz4.c ../lz4/lib/lz4hc.c \
+    --call 'LZ4_compress_HC((const char*)IN, (char*)OUT, (int)IN_LEN, (int)OUT_CAP, 1)' \
+    --corpus <corpus_file> --seconds 1
+  ```
+- **If scanning statically before running**, ALWAYS pass `--entry <api_fn>` so unreachable paths (e.g. decompression when optimizing compression) are pruned:
+  ```bash
+  ./scripts/cpu-xray discover --source-dir <src_dir> --entry <entry_api_fn>
+  ```
 - Pick functions where `amdahl_speedup_if_2_0x >= 1.05x` (`>= 10%` share). Ignore `< 3%` functions.
 
 ### Step 3: Freeze Baseline & Generate Synthesis Dossier

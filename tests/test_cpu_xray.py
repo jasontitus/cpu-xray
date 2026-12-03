@@ -11,6 +11,7 @@ from cpu_xray.autotuner import (
     evaluate_and_sweep_llm_response,
     parse_llm_optimization_response,
 )
+from cpu_xray.c_harness import run_c_api_harness
 from cpu_xray.cost_model import (
     evaluate_cpu_cost,
     render_compact_turn2_digest,
@@ -24,7 +25,7 @@ from cpu_xray.hotspot import (
     extract_optimization_chunk,
     parse_macos_sample_output,
 )
-from cpu_xray.ir_asm_analyzer import analyze_source_function
+from cpu_xray.ir_asm_analyzer import StaticCodeProfile, analyze_source_function
 from cpu_xray.profiler import exec_with_counters, query_host_status
 
 
@@ -319,6 +320,128 @@ pub fn scale_xor(inp: &[u8], out: &mut [u8]) -> usize {
             self.assertEqual(sweep.compiling_variants_count, 3)
             self.assertTrue(sweep.parity_passed)
             self.assertIn("TURN-2 FORENSICS", sweep.turn2_prompt)
+
+    def test_c_static_fn_retention_define_footprints_and_entry_filter(self) -> None:
+        # 1. Verify unresolved 0-block symbol NEVER lies with SIMD_OR_MEMORY_BANDWIDTH_BOUND
+        empty_prof = StaticCodeProfile(function_name="missing_fn", matched_symbol="missing_fn", compile_backend="clang", isa="aarch64")
+        est_empty = evaluate_cpu_cost(empty_prof, "m2_max")
+        self.assertEqual(est_empty.primary_regime, "UNRESOLVED_OR_INLINED_SYMBOL")
+
+        with tempfile.TemporaryDirectory() as d:
+            td = Path(d)
+            (td / "codec.h").write_text(
+                """
+#ifdef __cplusplus
+extern "C" {
+#endif
+#define HASH_LOG 15
+#define HASH_SIZE (1 << HASH_LOG)
+#define WIN_SIZE (1 << 16)
+typedef struct CodecCtx CodecCtx;
+struct CodecCtx {
+    unsigned int hashTable[HASH_SIZE];
+    unsigned short chainTable[WIN_SIZE];
+};
+int public_compress(CodecCtx *ctx, const unsigned char *src, int n);
+int unrelated_decompress(const unsigned char *src, unsigned char *dst, int n);
+#ifdef __cplusplus
+}
+#endif
+""",
+                encoding="utf-8",
+            )
+            c_file = td / "codec.c"
+            c_file.write_text(
+                """
+#include "codec.h"
+static int mid_compress_inner(CodecCtx *ctx, const unsigned char *src, int n) {
+    int acc = 0;
+    int ip = 0;
+    while (ip + 8 < n) {
+        unsigned int v = ((unsigned int)src[ip]) | ((unsigned int)src[ip + 1] << 8);
+        unsigned int h = (v * 2654435761U) >> (32 - HASH_LOG);
+        unsigned int pos = ctx->hashTable[h];
+        ctx->hashTable[h] = (unsigned int)ip;
+        if (pos < (unsigned int)ip && src[pos] == src[ip]) {
+            acc += (int)(ip - pos);
+            ip += 4;
+        } else {
+            ip += 1;
+        }
+    }
+    return acc;
+}
+int public_compress(CodecCtx *ctx, const unsigned char *src, int n) {
+    return mid_compress_inner(ctx, src, n);
+}
+int unrelated_decompress(const unsigned char *src, unsigned char *dst, int n) {
+    for (int i = 0; i < n; i++) {
+        for (int j = 0; j < 4 && i + j < n; j++) dst[i] ^= src[i + j];
+    }
+    return n;
+}
+""",
+                encoding="utf-8",
+            )
+            # `--entry public_compress` must exclude `unrelated_decompress`!
+            rep_filtered = discover_static_candidates(td, entry_fn="public_compress")
+            names = [h.bare_name for h in rep_filtered.hotspots]
+            self.assertIn("mid_compress_inner", names)
+            self.assertNotIn("unrelated_decompress", names)
+
+            # Chunk extraction must evaluate `CodecCtx` inside `extern "C" {` = 32768*4 + 65536*2 = 262,144 B (256 KiB)
+            chunk = extract_optimization_chunk(td, "mid_compress_inner")
+            self.assertEqual(chunk.table_footprints.get("CodecCtx"), 262144)
+
+            # `analyze_source_function` must retain `static int mid_compress_inner` and detect dependent gather + L2 spill!
+            sprof = analyze_source_function(c_file, "mid_compress_inner", cpu="m2_max")
+            self.assertGreater(sprof.num_basic_blocks, 4)
+            self.assertGreater(sprof.num_loops, 0)
+            self.assertGreater(sprof.loop_dependent_gather_loads, 0)
+            est = evaluate_cpu_cost(sprof, "m2_max", working_set_kb=256.0)
+            self.assertEqual(est.primary_regime, "CACHE_OR_DRAM_LATENCY_BOUND")
+
+    def test_sample_ellipsis_offsets_and_c_api_harness(self) -> None:
+        ellipsis_sample = """
+Call graph:
+    500 Thread_1   DispatchQueue_1: com.apple.main-thread  (serial)
+      500 main  (in exe) + 140  [0x100a8053c]  drv.c:11
+        500 LZ4_compress_HC  (in exe) + 208  [0x100a8d0a8]  lz4hc.c:1637
+          500 LZ4HC_compress_generic_internal  (in exe) + 29844,29348,...  [0x100a95b04,0x100a95914,...]  lz4hc.c:1490
+
+Total number in stack (recursive counted multiple, when >=5):
+"""
+        rep = parse_macos_sample_output(ellipsis_sample)
+        self.assertEqual(rep.hotspots[0].bare_name, "LZ4HC_compress_generic_internal")
+        self.assertAlmostEqual(rep.hotspots[0].exclusive_pct, 100.0)
+
+        with tempfile.TemporaryDirectory() as d:
+            td = Path(d)
+            (td / "myapi.h").write_text("size_t copy_xor(const unsigned char *src, size_t n, unsigned char *dst, size_t cap, int key);\n", encoding="utf-8")
+            c1 = td / "myapi.c"
+            c2 = td / "myapi_fast.c"
+            c1.write_text(
+                """
+#include <stddef.h>
+#include "myapi.h"
+size_t copy_xor(const unsigned char *src, size_t n, unsigned char *dst, size_t cap, int key) {
+    if (n > cap) return 0;
+    for (size_t i = 0; i < n; i++) dst[i] = src[i] ^ (unsigned char)key;
+    return n;
+}
+""",
+                encoding="utf-8",
+            )
+            c2.write_text(c1.read_text(encoding="utf-8"), encoding="utf-8")
+            res = run_c_api_harness(
+                [c1],
+                candidate_sources=[c2],
+                call_expr="copy_xor(IN, IN_LEN, OUT, OUT_CAP, 0x5A)",
+                abba_rounds=1,
+            )
+            self.assertTrue(res.ok)
+            self.assertTrue(res.parity_passed)
+            self.assertTrue(res.byte_identical)
 
 
 if __name__ == "__main__":

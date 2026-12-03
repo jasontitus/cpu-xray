@@ -33,7 +33,7 @@ from .profiler import ExecSample, exec_with_counters
 
 _SAMPLE_NODE_RE = re.compile(
     r"^(?P<prefix>[\s+!:|]*?)(?P<count>\d+)\s+(?P<sym>.+?)\s+\(in\s+(?P<bin>[^)]+)\)"
-    r"(?:\s+\+\s+(?P<offsets>[\d,]+))?"
+    r"(?:\s+\+\s+(?P<offsets>[\d,.xXa-fA-F]+))?"
     r"(?:\s+\[(?P<addrs>[^\]]+)\])?"
     r"(?:\s+(?P<loc>\S+:\d+))?\s*$"
 )
@@ -60,11 +60,13 @@ _RUST_CONST_RE = re.compile(
     r"^[ \t]*(?:pub(?:\([^)]*\))?\s+)?const\s+(?P<name>[A-Z][A-Z0-9_]*)\s*:\s*(?P<ty>[^=]+?)\s*=\s*(?P<val>[^;]+);",
     re.MULTILINE,
 )
-_C_FN_RE = re.compile(
-    r"^(?P<indent>[ \t]*)(?:static\s+|inline\s+|__inline__\s+|__attribute__\s*\(\([^)]*\)\)\s+|extern\s+)*"
-    r"[A-Za-z_][\w\s\*]+?\b(?P<name>[A-Za-z_]\w*)\s*\([^;{}]*\)\s*\{",
+_C_DEFINE_RE = re.compile(
+    r"^[ \t]*#[ \t]*define[ \t]+(?P<name>[A-Z_][A-Z0-9_]*)[ \t]+(?P<val>[^\r\n/\\]+)",
     re.MULTILINE,
 )
+_C_CONTROL_KEYWORDS = {
+    "if", "else", "for", "while", "switch", "do", "return", "sizeof", "alignof", "typeof", "__typeof__", "catch",
+}
 
 _RUST_KEYWORDS = {
     "if", "else", "for", "while", "loop", "match", "return", "let", "mut", "pub", "fn", "struct",
@@ -194,8 +196,16 @@ def _compute_amdahl(share_0_to_1: float) -> tuple[float, float, float]:
     return round(s15, 3), round(s20, 3), round(min(20.0, smax), 3)
 
 
-def parse_macos_sample_output(sample_txt: str, *, include_system: bool = False, top_k: int = 12) -> HotspotReport:
-    """Parse `/usr/bin/sample` call-graph text into exact exclusive/inclusive hotspots + DWARF locations."""
+def parse_macos_sample_output(
+    sample_txt: str,
+    *,
+    include_system: bool = False,
+    top_k: int = 12,
+    binary_path: str | Path | None = None,
+) -> HotspotReport:
+    """Parse `/usr/bin/sample` call-graph text into exact exclusive/inclusive hotspots + `atos -i` inlined DWARF frames."""
+    load_addr_m = re.search(r"^Load Address:\s+(0x[0-9a-fA-F]+)", sample_txt, flags=re.MULTILINE)
+    load_addr = load_addr_m.group(1) if load_addr_m else None
     cg_idx = sample_txt.find("Call graph:")
     end_idx = sample_txt.find("Total number in stack")
     if end_idx < 0:
@@ -208,6 +218,8 @@ def parse_macos_sample_output(sample_txt: str, *, include_system: bool = False, 
         if not m:
             continue
         depth = len(m.group("prefix") or "")
+        raw_addrs = (m.group("addrs") or "").strip()
+        first_hex_addr = next((a for a in raw_addrs.split(",") if a.strip().startswith("0x")), "")
         nodes.append(
             {
                 "depth": depth,
@@ -215,6 +227,7 @@ def parse_macos_sample_output(sample_txt: str, *, include_system: bool = False, 
                 "sym": m.group("sym").strip(),
                 "bin": m.group("bin").strip(),
                 "offsets": (m.group("offsets") or "").strip(),
+                "first_addr": first_hex_addr.strip(),
                 "loc": (m.group("loc") or "").strip(),
                 "children_sum": 0.0,
                 "parent_idx": -1,
@@ -230,6 +243,59 @@ def parse_macos_sample_output(sample_txt: str, *, include_system: bool = False, 
             node["parent_idx"] = p_idx
             nodes[p_idx]["children_sum"] += node["count"]
         stack.append(idx)
+
+    # Resolve inlined DWARF leaf functions (`static` C / Rust LTO) on leaf nodes using `/usr/bin/atos -i` when binary_path is known
+    atos_bin = "/usr/bin/atos"
+    if binary_path and load_addr and Path(binary_path).is_file() and Path(atos_bin).is_file():
+        target_bname = Path(binary_path).name
+        leaf_addrs = sorted(
+            {
+                n["first_addr"]
+                for n in nodes
+                if (n["count"] - n["children_sum"]) > 0 and n["bin"] == target_bname and n["first_addr"]
+            }
+        )
+        if leaf_addrs:
+            try:
+                ap = subprocess.run(
+                    [atos_bin, "-i", "-o", str(binary_path), "-l", load_addr, *leaf_addrs],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                if ap.returncode == 0:
+                    # `atos -i` separates multiple address results by blank lines, or prints inline stack per address
+                    # Query individually if <= 8 addresses for unambiguous mapping
+                    addr_to_inline: dict[str, tuple[str, str, str | None]] = {}
+                    for addr in leaf_addrs[:8]:
+                        sp_a = subprocess.run(
+                            [atos_bin, "-i", "-o", str(binary_path), "-l", load_addr, addr],
+                            capture_output=True,
+                            text=True,
+                            timeout=3,
+                        )
+                        inl_lines = [ln.strip() for ln in sp_a.stdout.splitlines() if ln.strip()]
+                        if inl_lines:
+                            # Top line is innermost inlined frame: `LZ4MID_compress (in exe) (lz4hc.c:793)`
+                            im = re.match(r"^(?P<fn>.+?)\s+\(in\s+[^)]+\)(?:\s+\((?P<loc>[^)]+:\d+)\))?", inl_lines[0])
+                            caller_inl = None
+                            if len(inl_lines) >= 2:
+                                cm = re.match(r"^(?P<fn>.+?)\s+\(in\s+[^)]+\)", inl_lines[1])
+                                if cm:
+                                    caller_inl = cm.group("fn").strip()
+                            if im:
+                                addr_to_inline[addr] = (im.group("fn").strip(), im.group("loc") or "", caller_inl)
+                    for n in nodes:
+                        if (n["count"] - n["children_sum"]) > 0 and n["first_addr"] in addr_to_inline:
+                            inl_fn, inl_loc, inl_caller = addr_to_inline[n["first_addr"]]
+                            if inl_fn and not inl_fn.startswith("0x"):
+                                n["sym"] = inl_fn
+                                if inl_loc:
+                                    n["loc"] = inl_loc
+                                if inl_caller:
+                                    n["inlined_into"] = inl_caller
+            except Exception:
+                pass
 
     excl = collections.Counter()
     incl = collections.Counter()
@@ -266,7 +332,7 @@ def parse_macos_sample_output(sample_txt: str, *, include_system: bool = False, 
             if node["offsets"]:
                 sym_off[sym][f"+{node['offsets']}"] += self_w
             p_idx = node["parent_idx"]
-            caller_sym = nodes[p_idx]["sym"] if p_idx >= 0 else "(root)"
+            caller_sym = node.get("inlined_into") or (nodes[p_idx]["sym"] if p_idx >= 0 else "(root)")
             caller_pair[sym][caller_sym] += self_w
 
     total_excl = sum(excl.values())
@@ -531,7 +597,15 @@ def discover_hotspots_live(
         except subprocess.TimeoutExpired:
             proc.terminate()
 
-    rep = parse_macos_sample_output(sp.stdout, include_system=include_system, top_k=top_k)
+    cand_bin = Path(argv[0])
+    if cwd is not None and not cand_bin.is_absolute():
+        cand_bin = Path(cwd) / cand_bin
+    rep = parse_macos_sample_output(
+        sp.stdout,
+        include_system=include_system,
+        top_k=top_k,
+        binary_path=cand_bin if cand_bin.is_file() else None,
+    )
     rep.exec_counters = hw_sample
     rep.warnings.extend(warnings)
     return rep
@@ -601,11 +675,18 @@ class SourceItem:
 
 def _eval_simple_int_const(expr: str, known_consts: dict[str, int]) -> int | None:
     cleaned = expr.strip()
+    # Strip trailing C block comments `/* ... */`
+    cleaned = re.sub(r"/\*.*?\*/", "", cleaned).strip()
+    # Handle common C size macros (`32 KB`, `4 MB`, `1 GB`)
+    cleaned = re.sub(r"\b(\d+)\s*KB\b", r"(\1 * 1024)", cleaned)
+    cleaned = re.sub(r"\b(\d+)\s*MB\b", r"(\1 * 1048576)", cleaned)
     for k, v in known_consts.items():
-        cleaned = re.sub(rf"\b{re.escape(k)}\b", str(v), cleaned)
+        if k in cleaned:
+            cleaned = re.sub(rf"\b{re.escape(k)}\b", str(v), cleaned)
     cleaned = re.sub(r"(?<=[0-9a-fA-F])_(?=[0-9a-fA-F])", "", cleaned)
+    cleaned = re.sub(r"\b(0x[0-9a-fA-F]+|\d+)[uUlL]+\b", r"\1", cleaned)
     cleaned = re.sub(r"(?:usize|u8|u16|u32|u64|i32|i64)\b", "", cleaned).strip()
-    if re.fullmatch(r"[0-9xXa-fA-F+\-*/()<> \t&|^~]+", cleaned):
+    if cleaned and re.fullmatch(r"[0-9xXa-fA-F+\-*/()<> \t&|^~]+", cleaned):
         try:
             val = eval(cleaned, {"__builtins__": {}}, {})
             return int(val) if isinstance(val, (int, float)) else None
@@ -626,26 +707,227 @@ def _score_function_intensity(body: str) -> float:
     return round(loops * 12.0 + min(40, idx_ops) * 1.4 + min(30, bit_ops) * 1.2 + min(25, branches) * 0.8, 1)
 
 
+def _estimate_c_struct_table_bytes(struct_body: str, known_consts: dict[str, int]) -> int | None:
+    """Estimate fixed array field bytes inside a C/C++ struct (e.g. `LZ4_u32 hashTable[LZ4HC_HASHTABLESIZE];`)."""
+    elem_map = {
+        "uint8_t": 1, "int8_t": 1, "char": 1, "unsigned char": 1, "BYTE": 1, "LZ4_byte": 1, "u8": 1,
+        "uint16_t": 2, "int16_t": 2, "short": 2, "unsigned short": 2, "U16": 2, "LZ4_u16": 2, "u16": 2,
+        "uint32_t": 4, "int32_t": 4, "int": 4, "unsigned": 4, "unsigned int": 4, "U32": 4, "LZ4_u32": 4, "u32": 4, "float": 4,
+        "uint64_t": 8, "int64_t": 8, "size_t": 8, "U64": 8, "LZ4_u64": 8, "u64": 8, "double": 8,
+    }
+    total = 0
+    for m in re.finditer(r"([A-Za-z_][\w \t]*?)\s+([A-Za-z_]\w*)\s*\[\s*([^\]]+)\s*\]\s*;", struct_body):
+        raw_ty = " ".join(m.group(1).replace("const", "").split()).strip()
+        eb = elem_map.get(raw_ty)
+        if eb is None:
+            last_tok = raw_ty.split()[-1] if raw_ty else ""
+            eb = elem_map.get(last_tok, 4 if "32" in last_tok else (2 if "16" in last_tok else (8 if "64" in last_tok else 1)))
+        cnt = _eval_simple_int_const(m.group(3), known_consts)
+        if cnt and cnt > 0:
+            total += eb * cnt
+    return total if total >= 64 else None
+
+
+def _scan_c_items_linear(
+    fp: Path,
+    txt: str,
+    lines: list[str],
+    known_consts: dict[str, int],
+) -> list[SourceItem]:
+    """Linear `O(N)` brace-balanced C/C++ function and struct scanner (zero regex backtracking)."""
+    out: list[SourceItem] = []
+    n = len(txt)
+    i = 0
+    last_top_delim = 0
+    line_no = 1
+
+    # Precompute newline offsets for fast `O(log N)` line lookup
+    import bisect
+    nl_offsets: list[int] = []
+    pos_nl = txt.find("\n")
+    while pos_nl >= 0:
+        nl_offsets.append(pos_nl)
+        pos_nl = txt.find("\n", pos_nl + 1)
+
+    def line_of(offset: int) -> int:
+        return bisect.bisect_right(nl_offsets, offset - 1) + 1 if offset > 0 else 1
+
+    while i < n:
+        ch = txt[i]
+        nxt = txt[i + 1] if i + 1 < n else ""
+        # Skip line comments
+        if ch == "/" and nxt == "/":
+            nl = txt.find("\n", i + 2)
+            i = n if nl < 0 else nl + 1
+            continue
+        # Skip block comments
+        if ch == "/" and nxt == "*":
+            end_c = txt.find("*/", i + 2)
+            i = n if end_c < 0 else end_c + 2
+            continue
+        # Skip preprocessor directives (including `\` continuations)
+        if ch == "#" and (i == 0 or txt[i - 1] == "\n" or txt[txt.rfind("\n", 0, i) + 1 : i].isspace()):
+            cur = i
+            while cur < n:
+                nl = txt.find("\n", cur)
+                if nl < 0:
+                    cur = n
+                    break
+                if nl > 0 and txt[nl - 1] == "\\":
+                    cur = nl + 1
+                    continue
+                cur = nl + 1
+                break
+            i = cur
+            last_top_delim = i
+            continue
+        # Skip string & char literals
+        if ch in ('"', "'"):
+            quote = ch
+            i += 1
+            while i < n:
+                if txt[i] == "\\":
+                    i += 2
+                    continue
+                if txt[i] == quote:
+                    i += 1
+                    break
+                i += 1
+            continue
+
+        if ch == ";":
+            last_top_delim = i + 1
+            i += 1
+            continue
+
+        if ch == "{":
+            header_raw = txt[max(last_top_delim, i - 900) : i]
+            # Clean comments inside `header_raw`
+            header_clean = re.sub(r"/\*.*?\*/", " ", header_raw, flags=re.DOTALL)
+            header_clean = re.sub(r"//[^\n]*", " ", header_clean).strip()
+
+            # Do not skip the entire header body on `extern "C" {` or `namespace foo {`!
+            if header_clean.endswith('extern "C"') or re.search(r"\bnamespace(?:\s+\w+)?\s*$", header_clean):
+                i += 1
+                last_top_delim = i
+                continue
+
+            end_pos = _find_matching_brace(txt, i)
+
+            # Case 1: `struct Name { ... }` or `typedef struct Name { ... } Alias;`
+            sm = re.search(r"\bstruct\s+([A-Za-z_]\w*)\s*$", header_clean)
+            if sm or header_clean.endswith("typedef struct"):
+                sname = sm.group(1) if sm else ""
+                # Check trailing alias if `typedef struct { ... } Alias;`
+                if not sname:
+                    tail_m = re.match(r"\s*([A-Za-z_]\w*)\s*;", txt[end_pos + 1 : end_pos + 80])
+                    if tail_m:
+                        sname = tail_m.group(1)
+                if sname:
+                    s_pos = txt.rfind("struct", max(last_top_delim, i - 400), i)
+                    s_line = line_of(s_pos if s_pos >= 0 else i)
+                    e_line = line_of(end_pos)
+                    body_txt = txt[i + 1 : end_pos]
+                    snippet = "\n".join(lines[s_line - 1 : min(len(lines), e_line + 1)])
+                    out.append(
+                        SourceItem(
+                            kind="struct",
+                            name=sname,
+                            file_path=str(fp),
+                            start_line=s_line,
+                            end_line=e_line,
+                            is_inline=False,
+                            source=snippet,
+                            estimated_bytes=_estimate_c_struct_table_bytes(body_txt, known_consts),
+                        )
+                    )
+            else:
+                # Case 2: C/C++ function definition `ret_type fn_name(params...)`
+                # Strip trailing C++ `const` / `noexcept` / `__attribute__((...))`
+                hc = re.sub(r"(?:\bconst\b|\bnoexcept\b|__attribute__\s*\(\([^)]*\)\))\s*$", "", header_clean).strip()
+                if hc.endswith(")"):
+                    # Walk backward to matching `(`
+                    p_depth = 0
+                    open_p = -1
+                    for k in range(len(hc) - 1, -1, -1):
+                        if hc[k] == ")":
+                            p_depth += 1
+                        elif hc[k] == "(":
+                            p_depth -= 1
+                            if p_depth == 0:
+                                open_p = k
+                                break
+                    if open_p > 0:
+                        prefix = hc[:open_p].rstrip()
+                        fn_m = re.search(r"([A-Za-z_]\w*)$", prefix)
+                        if fn_m:
+                            fn_name = fn_m.group(1)
+                            before_fn = prefix[: fn_m.start()].strip()
+                            # Must have a return type token before `fn_name` and not be a control keyword or pure ALL_CAPS macro
+                            if (
+                                fn_name not in _C_CONTROL_KEYWORDS
+                                and before_fn
+                                and not before_fn.endswith("=")
+                                and not (fn_name.isupper() and "_" in fn_name and "inline" not in before_fn.lower())
+                            ):
+                                # Compute start line of signature
+                                sig_offset_in_txt = txt.rfind(fn_name, max(last_top_delim, i - 900), i)
+                                s_line = line_of(sig_offset_in_txt if sig_offset_in_txt >= 0 else i)
+                                if s_line > 1 and lines[s_line - 2].strip() and not lines[s_line - 2].strip().endswith((";", "}", "*/")):
+                                    s_line -= 1
+                                e_line = line_of(end_pos)
+                                snippet = "\n".join(lines[s_line - 1 : e_line])
+                                is_inl = bool(re.search(r"\b(inline|__inline__|FORCE_INLINE|LZ4_FORCE_INLINE)\b", before_fn))
+                                out.append(
+                                    SourceItem(
+                                        kind="fn",
+                                        name=fn_name,
+                                        file_path=str(fp),
+                                        start_line=s_line,
+                                        end_line=e_line,
+                                        is_inline=is_inl,
+                                        source=snippet,
+                                        static_score=_score_function_intensity(snippet),
+                                    )
+                                )
+
+            i = end_pos + 1
+            last_top_delim = i
+            continue
+
+        i += 1
+
+    return out
+
+
 def index_source_tree(source_root: str | Path) -> list[SourceItem]:
-    """Index functions, structs, and `const` definitions across a Rust or C/C++ directory or single file."""
+    """Index functions, structs, and `const`/`#define` definitions across a Rust or C/C++ directory or single file."""
     root = Path(source_root).resolve()
     files: list[Path] = []
+    header_context_files: list[Path] = []
     if root.is_file():
         files = [root]
+        if root.suffix in (".c", ".cc", ".cpp"):
+            # Include sibling headers in the same directory so `#define` table sizes & structs resolve!
+            for h_ext in ("*.h", "*.hpp"):
+                for hp in sorted(root.parent.glob(h_ext)):
+                    if hp != root:
+                        header_context_files.append(hp)
     else:
         for ext in ("*.rs", "*.c", "*.cc", "*.cpp", "*.h", "*.hpp"):
             for fp in sorted(root.rglob(ext)):
                 parts = set(fp.parts)
-                if any(skip in parts for skip in ("target", "target-stats", ".git", "node_modules", "tests", "examples")):
+                if any(skip in parts for skip in ("target", "target-stats", ".git", "node_modules", "tests", "examples", "programs", "ossfuzz")):
                     continue
                 files.append(fp)
 
     items: list[SourceItem] = []
     known_consts: dict[str, int] = {}
 
-    # Pass 1: collect integer constants across files so `1 << HASH_LOG` evaluates accurately!
+    # Pass 1: collect integer constants (`const` in Rust, `#define` in C/C++) across headers + source files!
     file_texts: dict[Path, str] = {}
-    for fp in files:
+    all_scan_files = header_context_files + [f for f in files if f not in header_context_files]
+    for fp in all_scan_files:
         try:
             txt = fp.read_text(encoding="utf-8", errors="ignore")
         except OSError:
@@ -664,21 +946,68 @@ def index_source_tree(source_root: str | Path) -> list[SourceItem]:
                         name=cname,
                         file_path=str(fp),
                         start_line=line_no,
-                        end_line=txt.count("\n", 0, cm.end()) + 1,
+                        end_line=line_no,
                         is_inline=False,
                         source=cm.group(0).strip(),
                         estimated_bytes=cval,
                     )
                 )
+        else:
+            for dm in _C_DEFINE_RE.finditer(txt):
+                dname = dm.group("name")
+                raw_v = dm.group("val").strip()
+                cval = _eval_simple_int_const(raw_v, known_consts)
+                if cval is not None:
+                    known_consts[dname] = cval
+                    line_no = txt.count("\n", 0, dm.start()) + 1
+                    items.append(
+                        SourceItem(
+                            kind="const",
+                            name=dname,
+                            file_path=str(fp),
+                            start_line=line_no,
+                            end_line=line_no,
+                            is_inline=False,
+                            source=f"#define {dname} {raw_v}",
+                            estimated_bytes=cval,
+                        )
+                    )
 
-    # Re-resolve dependent consts once
-    for it in items:
-        if it.kind == "const" and it.estimated_bytes is None:
-            m = _RUST_CONST_RE.match(it.source)
-            if m:
-                it.estimated_bytes = _eval_simple_int_const(m.group("val"), known_consts)
-                if it.estimated_bytes is not None:
-                    known_consts[it.name] = it.estimated_bytes
+    # Re-resolve dependent consts/macros up to 2 passes (e.g. `LZ4HC_HASH_LOG` -> `LZ4MID_HASHLOG` -> `LZ4MID_HASHTABLESIZE`)
+    for _ in range(2):
+        for it in items:
+            if it.kind == "const" and it.estimated_bytes is None:
+                m = _RUST_CONST_RE.match(it.source)
+                if m:
+                    val = _eval_simple_int_const(m.group("val"), known_consts)
+                else:
+                    dm = _C_DEFINE_RE.match(it.source)
+                    val = _eval_simple_int_const(dm.group("val"), known_consts) if dm else None
+                if val is not None:
+                    it.estimated_bytes = val
+                    known_consts[it.name] = val
+        # Also re-scan C `#define`s that initially returned None due to forward/cross-file macro order
+        for fp, txt in file_texts.items():
+            if fp.suffix != ".rs":
+                for dm in _C_DEFINE_RE.finditer(txt):
+                    dname = dm.group("name")
+                    if dname not in known_consts:
+                        cval = _eval_simple_int_const(dm.group("val"), known_consts)
+                        if cval is not None:
+                            known_consts[dname] = cval
+                            line_no = txt.count("\n", 0, dm.start()) + 1
+                            items.append(
+                                SourceItem(
+                                    kind="const",
+                                    name=dname,
+                                    file_path=str(fp),
+                                    start_line=line_no,
+                                    end_line=line_no,
+                                    is_inline=False,
+                                    source=f"#define {dname} {dm.group('val').strip()}",
+                                    estimated_bytes=cval,
+                                )
+                            )
 
     # Pass 2: structs & functions
     for fp, txt in file_texts.items():
@@ -771,28 +1100,12 @@ def index_source_tree(source_root: str | Path) -> list[SourceItem]:
                     )
                 )
         else:
-            for fm in _C_FN_RE.finditer(txt):
-                fn_name = fm.group("name")
-                if fn_name in ("if", "for", "while", "switch"):
-                    continue
-                brace_pos = fm.end() - 1
-                end_pos = _find_matching_brace(txt, brace_pos)
-                s_line = txt.count("\n", 0, fm.start()) + 1
-                e_line = txt.count("\n", 0, end_pos) + 1
-                snippet = "\n".join(lines[s_line - 1 : e_line])
-                is_inl = "inline" in lines[s_line - 1]
-                items.append(
-                    SourceItem(
-                        kind="fn",
-                        name=fn_name,
-                        file_path=str(fp),
-                        start_line=s_line,
-                        end_line=e_line,
-                        is_inline=is_inl,
-                        source=snippet,
-                        static_score=_score_function_intensity(snippet),
-                    )
-                )
+            c_items = _scan_c_items_linear(fp, txt, lines, known_consts)
+            if fp in header_context_files:
+                # From sibling header context files, keep structs and inline helpers (not unrelated fns unless called)
+                items.extend([ci for ci in c_items if ci.kind == "struct" or ci.is_inline])
+            else:
+                items.extend(c_items)
 
     return items
 
@@ -831,10 +1144,49 @@ def _estimate_rust_struct_table_bytes(struct_name: str, file_txt: str, known_con
     return total_bytes if total_bytes > 0 else None
 
 
-def discover_static_candidates(source_root: str | Path, *, top_k: int = 12) -> HotspotReport:
-    """Rank functions statically by loop/indexing/bit-manipulation intensity when no live binary is run."""
+def discover_static_candidates(
+    source_root: str | Path,
+    *,
+    top_k: int = 12,
+    entry_fn: str | None = None,
+) -> HotspotReport:
+    """Rank functions statically by loop/indexing intensity, optionally restricted to `--entry` call-graph reachability."""
     items = index_source_tree(source_root)
-    fns = [it for it in items if it.kind == "fn" and it.static_score > 1.0]
+    all_fns = [it for it in items if it.kind == "fn"]
+    warnings: list[str] = []
+
+    if entry_fn:
+        bare_entry = short_symbol_leaf(entry_fn)
+        fn_by_name: dict[str, list[SourceItem]] = collections.defaultdict(list)
+        for f in all_fns:
+            fn_by_name[f.name].append(f)
+
+        seeds = fn_by_name.get(bare_entry) or [f for f in all_fns if bare_entry.lower() in f.name.lower()]
+        if not seeds:
+            warnings.append(f"ENTRY_NOT_FOUND(`{entry_fn}` not found under {source_root}; showing unfiltered static scan)")
+            fns = [it for it in all_fns if it.static_score > 1.0]
+        else:
+            reachable_names: set[str] = set()
+            queue: list[SourceItem] = list(seeds)
+            all_fn_names = set(fn_by_name.keys())
+            while queue:
+                cur = queue.pop()
+                if cur.name in reachable_names:
+                    continue
+                reachable_names.add(cur.name)
+                # Match both direct calls `foo(` and function-pointer/dispatch identifiers in `cur.source`
+                mentioned = set(re.findall(r"\b[A-Za-z_]\w*\b", cur.source)) & all_fn_names
+                for callee_name in mentioned:
+                    if callee_name not in reachable_names:
+                        queue.extend(fn_by_name[callee_name])
+            fns = [it for it in all_fns if it.name in reachable_names and it.static_score > 1.0]
+    else:
+        warnings.append(
+            "STATIC_HEURISTIC_ONLY: Static source score has NO workload context (e.g. may rank decompression above compression). "
+            "Pass `--entry <api_fn>` to restrict to an API's reachable call graph, or run live `cpu-xray discover -- <workload_cmd>`."
+        )
+        fns = [it for it in all_fns if it.static_score > 1.0]
+
     fns.sort(key=lambda x: x.static_score, reverse=True)
     tot = sum(f.static_score for f in fns) or 1.0
 
@@ -849,19 +1201,26 @@ def discover_static_candidates(source_root: str | Path, *, top_k: int = 12) -> H
                 symbol=fn.name,
                 demangled=f"{Path(fn.file_path).stem}::{fn.name}",
                 bare_name=fn.name,
-                binary="static_source",
+                binary=f"static_reachable({entry_fn})" if entry_fn else "static_source",
                 exclusive_pct=round(pct, 2),
                 inclusive_pct=round(pct, 2),
                 exclusive_weight=fn.static_score,
                 inclusive_weight=fn.static_score,
-                top_caller="(static)",
+                top_caller=entry_fn or "(static_unfiltered)",
                 source_location=rel_loc,
                 amdahl_speedup_if_1_5x=s15,
                 amdahl_speedup_if_2_0x=s20,
                 amdahl_max_ceiling=smax,
             )
         )
-    return HotspotReport(mode="static_scan", total_weight=round(tot, 1), weight_unit="static_score", hotspots=entries)
+    mode_tag = f"static_entry:{entry_fn}" if entry_fn else "static_scan"
+    return HotspotReport(
+        mode=mode_tag,
+        total_weight=round(tot, 1),
+        weight_unit="static_score",
+        hotspots=entries,
+        warnings=warnings,
+    )
 
 
 @dataclass
@@ -980,7 +1339,7 @@ def extract_optimization_chunk(
         line_span = cur_fn.end_line - cur_fn.start_line + 1
         if has_loop or line_span > 40:
             break
-        direct_calls = set(re.findall(r"\b([a-z_]\w*)\s*(?:::<[^>]*>)?\s*\(", cur_fn.source)) - _RUST_KEYWORDS - {cur_fn.name}
+        direct_calls = set(re.findall(r"\b([A-Za-z_]\w*)\s*(?:::<[^>]*>)?\s*\(", cur_fn.source)) - _RUST_KEYWORDS - _C_CONTROL_KEYWORDS - {cur_fn.name}
         callees = [it for it in fns if it.name in direct_calls]
         if not callees:
             break
@@ -1024,8 +1383,8 @@ def extract_optimization_chunk(
             if s.estimated_bytes:
                 table_footprints[s.name] = s.estimated_bytes
 
-    # 3. Called intra-crate `#[inline]` / short helper functions
-    call_names = set(re.findall(r"\b([a-z_]\w*)\s*(?:::<[^>]*>)?\s*\(", chosen.source)) - _RUST_KEYWORDS - {chosen.name}
+    # 3. Called intra-crate `#[inline]` / `FORCE_INLINE` / short helper functions
+    call_names = set(re.findall(r"\b([A-Za-z_]\w*)\s*(?:::<[^>]*>)?\s*\(", chosen.source)) - _RUST_KEYWORDS - _C_CONTROL_KEYWORDS - {chosen.name}
     helper_candidates = [
         it for it in fns
         if it.name in call_names and (it.is_inline or (it.end_line - it.start_line) <= 35)

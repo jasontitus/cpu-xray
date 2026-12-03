@@ -72,6 +72,48 @@ def evaluate_cpu_cost(
     flags: list[str] = []
     prescriptions: list[str] = []
 
+    # Guard 1: Never synthesize a fake regime if the symbol failed to emit IR/ASM!
+    if static_prof.num_basic_blocks == 0 and static_prof.asm_total_insns == 0:
+        return CPUCostEstimate(
+            cpu_id=prof.cpu_id,
+            cpu_display_name=prof.display_name,
+            function_name=static_prof.function_name,
+            working_set_kb=round(ws_kb, 1),
+            cache_residency_tier=cache_tier,
+            modeled_random_load_cycles=load_lat_cyc,
+            est_cycles_per_iter=0.0,
+            est_effective_ipc=0.0,
+            simd_utilization_ratio=0.0,
+            primary_regime="UNRESOLVED_OR_INLINED_SYMBOL",
+            bottleneck_flags=["SYMBOL_NOT_EMITTED_IN_IR_OR_ASM"],
+            prescriptions=[
+                "Target symbol emitted 0 IR/ASM blocks (inlined into caller, disabled by `#ifdef`, or macro). "
+                "Do NOT rely on static regime prescriptions until symbol emission succeeds."
+            ],
+            static_profile=static_prof,
+        )
+
+    # Guard 2: Straight-line dispatcher / helper with zero loops
+    if static_prof.num_loops == 0:
+        return CPUCostEstimate(
+            cpu_id=prof.cpu_id,
+            cpu_display_name=prof.display_name,
+            function_name=static_prof.function_name,
+            working_set_kb=round(ws_kb, 1),
+            cache_residency_tier=cache_tier,
+            modeled_random_load_cycles=load_lat_cyc,
+            est_cycles_per_iter=round(max(1.0, static_prof.mca.mca_cycles_per_iter or (static_prof.asm_total_insns / float(prof.decode_width))), 2),
+            est_effective_ipc=round(static_prof.mca.mca_ipc or 2.0, 2),
+            simd_utilization_ratio=min(1.0, float(static_prof.max_simd_bits) / float(max(128, prof.simd_width_bits))),
+            primary_regime="STRAIGHT_LINE_NO_LOOP",
+            bottleneck_flags=["NO_LOOP_IN_FUNCTION"],
+            prescriptions=[
+                "Function has no natural loops in IR (likely an outer wrapper or straight-line helper); "
+                "inspect its loop-bearing callees instead."
+            ],
+            static_profile=static_prof,
+        )
+
     simd_ratio = min(1.0, float(static_prof.max_simd_bits) / float(max(128, prof.simd_width_bits)))
     if static_prof.max_simd_bits == 0 and static_prof.swar_ctz_xor_ops > 0:
         simd_ratio = 0.50  # 64-bit SWAR word-at-a-time
@@ -97,9 +139,11 @@ def evaluate_cpu_cost(
     if static_prof.loop_calls > 0:
         flags.append(f"NON_INLINED_CALLS_IN_LOOP({static_prof.loop_calls})")
 
+    has_dep_gather = static_prof.loop_dependent_gather_loads > 0
     is_random_or_chained = (
         static_prof.has_loop_carried_load_chain
         or static_prof.has_loop_carried_cursor_chain
+        or has_dep_gather
         or static_prof.loop_mul_hash_ops > 0
         or (static_prof.mca.available and static_prof.mca.dependency_stall_ratio >= 1.65)
     )
@@ -108,6 +152,9 @@ def evaluate_cpu_cost(
         flags.append(f"WORKING_SET_EXCEEDS_L1D({ws_kb:.0f}KiB>{prof.l1d_kb}KiB->{cache_tier})")
         if cache_tier in ("L3_OR_SLC_RESIDENT", "DRAM_SPILL"):
             flags.append(f"WORKING_SET_EXCEEDS_L2({ws_kb:.0f}KiB>{prof.l2_kb}KiB)")
+
+    if has_dep_gather:
+        flags.append(f"DEPENDENT_HASH_OR_TABLE_GATHER({static_prof.loop_dependent_gather_loads}_loads)")
 
     if static_prof.has_loop_carried_load_chain:
         if static_prof.has_loop_carried_cursor_chain:
@@ -142,8 +189,8 @@ def evaluate_cpu_cost(
     extra_mem_cyc = 0.0
     if is_random_or_chained and load_lat_cyc > prof.l1d_latency_cycles:
         serial_miss_Penalty = load_lat_cyc - prof.l1d_latency_cycles
-        # Serial chains pay full latency; independent hashes overlap partially via MSHRs
-        mlp_factor = 1.0 if static_prof.has_loop_carried_load_chain else 0.35
+        # Serial chains and 2-stage hash->window gathers pay full dependent load latency unless hoisted/overlapped
+        mlp_factor = 1.0 if (static_prof.has_loop_carried_load_chain or has_dep_gather) else 0.35
         extra_mem_cyc = serial_miss_Penalty * mlp_factor
 
     extra_br_cyc = 0.0
@@ -157,19 +204,19 @@ def evaluate_cpu_cost(
     est_ipc = round(min(float(prof.decode_width), float(loop_insns) / est_cyc), 2)
 
     # Determine Primary Regime & Top Prescriptions
-    if is_random_or_chained and cache_tier in ("L2_RESIDENT", "L3_OR_SLC_RESIDENT", "DRAM_SPILL") and extra_mem_cyc >= 0.35 * base_mca_cyc:
+    if is_random_or_chained and cache_tier in ("L2_RESIDENT", "L3_OR_SLC_RESIDENT", "DRAM_SPILL") and (extra_mem_cyc >= 0.25 * base_mca_cyc or has_dep_gather):
         regime = "CACHE_OR_DRAM_LATENCY_BOUND"
         prescriptions.insert(
             0,
-            f"Shrink hot table footprint ({ws_kb:.0f} KiB) toward {prof.display_name}'s {prof.l1d_kb} KiB L1D / {prof.l2_kb} KiB L2 "
-            "(e.g. `u16` window-relative offsets, smaller `HASH_LOG`, or 64B cache-line-packed tag+pos buckets), OR issue 4-8 independent probes per wave to hide miss latency via MSHRs.",
+            f"Load-latency bound on hash/table/window probes ({ws_kb:.0f} KiB > {prof.l1d_kb} KiB L1D -> {cache_tier}, ~{load_lat_cyc:.0f}c/miss): "
+            "hoist independent hash/table lookups ahead of match comparisons so MSHRs overlap misses, shrink table entries (`u32`->`u16` or smaller `HASH_LOG`), or co-locate tags+offsets in one 64B cache line.",
         )
-    elif static_prof.has_loop_carried_load_chain or (static_prof.mca.available and static_prof.mca.dependency_stall_ratio >= 1.65):
+    elif static_prof.has_loop_carried_load_chain or has_dep_gather or (static_prof.mca.available and static_prof.mca.dependency_stall_ratio >= 1.65):
         regime = "SERIAL_DEPENDENCY_LATENCY_BOUND"
         prescriptions.insert(
             0,
-            "Break or shorten the loop-carried dependency chain (`IPC` is latency-capped, so shaving non-critical ALU instructions will not help): "
-            "reduce chain steps via early tag/length pruning, precompute a small L1-resident transition/successor index, or unroll 2-4 independent streams/accumulators.",
+            "Latency-bound on dependent table/window probes or carried cursor chain (`IPC` is load-to-use / chain-latency capped, NOT bandwidth-bound): "
+            "issue independent hash/bucket loads in parallel before branching (`hash4` alongside `hash8`), prune fruitless comparisons early, or precompute L1-resident cursor transitions.",
         )
     elif high_branchiness or static_prof.loop_bounds_check_edges >= 2:
         regime = "BRANCH_MISPREDICT_OR_BOUNDS_BOUND"
