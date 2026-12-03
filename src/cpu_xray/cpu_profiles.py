@@ -1,0 +1,501 @@
+"""Multi-architecture CPU microarchitectural profiles (Apple Silicon, x86-64, Server ARM64) and SIMD/Cache idiom sheets."""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+import platform
+import subprocess
+from typing import Any
+
+
+@dataclass(frozen=True)
+class CPUProfile:
+    cpu_id: str
+    display_name: str
+    isa: str                    # "aarch64" or "x86_64"
+    uarch_family: str           # "apple_firestorm", "apple_avalanche", "apple_m4", "intel_skylake", "amd_zen4", "amd_zen5", "arm_neoverse_v2"
+    llvm_mtriple: str           # e.g. "aarch64-apple-darwin", "x86_64-unknown-linux-gnu"
+    llvm_mcpu: str              # `-mcpu=` for `llvm-mca` / `rustc -C target-cpu=`
+    p_cores: int
+    e_cores: int
+    decode_width: int
+    rob_entries: int
+    simd_width_bits: int        # Primary vector register width (128 NEON, 256 AVX2, 512 AVX-512)
+    simd_pipes: int             # Number of vector execution pipes per P-core
+    simd_extensions: tuple[str, ...]
+    l1i_kb: int                 # Per P-core L1 instruction cache (KiB)
+    l1d_kb: int                 # Per P-core L1 data cache (KiB)
+    l2_kb: int                  # Per-core or per-cluster shared L2 cache (KiB)
+    l3_or_slc_mb: float         # Shared L3 or System-Level Cache (MiB)
+    cache_line_bytes: int       # L1D line size (64 on x86/standard ARM; 128 fabric/L2 on Apple Silicon)
+    mshrs_per_core: int         # Max outstanding L1D misses (Memory-Level Parallelism ceiling)
+    loads_per_cycle: float
+    stores_per_cycle: float
+    l1d_latency_cycles: float
+    l2_latency_cycles: float
+    l3_slc_latency_cycles: float
+    dram_latency_ns: float
+    single_core_bw_gbs: float   # Achievable 1-thread streaming bandwidth (GB/s)
+    package_dram_bw_gbs: float  # Full-socket DRAM bandwidth (GB/s)
+    branch_mispredict_cycles: float
+    peak_ghz: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+CPU_PROFILES: dict[str, CPUProfile] = {
+    "m1": CPUProfile(
+        cpu_id="m1",
+        display_name="Apple M1 (4P Firestorm + 4E Icestorm)",
+        isa="aarch64",
+        uarch_family="apple_firestorm",
+        llvm_mtriple="aarch64-apple-darwin",
+        llvm_mcpu="apple-m1",
+        p_cores=4,
+        e_cores=4,
+        decode_width=8,
+        rob_entries=630,
+        simd_width_bits=128,
+        simd_pipes=4,
+        simd_extensions=("NEON", "DotProd", "FP16", "CRC32", "AES", "PMULL", "SHA3"),
+        l1i_kb=192,
+        l1d_kb=128,
+        l2_kb=12288,
+        l3_or_slc_mb=8.0,
+        cache_line_bytes=128,
+        mshrs_per_core=28,
+        loads_per_cycle=3.0,
+        stores_per_cycle=2.0,
+        l1d_latency_cycles=4.0,
+        l2_latency_cycles=16.0,
+        l3_slc_latency_cycles=38.0,
+        dram_latency_ns=104.0,
+        single_core_bw_gbs=58.0,
+        package_dram_bw_gbs=68.25,
+        branch_mispredict_cycles=14.0,
+        peak_ghz=3.20,
+    ),
+    "m1_ultra": CPUProfile(
+        cpu_id="m1_ultra",
+        display_name="Apple M1 Ultra (16P Firestorm + 4E Icestorm)",
+        isa="aarch64",
+        uarch_family="apple_firestorm",
+        llvm_mtriple="aarch64-apple-darwin",
+        llvm_mcpu="apple-m1",
+        p_cores=16,
+        e_cores=4,
+        decode_width=8,
+        rob_entries=630,
+        simd_width_bits=128,
+        simd_pipes=4,
+        simd_extensions=("NEON", "DotProd", "FP16", "CRC32", "AES", "PMULL", "SHA3"),
+        l1i_kb=192,
+        l1d_kb=128,
+        l2_kb=12288,
+        l3_or_slc_mb=96.0,
+        cache_line_bytes=128,
+        mshrs_per_core=28,
+        loads_per_cycle=3.0,
+        stores_per_cycle=2.0,
+        l1d_latency_cycles=4.0,
+        l2_latency_cycles=17.0,
+        l3_slc_latency_cycles=44.0,
+        dram_latency_ns=115.0,
+        single_core_bw_gbs=62.0,
+        package_dram_bw_gbs=800.0,
+        branch_mispredict_cycles=14.0,
+        peak_ghz=3.22,
+    ),
+    "m2_max": CPUProfile(
+        cpu_id="m2_max",
+        display_name="Apple M2 Max (8P Avalanche + 4E Blizzard)",
+        isa="aarch64",
+        uarch_family="apple_avalanche",
+        llvm_mtriple="aarch64-apple-darwin",
+        llvm_mcpu="apple-m2",
+        p_cores=8,
+        e_cores=4,
+        decode_width=8,
+        rob_entries=630,
+        simd_width_bits=128,
+        simd_pipes=4,
+        simd_extensions=("NEON", "DotProd", "I8MM", "BF16", "FP16", "CRC32", "AES", "PMULL", "LSE"),
+        l1i_kb=192,
+        l1d_kb=128,
+        l2_kb=16384,
+        l3_or_slc_mb=48.0,
+        cache_line_bytes=128,
+        mshrs_per_core=32,
+        loads_per_cycle=3.0,
+        stores_per_cycle=2.0,
+        l1d_latency_cycles=4.0,
+        l2_latency_cycles=15.0,
+        l3_slc_latency_cycles=36.0,
+        dram_latency_ns=98.0,
+        single_core_bw_gbs=68.0,
+        package_dram_bw_gbs=400.0,
+        branch_mispredict_cycles=14.0,
+        peak_ghz=3.68,
+    ),
+    "m4_pro": CPUProfile(
+        cpu_id="m4_pro",
+        display_name="Apple M4 Pro (10P + 4E ARMv9.2)",
+        isa="aarch64",
+        uarch_family="apple_m4",
+        llvm_mtriple="aarch64-apple-darwin",
+        llvm_mcpu="apple-m4",
+        p_cores=10,
+        e_cores=4,
+        decode_width=10,
+        rob_entries=800,
+        simd_width_bits=128,
+        simd_pipes=4,
+        simd_extensions=("NEON", "SME2", "DotProd", "I8MM", "BF16", "FP16", "CSSC", "CRC32", "AES"),
+        l1i_kb=192,
+        l1d_kb=128,
+        l2_kb=16384,
+        l3_or_slc_mb=24.0,
+        cache_line_bytes=128,
+        mshrs_per_core=36,
+        loads_per_cycle=3.0,
+        stores_per_cycle=2.0,
+        l1d_latency_cycles=4.0,
+        l2_latency_cycles=15.0,
+        l3_slc_latency_cycles=35.0,
+        dram_latency_ns=92.0,
+        single_core_bw_gbs=78.0,
+        package_dram_bw_gbs=273.0,
+        branch_mispredict_cycles=13.0,
+        peak_ghz=4.51,
+    ),
+    "m5_max": CPUProfile(
+        cpu_id="m5_max",
+        display_name="Apple M5 Max (12P + 4E ARMv9.4)",
+        isa="aarch64",
+        uarch_family="apple_m4",
+        llvm_mtriple="aarch64-apple-darwin",
+        llvm_mcpu="apple-m4",
+        p_cores=12,
+        e_cores=4,
+        decode_width=10,
+        rob_entries=850,
+        simd_width_bits=128,
+        simd_pipes=4,
+        simd_extensions=("NEON", "SME2", "DotProd", "I8MM", "BF16", "FP16", "CSSC", "CRC32", "AES"),
+        l1i_kb=192,
+        l1d_kb=128,
+        l2_kb=16384,
+        l3_or_slc_mb=64.0,
+        cache_line_bytes=128,
+        mshrs_per_core=40,
+        loads_per_cycle=4.0,
+        stores_per_cycle=2.0,
+        l1d_latency_cycles=4.0,
+        l2_latency_cycles=14.0,
+        l3_slc_latency_cycles=34.0,
+        dram_latency_ns=88.0,
+        single_core_bw_gbs=90.0,
+        package_dram_bw_gbs=614.0,
+        branch_mispredict_cycles=13.0,
+        peak_ghz=4.70,
+    ),
+    "intel_kabylake": CPUProfile(
+        cpu_id="intel_kabylake",
+        display_name="Intel Core i7-8809G (Kaby Lake 4C/8T, NUC8i7HVK)",
+        isa="x86_64",
+        uarch_family="intel_skylake",
+        llvm_mtriple="x86_64-unknown-linux-gnu",
+        llvm_mcpu="skylake",
+        p_cores=4,
+        e_cores=0,
+        decode_width=4,
+        rob_entries=224,
+        simd_width_bits=256,
+        simd_pipes=3,
+        simd_extensions=("SSE4.2", "AVX2", "FMA", "BMI1", "BMI2", "POPCNT", "LZCNT", "AES-NI"),
+        l1i_kb=32,
+        l1d_kb=32,
+        l2_kb=256,
+        l3_or_slc_mb=8.0,
+        cache_line_bytes=64,
+        mshrs_per_core=10,
+        loads_per_cycle=2.0,
+        stores_per_cycle=1.0,
+        l1d_latency_cycles=4.0,
+        l2_latency_cycles=12.0,
+        l3_slc_latency_cycles=42.0,
+        dram_latency_ns=72.0,
+        single_core_bw_gbs=31.0,
+        package_dram_bw_gbs=38.4,
+        branch_mispredict_cycles=16.5,
+        peak_ghz=4.20,
+    ),
+    "amd_zen4": CPUProfile(
+        cpu_id="amd_zen4",
+        display_name="AMD Zen 4 (Ryzen 7000 / EPYC Genoa)",
+        isa="x86_64",
+        uarch_family="amd_zen4",
+        llvm_mtriple="x86_64-unknown-linux-gnu",
+        llvm_mcpu="znver4",
+        p_cores=8,
+        e_cores=0,
+        decode_width=6,
+        rob_entries=320,
+        simd_width_bits=512,
+        simd_pipes=4,
+        simd_extensions=("AVX2", "AVX512F", "AVX512BW", "AVX512VBMI", "AVX512VBMI2", "BMI2", "GFNI"),
+        l1i_kb=32,
+        l1d_kb=32,
+        l2_kb=1024,
+        l3_or_slc_mb=32.0,
+        cache_line_bytes=64,
+        mshrs_per_core=32,
+        loads_per_cycle=3.0,
+        stores_per_cycle=2.0,
+        l1d_latency_cycles=4.0,
+        l2_latency_cycles=14.0,
+        l3_slc_latency_cycles=46.0,
+        dram_latency_ns=78.0,
+        single_core_bw_gbs=44.0,
+        package_dram_bw_gbs=83.2,
+        branch_mispredict_cycles=15.0,
+        peak_ghz=5.40,
+    ),
+    "amd_zen5": CPUProfile(
+        cpu_id="amd_zen5",
+        display_name="AMD Zen 5 (Ryzen 9000 / EPYC Turin)",
+        isa="x86_64",
+        uarch_family="amd_zen5",
+        llvm_mtriple="x86_64-unknown-linux-gnu",
+        llvm_mcpu="znver5",
+        p_cores=8,
+        e_cores=0,
+        decode_width=8,
+        rob_entries=448,
+        simd_width_bits=512,
+        simd_pipes=4,
+        simd_extensions=("AVX2", "AVX512F", "AVX512BW", "AVX512VBMI", "AVX512VBMI2", "VPCLMULQDQ", "BMI2"),
+        l1i_kb=32,
+        l1d_kb=48,
+        l2_kb=1024,
+        l3_or_slc_mb=32.0,
+        cache_line_bytes=64,
+        mshrs_per_core=44,
+        loads_per_cycle=4.0,
+        stores_per_cycle=2.0,
+        l1d_latency_cycles=4.0,
+        l2_latency_cycles=14.0,
+        l3_slc_latency_cycles=46.0,
+        dram_latency_ns=74.0,
+        single_core_bw_gbs=52.0,
+        package_dram_bw_gbs=89.6,
+        branch_mispredict_cycles=14.0,
+        peak_ghz=5.70,
+    ),
+    "neoverse_v2": CPUProfile(
+        cpu_id="neoverse_v2",
+        display_name="ARM Neoverse V2 (AWS Graviton4 / NVIDIA Grace)",
+        isa="aarch64",
+        uarch_family="arm_neoverse_v2",
+        llvm_mtriple="aarch64-unknown-linux-gnu",
+        llvm_mcpu="neoverse-v2",
+        p_cores=64,
+        e_cores=0,
+        decode_width=8,
+        rob_entries=320,
+        simd_width_bits=128,
+        simd_pipes=4,
+        simd_extensions=("NEON", "SVE2-128", "DotProd", "I8MM", "BF16", "CRC32", "LSE"),
+        l1i_kb=64,
+        l1d_kb=64,
+        l2_kb=1024,
+        l3_or_slc_mb=32.0,
+        cache_line_bytes=64,
+        mshrs_per_core=24,
+        loads_per_cycle=3.0,
+        stores_per_cycle=2.0,
+        l1d_latency_cycles=4.0,
+        l2_latency_cycles=11.0,
+        l3_slc_latency_cycles=38.0,
+        dram_latency_ns=85.0,
+        single_core_bw_gbs=42.0,
+        package_dram_bw_gbs=512.0,
+        branch_mispredict_cycles=13.0,
+        peak_ghz=3.10,
+    ),
+}
+
+HOST_ALIASES: dict[str, str] = {
+    "192.168.70.62": "m1",
+    "m1_mini": "m1",
+    "macstudio-2": "m1_ultra",
+    "macstudio-2.local": "m1_ultra",
+    "jason-m2": "m2_max",
+    "jason-macbook": "m2_max",
+    "m2": "m2_max",
+    "opentestimony-mini": "m4_pro",
+    "opentestimony-mini.local": "m4_pro",
+    "m4": "m4_pro",
+    "m5": "m5_max",
+    "nuc": "intel_kabylake",
+    "nuc8i7hvk": "intel_kabylake",
+    "i7-8809g": "intel_kabylake",
+    "skylake": "intel_kabylake",
+    "kabylake": "intel_kabylake",
+    "x86": "intel_kabylake",
+    "x86_64": "intel_kabylake",
+    "zen4": "amd_zen4",
+    "zen5": "amd_zen5",
+    "graviton4": "neoverse_v2",
+    "grace": "neoverse_v2",
+}
+
+
+def detect_local_cpu_id() -> str:
+    """Auto-detect the host CPU profile ID using `sysctl` (macOS) or `/proc/cpuinfo` (Linux)."""
+    sysname = platform.system().lower()
+    machine = platform.machine().lower()
+    brand = ""
+    if sysname == "darwin":
+        try:
+            brand = subprocess.check_output(
+                ["sysctl", "-n", "machdep.cpu.brand_string"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+            ).strip().lower()
+        except Exception:
+            brand = ""
+        if "m5" in brand:
+            return "m5_max"
+        if "m4" in brand or "m3" in brand:
+            return "m4_pro"
+        if "m2" in brand:
+            return "m2_max"
+        if "ultra" in brand:
+            return "m1_ultra"
+        if "m1" in brand or "arm64" in machine:
+            return "m1"
+    elif sysname == "linux":
+        try:
+            with open("/proc/cpuinfo", encoding="utf-8", errors="ignore") as f:
+                txt = f.read().lower()
+            if "zen 5" in txt or "9950x" in txt or "9900x" in txt:
+                return "amd_zen5"
+            if "amd" in txt or "epyc" in txt or "ryzen" in txt:
+                return "amd_zen4"
+            if "aarch64" in machine or "arm64" in machine:
+                return "neoverse_v2"
+            return "intel_kabylake"
+        except Exception:
+            pass
+    return "m2_max" if "arm" in machine or "aarch64" in machine else "intel_kabylake"
+
+
+def resolve_cpu_profile(name_or_host: str | None = None) -> CPUProfile:
+    if not name_or_host or name_or_host.strip().lower() in ("auto", "local", "host"):
+        return CPU_PROFILES[detect_local_cpu_id()]
+    key = name_or_host.strip()
+    if key in CPU_PROFILES:
+        return CPU_PROFILES[key]
+    low = key.lower()
+    if low in CPU_PROFILES:
+        return CPU_PROFILES[low]
+    if low in HOST_ALIASES:
+        return CPU_PROFILES[HOST_ALIASES[low]]
+    stem = low.split(".")[0]
+    if stem in HOST_ALIASES:
+        return CPU_PROFILES[HOST_ALIASES[stem]]
+    if "m5" in low:
+        return CPU_PROFILES["m5_max"]
+    if "m4" in low or "m3" in low:
+        return CPU_PROFILES["m4_pro"]
+    if "m2" in low:
+        return CPU_PROFILES["m2_max"]
+    if "ultra" in low:
+        return CPU_PROFILES["m1_ultra"]
+    if "m1" in low:
+        return CPU_PROFILES["m1"]
+    if "zen5" in low:
+        return CPU_PROFILES["amd_zen5"]
+    if "zen" in low or "amd" in low or "epyc" in low:
+        return CPU_PROFILES["amd_zen4"]
+    if "neoverse" in low or "graviton" in low or "grace" in low:
+        return CPU_PROFILES["neoverse_v2"]
+    if any(tok in low for tok in ("intel", "x86", "nuc", "kaby", "sky", "i7", "xeon")):
+        return CPU_PROFILES["intel_kabylake"]
+    return CPU_PROFILES[detect_local_cpu_id()]
+
+
+def render_cpu_idiom_sheet(
+    cpu: CPUProfile,
+    *,
+    lang: str = "rust",
+    forbid_unsafe: bool = False,
+    family: str = "",
+) -> str:
+    """Render concise, verified microarchitectural rules and SIMD/SWAR/cache idioms for `cpu`."""
+    dram_cyc = round(cpu.dram_latency_ns * cpu.peak_ghz)
+    lines: list[str] = [
+        (
+            f"Target CPU: {cpu.display_name} ({cpu.isa}, {cpu.decode_width}-wide, "
+            f"SIMD={cpu.simd_width_bits}b x {cpu.simd_pipes} pipes [{','.join(cpu.simd_extensions[:5])}], "
+            f"L1D={cpu.l1d_kb} KiB [{cpu.l1d_latency_cycles:.0f}c], L2={cpu.l2_kb} KiB [{cpu.l2_latency_cycles:.0f}c], "
+            f"L3/SLC={cpu.l3_or_slc_mb:.0f} MiB [{cpu.l3_slc_latency_cycles:.0f}c], DRAM=~{cpu.dram_latency_ns:.0f}ns/~{dram_cyc}c)"
+        ),
+        (
+            f"- Cache & Working-Set Budget: Keep hot random-access tables <= {int(cpu.l1d_kb * 0.75)} KiB for L1D residency "
+            f"(or <= {int(cpu.l2_kb * 0.75)} KiB for L2). Above {cpu.l1d_kb} KiB, dependent pointer/index chains pay "
+            f"{cpu.l2_latency_cycles:.0f}-{cpu.l3_slc_latency_cycles:.0f} cycles per serialized step unless {min(16, cpu.mshrs_per_core // 2)}+ "
+            f"independent loads overlap in the {cpu.mshrs_per_core}-entry MSHR queue."
+        ),
+        (
+            f"- Dependency & Branch Rules: Loop-carried dependency chains cap IPC at (chain_ops / chain_latency) regardless of "
+            f"{cpu.decode_width}-wide issue. Unpredictable data-dependent branches cost ~{cpu.branch_mispredict_cycles:.0f} cycles; "
+            "convert short data-dependent `if/else` in inner loops to branchless `select`/`csel`/`cmov` or fixed-width wildcopies when the fast path dominates."
+        ),
+    ]
+
+    is_rust = lang.lower() in ("rust", "rs")
+    if is_rust and forbid_unsafe:
+        lines.append(
+            "- Safe-Rust SIMD & Bounds-Check Rules (`#![forbid(unsafe_code)]` active!): `core::arch` intrinsics are FORBIDDEN. "
+            "Unlock NEON/AVX2 autovectorization and zero-bounds-check codegen via: "
+            "(1) `slice.chunks_exact(64)` / `chunks_exact_mut(64)` for tiled SIMD loops + clean tail loop, "
+            "(2) single outer `if let Some(win) = buf.get_mut(pos..pos + FIXED)` followed by `let arr: &mut [u8; FIXED] = win.try_into().unwrap();` to eliminate inner `panic_bounds_check` branches, "
+            "and (3) 64-bit SWAR (`u64::from_le_bytes(s[..8].try_into().unwrap()) ^ ...` + `.trailing_zeros() >> 3`) for fast prefix/match scanning."
+        )
+    elif is_rust:
+        if cpu.isa == "aarch64":
+            lines.append(
+                "- Rust AArch64 NEON Idioms: Prefer `chunks_exact` autovectorization first; when explicit SIMD is needed, use `core::arch::aarch64` "
+                "(`vld1q_u8`, `vcmeqq_u8` + `vshrn_n_u16` nibble bitmask instead of missing x86 movemask, `vqtbl1q_u8` 16B LUT shuffle). "
+                "Hoist slice bounds checks outside inner loops so `panic_bounds_check` never blocks LLVM loop-vectorize."
+            )
+        else:
+            lines.append(
+                "- Rust x86_64 SIMD Idioms: Guard AVX2/BMI2 paths with `#[target_feature(enable = \"avx2,bmi2\")]` or runtime `is_x86_feature_detected!`; "
+                "use `_mm256_cmpeq_epi8` + `_mm256_movemask_epi8` + `.trailing_zeros()` (`tzcnt`), `_mm256_shuffle_epi8` (`vpshufb`), "
+                f"and respect the {cpu.l1d_kb} KiB L1D cap (tables > {cpu.l1d_kb} KiB spill immediately into {cpu.l2_kb} KiB L2 on {cpu.display_name})."
+            )
+    else:
+        if cpu.isa == "aarch64":
+            lines.append(
+                "- C/C++ AArch64 NEON Idioms: Use `<arm_neon.h>` (`vld1q_u8`, `vcmeqq_u8` + `vshrn_n_u16` bitmask, `vqtbl1q_u8` byte permute) "
+                "and `const __restrict__` pointers so Clang vectorizes without alias runtime checks."
+            )
+        else:
+            lines.append(
+                "- C/C++ x86_64 AVX2/AVX-512 Idioms: Use `<immintrin.h>` (`_mm256_loadu_si256`, `_mm256_movemask_epi8`, `_tzcnt_u32`, `_mm256_shuffle_epi8`) "
+                "and `const __restrict__` pointers; avoid cross-128b-lane shuffles on port 5 in tight loops."
+            )
+
+    fam = family.lower()
+    if any(k in fam for k in ("compress", "lz4", "codec", "parse", "hash", "search")):
+        lines.append(
+            "- Codec / Matchfinder Specialization: Distinguish (a) incompressible scanning (skip/step acceleration + branchless tag reject), "
+            "(b) hash-chain / match-table probing (bound table footprint to target L1D/L2 or overlap independent probes), and "
+            "(c) sequence decode / wildcopy (break serial input-cursor chains and handle overlapping `offset < 16` RLE separately from `>= 16` 16B copies)."
+        )
+
+    return "\n".join(lines)

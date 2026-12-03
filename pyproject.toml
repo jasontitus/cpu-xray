@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cpu-xray"
+version = "0.2.0"
+description = "Outer-layer hotspot chunk extractor, LLVM-IR/ASM/llvm-mca compiler forensics, cache/latency/SIMD cost model, ABBA hardware-counter profiler, and differential edge-case verifier for LLM-driven CPU optimization."
+readme = "README.md"
+requires-python = ">=3.9"
+license = {text = "MIT"}
+authors = [{name = "Jason Titus"}]
+dependencies = []
+
+[project.scripts]
+cpu-xray = "cpu_xray.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+cpu_xray = ["native/*.c"]

@@ -1,0 +1,1107 @@
+{
+  "host": {
+    "ok": true,
+    "os": "darwin",
+    "brand": "Apple M2 Max",
+    "mem_bytes": 68719476736,
+    "p_cores": 8,
+    "e_cores": 4,
+    "p_l1i_bytes": 196608,
+    "p_l1d_bytes": 131072,
+    "p_l2_bytes": 16777216,
+    "e_l1d_bytes": 65536,
+    "e_l2_bytes": 4194304,
+    "cacheline_bytes": 128,
+    "loadavg_1m": 3.833,
+    "pmu_counters_available": true,
+    "quiet_for_timing": true
+  },
+  "memory_probe": {
+    "ok": true,
+    "ladder": [
+      {
+        "size_kb": 16,
+        "ns_per_load": 1.713,
+        "cycles_per_load": 6.01
+      },
+      {
+        "size_kb": 32,
+        "ns_per_load": 1.713,
+        "cycles_per_load": 6.0
+      },
+      {
+        "size_kb": 64,
+        "ns_per_load": 1.718,
+        "cycles_per_load": 6.01
+      },
+      {
+        "size_kb": 128,
+        "ns_per_load": 1.718,
+        "cycles_per_load": 6.02
+      },
+      {
+        "size_kb": 256,
+        "ns_per_load": 6.006,
+        "cycles_per_load": 21.02,
+        "latency_cliff_ratio": 3.5
+      },
+      {
+        "size_kb": 512,
+        "ns_per_load": 6.073,
+        "cycles_per_load": 21.28
+      },
+      {
+        "size_kb": 1024,
+        "ns_per_load": 6.108,
+        "cycles_per_load": 21.39
+      },
+      {
+        "size_kb": 4096,
+        "ns_per_load": 6.243,
+        "cycles_per_load": 21.84
+      },
+      {
+        "size_kb": 8192,
+        "ns_per_load": 7.119,
+        "cycles_per_load": 24.92
+      },
+      {
+        "size_kb": 16384,
+        "ns_per_load": 13.223,
+        "cycles_per_load": 46.36,
+        "latency_cliff_ratio": 1.86
+      },
+      {
+        "size_kb": 32768,
+        "ns_per_load": 28.975,
+        "cycles_per_load": 101.05,
+        "latency_cliff_ratio": 2.19
+      },
+      {
+        "size_kb": 65536,
+        "ns_per_load": 70.715,
+        "cycles_per_load": 247.75,
+        "latency_cliff_ratio": 2.44
+      }
+    ],
+    "mlp_probe": {
+      "size_kb": 32768,
+      "serial_ns_per_load": 31.025,
+      "mlp8_effective_ns_per_load": 4.758,
+      "mlp8_speedup": 6.52
+    },
+    "stream_read_gbs": 63.46,
+    "sink": 10123260425702082695
+  },
+  "static_discovery": {
+    "mode": "static_scan",
+    "total_weight": 3238.8,
+    "weight_unit": "static_score",
+    "exec_counters": null,
+    "bottleneck_shares": {},
+    "hotspots": [
+      {
+        "rank": 1,
+        "symbol": "decode_core",
+        "demangled": "block::decode_core",
+        "bare_name": "decode_core",
+        "binary": "static_source",
+        "exclusive_pct": 7.74,
+        "inclusive_pct": 7.74,
+        "exclusive_weight": 250.8,
+        "inclusive_weight": 250.8,
+        "top_caller": "(static)",
+        "source_location": "block.rs:496",
+        "hot_offsets": [],
+        "amdahl_speedup_if_1_5x": 1.026,
+        "amdahl_speedup_if_2_0x": 1.04,
+        "amdahl_max_ceiling": 1.084
+      },
+      {
+        "rank": 2,
+        "symbol": "deinterleave8",
+        "demangled": "simd::deinterleave8",
+        "bare_name": "deinterleave8",
+        "binary": "static_source",
+        "exclusive_pct": 3.58,
+        "inclusive_pct": 3.58,
+        "exclusive_weight": 116.0,
+        "inclusive_weight": 116.0,
+        "top_caller": "(static)",
+        "source_location": "simd.rs:58",
+        "hot_offsets": [],
+        "amdahl_speedup_if_1_5x": 1.012,
+        "amdahl_speedup_if_2_0x": 1.018,
+        "amdahl_max_ceiling": 1.037
+      },
+      {
+        "rank": 3,
+        "symbol": "decode_blocks_in_place",
+        "demangled": "frame::decode_blocks_in_place",
+        "bare_name": "decode_blocks_in_place",
+        "binary": "static_source",
+        "exclusive_pct": 3.46,
+        "inclusive_pct": 3.46,
+        "exclusive_weight": 112.2,
+        "inclusive_weight": 112.2,
+        "top_caller": "(static)",
+        "source_location": "frame.rs:509",
+        "hot_offsets": [],
+        "amdahl_speedup_if_1_5x": 1.012,
+        "amdahl_speedup_if_2_0x": 1.018,
+        "amdahl_max_ceiling": 1.036
+      },
+      {
+        "rank": 4,
+        "symbol": "compress_planar",
+        "demangled": "plane::compress_planar",
+        "bare_name": "compress_planar",
+        "binary": "static_source",
+        "exclusive_pct": 3.34,
+        "inclusive_pct": 3.34,
+        "exclusive_weight": 108.2,
+        "inclusive_weight": 108.2,
+        "top_caller": "(static)",
+        "source_location": "plane.rs:197",
+        "hot_offsets": [],
+        "amdahl_speedup_if_1_5x": 1.011,
+        "amdahl_speedup_if_2_0x": 1.017,
+        "amdahl_max_ceiling": 1.035
+      },
+      {
+        "rank": 5,
+        "symbol": "copy_match",
+        "demangled": "block::copy_match",
+        "bare_name": "copy_match",
+        "binary": "static_source",
+        "exclusive_pct": 3.22,
+        "inclusive_pct": 3.22,
+        "exclusive_weight": 104.4,
+        "inclusive_weight": 104.4,
+        "top_caller": "(static)",
+        "source_location": "block.rs:337",
+        "hot_offsets": [],
+        "amdahl_speedup_if_1_5x": 1.011,
+        "amdahl_speedup_if_2_0x": 1.016,
+        "amdahl_max_ceiling": 1.033
+      },
+      {
+        "rank": 6,
+        "symbol": "decompress_planar",
+        "demangled": "plane::decompress_planar",
+        "bare_name": "decompress_planar",
+        "binary": "static_source",
+        "exclusive_pct": 3.21,
+        "inclusive_pct": 3.21,
+        "exclusive_weight": 104.0,
+        "inclusive_weight": 104.0,
+        "top_caller": "(static)",
+        "source_location": "plane.rs:342",
+        "hot_offsets": [],
+        "amdahl_speedup_if_1_5x": 1.011,
+        "amdahl_speedup_if_2_0x": 1.016,
+        "amdahl_max_ceiling": 1.033
+      },
+      {
+        "rank": 7,
+        "symbol": "interleave8",
+        "demangled": "simd::interleave8",
+        "bare_name": "interleave8",
+        "binary": "static_source",
+        "exclusive_pct": 3.21,
+        "inclusive_pct": 3.21,
+        "exclusive_weight": 104.0,
+        "inclusive_weight": 104.0,
+        "top_caller": "(static)",
+        "source_location": "simd.rs:6",
+        "hot_offsets": [],
+        "amdahl_speedup_if_1_5x": 1.011,
+        "amdahl_speedup_if_2_0x": 1.016,
+        "amdahl_max_ceiling": 1.033
+      },
+      {
+        "rank": 8,
+        "symbol": "deinterleave4",
+        "demangled": "simd::deinterleave4",
+        "bare_name": "deinterleave4",
+        "binary": "static_source",
+        "exclusive_pct": 3.21,
+        "inclusive_pct": 3.21,
+        "exclusive_weight": 104.0,
+        "inclusive_weight": 104.0,
+        "top_caller": "(static)",
+        "source_location": "simd.rs:146",
+        "hot_offsets": [],
+        "amdahl_speedup_if_1_5x": 1.011,
+        "amdahl_speedup_if_2_0x": 1.016,
+        "amdahl_max_ceiling": 1.033
+      }
+    ],
+    "warnings": []
+  },
+  "live_compress_hc9": {
+    "mode": "live_sample",
+    "total_weight": 845.0,
+    "weight_unit": "samples",
+    "exec_counters": {
+      "label": "profile_probe",
+      "exit_code": 0,
+      "wall_ms": 1326.241,
+      "cycles": 4633219486,
+      "instructions": 12323080113,
+      "ipc": 2.66,
+      "pcore_cycle_share": 0.9999,
+      "energy_mj": 5306.31,
+      "peak_rss_mb": 30.31
+    },
+    "bottleneck_shares": {},
+    "hotspots": [
+      {
+        "rank": 1,
+        "symbol": "_RNvMs_NtCs8Epj3dGi0sE_9lz4r_core8compressNtB4_7Encoder19compress_block_into",
+        "demangled": "<lz4r_core::compress::Encoder>::compress_block_into",
+        "bare_name": "compress_block_into",
+        "binary": "lz4r-bench",
+        "exclusive_pct": 72.07,
+        "inclusive_pct": 78.93,
+        "exclusive_weight": 609.0,
+        "inclusive_weight": 667.0,
+        "top_caller": "<lz4r_core::compress::Encoder>::compress_block",
+        "source_location": "compress.rs:323",
+        "hot_offsets": [
+          "+228"
+        ],
+        "amdahl_speedup_if_1_5x": 1.316,
+        "amdahl_speedup_if_2_0x": 1.563,
+        "amdahl_max_ceiling": 3.581
+      },
+      {
+        "rank": 2,
+        "symbol": "LZ4_compress_default",
+        "demangled": "LZ4_compress_default",
+        "bare_name": "LZ4_compress_default",
+        "binary": "lz4r-bench",
+        "exclusive_pct": 20.95,
+        "inclusive_pct": 21.07,
+        "exclusive_weight": 177.0,
+        "inclusive_weight": 178.0,
+        "top_caller": "lz4::block::compress_to_buffer",
+        "source_location": null,
+        "hot_offsets": [
+          "+44"
+        ],
+        "amdahl_speedup_if_1_5x": 1.075,
+        "amdahl_speedup_if_2_0x": 1.117,
+        "amdahl_max_ceiling": 1.265
+      },
+      {
+        "rank": 3,
+        "symbol": "_RNvNtCs8Epj3dGi0sE_9lz4r_core2hc11compress_hc",
+        "demangled": "lz4r_core::hc::compress_hc",
+        "bare_name": "compress_hc",
+        "binary": "lz4r-bench",
+        "exclusive_pct": 6.86,
+        "inclusive_pct": 6.86,
+        "exclusive_weight": 58.0,
+        "inclusive_weight": 58.0,
+        "top_caller": "<lz4r_core::compress::Encoder>::compress_block_into",
+        "source_location": "hc.rs:503",
+        "hot_offsets": [
+          "+8092",
+          "+9664",
+          "+6640,6648",
+          "+8144,8152"
+        ],
+        "amdahl_speedup_if_1_5x": 1.023,
+        "amdahl_speedup_if_2_0x": 1.036,
+        "amdahl_max_ceiling": 1.074
+      },
+      {
+        "rank": 4,
+        "symbol": "OUTLINED_FUNCTION_13",
+        "demangled": "OUTLINED_FUNCTION_13",
+        "bare_name": "OUTLINED_FUNCTION_13",
+        "binary": "lz4r-bench",
+        "exclusive_pct": 0.12,
+        "inclusive_pct": 0.12,
+        "exclusive_weight": 1.0,
+        "inclusive_weight": 1.0,
+        "top_caller": "LZ4_compress_fast_extState",
+        "source_location": null,
+        "hot_offsets": [
+          "+0"
+        ],
+        "amdahl_speedup_if_1_5x": 1.0,
+        "amdahl_speedup_if_2_0x": 1.001,
+        "amdahl_max_ceiling": 1.001
+      }
+    ],
+    "warnings": []
+  },
+  "live_decode_l9": {
+    "mode": "live_sample",
+    "total_weight": 845.0,
+    "weight_unit": "samples",
+    "exec_counters": {
+      "label": "profile_probe",
+      "exit_code": 0,
+      "wall_ms": 1580.432,
+      "cycles": 5497975801,
+      "instructions": 26358844500,
+      "ipc": 4.794,
+      "pcore_cycle_share": 1.0,
+      "energy_mj": 8649.507,
+      "peak_rss_mb": 40.09
+    },
+    "bottleneck_shares": {},
+    "hotspots": [
+      {
+        "rank": 1,
+        "symbol": "_RNvNtCs8Epj3dGi0sE_9lz4r_core5block19decode_mapped_input",
+        "demangled": "lz4r_core::block::decode_mapped_input",
+        "bare_name": "decode_mapped_input",
+        "binary": "lz4r-bench",
+        "exclusive_pct": 46.75,
+        "inclusive_pct": 48.4,
+        "exclusive_weight": 395.0,
+        "inclusive_weight": 409.0,
+        "top_caller": "lz4r_core::block::decode_tiled::<false, true>",
+        "source_location": "block.rs:885",
+        "hot_offsets": [
+          "+208",
+          "+68"
+        ],
+        "amdahl_speedup_if_1_5x": 1.185,
+        "amdahl_speedup_if_2_0x": 1.305,
+        "amdahl_max_ceiling": 1.878
+      },
+      {
+        "rank": 2,
+        "symbol": "_RNvMs_NtCs8Epj3dGi0sE_9lz4r_core8compressNtB4_7Encoder19compress_block_into",
+        "demangled": "<lz4r_core::compress::Encoder>::compress_block_into",
+        "bare_name": "compress_block_into",
+        "binary": "lz4r-bench",
+        "exclusive_pct": 24.14,
+        "inclusive_pct": 26.86,
+        "exclusive_weight": 204.0,
+        "inclusive_weight": 227.0,
+        "top_caller": "<lz4r_core::compress::Encoder>::compress_block",
+        "source_location": "compress.rs:323",
+        "hot_offsets": [
+          "+228"
+        ],
+        "amdahl_speedup_if_1_5x": 1.088,
+        "amdahl_speedup_if_2_0x": 1.137,
+        "amdahl_max_ceiling": 1.318
+      },
+      {
+        "rank": 3,
+        "symbol": "LZ4_compress_default",
+        "demangled": "LZ4_compress_default",
+        "bare_name": "LZ4_compress_default",
+        "binary": "lz4r-bench",
+        "exclusive_pct": 22.37,
+        "inclusive_pct": 22.37,
+        "exclusive_weight": 189.0,
+        "inclusive_weight": 189.0,
+        "top_caller": "lz4::block::compress_to_buffer",
+        "source_location": null,
+        "hot_offsets": [
+          "+44"
+        ],
+        "amdahl_speedup_if_1_5x": 1.081,
+        "amdahl_speedup_if_2_0x": 1.126,
+        "amdahl_max_ceiling": 1.288
+      },
+      {
+        "rank": 4,
+        "symbol": "_RNvNtCs8Epj3dGi0sE_9lz4r_core2hc11compress_hc",
+        "demangled": "lz4r_core::hc::compress_hc",
+        "bare_name": "compress_hc",
+        "binary": "lz4r-bench",
+        "exclusive_pct": 2.72,
+        "inclusive_pct": 2.72,
+        "exclusive_weight": 23.0,
+        "inclusive_weight": 23.0,
+        "top_caller": "<lz4r_core::compress::Encoder>::compress_block_into",
+        "source_location": "hc.rs:503",
+        "hot_offsets": [
+          "+8092",
+          "+9664",
+          "+6648",
+          "+6876"
+        ],
+        "amdahl_speedup_if_1_5x": 1.009,
+        "amdahl_speedup_if_2_0x": 1.014,
+        "amdahl_max_ceiling": 1.028
+      },
+      {
+        "rank": 5,
+        "symbol": "_RINvNtCs8Epj3dGi0sE_9lz4r_core5block11decode_coreKb0_Kb1_KBQ_KBM_KBM_EB4_",
+        "demangled": "lz4r_core::block::decode_core::<false, true, true, false, false>",
+        "bare_name": "decode_core",
+        "binary": "lz4r-bench",
+        "exclusive_pct": 1.89,
+        "inclusive_pct": 1.89,
+        "exclusive_weight": 16.0,
+        "inclusive_weight": 16.0,
+        "top_caller": "lz4r_core::block::decode_tiled::<false, true>",
+        "source_location": "block.rs:624",
+        "hot_offsets": [
+          "+168",
+          "+368",
+          "+160",
+          "+328"
+        ],
+        "amdahl_speedup_if_1_5x": 1.006,
+        "amdahl_speedup_if_2_0x": 1.01,
+        "amdahl_max_ceiling": 1.019
+      },
+      {
+        "rank": 6,
+        "symbol": "_RNvNvNtCs8Epj3dGi0sE_9lz4r_core5block19decode_mapped_input6decode",
+        "demangled": "lz4r_core::block::decode_mapped_input::decode",
+        "bare_name": "decode",
+        "binary": "lz4r-bench",
+        "exclusive_pct": 1.54,
+        "inclusive_pct": 1.66,
+        "exclusive_weight": 13.0,
+        "inclusive_weight": 14.0,
+        "top_caller": "lz4r_core::block::decode_mapped_input",
+        "source_location": "block.rs:882",
+        "hot_offsets": [
+          "+260",
+          "+236"
+        ],
+        "amdahl_speedup_if_1_5x": 1.005,
+        "amdahl_speedup_if_2_0x": 1.008,
+        "amdahl_max_ceiling": 1.016
+      },
+      {
+        "rank": 7,
+        "symbol": "_RINvNtCs8Epj3dGi0sE_9lz4r_core5block12decode_tiledKb0_Kb1_EB4_",
+        "demangled": "lz4r_core::block::decode_tiled::<false, true>",
+        "bare_name": "decode_tiled",
+        "binary": "lz4r-bench",
+        "exclusive_pct": 0.47,
+        "inclusive_pct": 50.77,
+        "exclusive_weight": 4.0,
+        "inclusive_weight": 429.0,
+        "top_caller": "lz4r_core::block::decompress_block_into",
+        "source_location": "block.rs:899",
+        "hot_offsets": [
+          "+8320,8624",
+          "+444",
+          "+788"
+        ],
+        "amdahl_speedup_if_1_5x": 1.204,
+        "amdahl_speedup_if_2_0x": 1.34,
+        "amdahl_max_ceiling": 2.031
+      },
+      {
+        "rank": 8,
+        "symbol": "_RNvNtCs8Epj3dGi0sE_9lz4r_core5block21fill_input_successors",
+        "demangled": "lz4r_core::block::fill_input_successors",
+        "bare_name": "fill_input_successors",
+        "binary": "lz4r-bench",
+        "exclusive_pct": 0.12,
+        "inclusive_pct": 0.12,
+        "exclusive_weight": 1.0,
+        "inclusive_weight": 1.0,
+        "top_caller": "lz4r_core::block::decode_mapped_input::decode",
+        "source_location": "block.rs:491",
+        "hot_offsets": [
+          "+172"
+        ],
+        "amdahl_speedup_if_1_5x": 1.0,
+        "amdahl_speedup_if_2_0x": 1.001,
+        "amdahl_max_ceiling": 1.001
+      }
+    ],
+    "warnings": []
+  },
+  "target_analyses": {
+    "hc_hotspot": {
+      "chunk_meta": {
+        "target_function": "compress_hc",
+        "file_path": "/Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/hc.rs",
+        "lines": "435-615",
+        "forbid_unsafe": true,
+        "msrv": "1.74",
+        "table_footprints": {
+          "HcTables": 1179648
+        },
+        "inlined_helpers": [
+          "begin_block",
+          "last_literals",
+          "sequence_wild"
+        ],
+        "prompt_chunk_lines": 310
+      },
+      "m2_max_estimate": {
+        "cpu_id": "m2_max",
+        "cpu_display_name": "Apple M2 Max (8P Avalanche + 4E Blizzard)",
+        "function_name": "compress_hc",
+        "working_set_kb": 1152.0,
+        "cache_residency_tier": "L2_RESIDENT",
+        "modeled_random_load_cycles": 15.0,
+        "est_cycles_per_iter": 19.38,
+        "est_effective_ipc": 0.21,
+        "simd_utilization_ratio": 1.0,
+        "primary_regime": "CACHE_OR_DRAM_LATENCY_BOUND",
+        "bottleneck_flags": [
+          "HOT_LOOP_BOUNDS_CHECKS(25_panic_edges)",
+          "STACK_FRAME_TRAFFIC_OR_SPILLS(201_sp_ops)",
+          "INT_DIV_OR_REM_IN_LOOP(8)",
+          "WORKING_SET_EXCEEDS_L1D(1152KiB>128KiB->L2_RESIDENT)",
+          "SERIAL_CURSOR_DEPENDENCY_CHAIN",
+          "HIGH_INNER_LOOP_BRANCH_DENSITY(241_cond_br)"
+        ],
+        "prescriptions": [
+          "Shrink hot table footprint (1152 KiB) toward Apple M2 Max (8P Avalanche + 4E Blizzard)'s 128 KiB L1D / 16384 KiB L2 (e.g. `u16` window-relative offsets, smaller `HASH_LOG`, or 64B cache-line-packed tag+pos buckets), OR issue 4-8 independent probes per wave to hide miss latency via MSHRs.",
+          "Hoist Rust slice bounds checks out of the inner loop using `chunks_exact(N)` or a single outer `if let Some(win) = slice.get(pos..pos + FIXED)` + `.try_into().unwrap()`.",
+          "Reduce live temporaries or separate cold slow-path table setup behind a non-inlined function boundary to avoid stack spills.",
+          "Replace integer `/` or `%` in hot loops with power-of-two bitmasks (`& ((1 << LOG) - 1)`) or `wrapping_mul` fixed-point reciprocals."
+        ],
+        "static_profile": {
+          "function_name": "compress_hc",
+          "matched_symbol": "_RNvNtCsa8GEkDdhL6U_3lib2hc11compress_hc",
+          "compile_backend": "rustc_O3_aarch64",
+          "isa": "aarch64",
+          "num_basic_blocks": 433,
+          "num_loops": 36,
+          "max_loop_depth": 6,
+          "max_simd_bits": 128,
+          "loop_vec_loads": 0,
+          "loop_vec_stores": 36,
+          "loop_vec_alu_ops": 0,
+          "loop_scalar_loads": 134,
+          "loop_scalar_stores": 88,
+          "loop_int_alu_ops": 451,
+          "loop_mul_hash_ops": 17,
+          "loop_div_rem_ops": 8,
+          "swar_ctz_xor_ops": 8,
+          "loop_cond_branches": 241,
+          "loop_select_branchless_ops": 22,
+          "loop_bounds_check_edges": 25,
+          "loop_calls": 0,
+          "has_loop_carried_load_chain": true,
+          "has_loop_carried_cursor_chain": true,
+          "asm_total_insns": 2417,
+          "asm_simd_insns": 22,
+          "asm_cond_branches": 302,
+          "asm_csel_cmov_insns": 61,
+          "asm_stack_spill_ops": 201,
+          "vectorized_remarks": [
+            "note: /opt/homebrew/Cellar/rust/1.100.1/lib/rustlib/src/rust/library/core/src/iter/range.rs:1100:12 loop-vectorize (success): vectorized loop (vectorization width: 2, interleaved count: 4)",
+            "note: /opt/homebrew/Cellar/rust/1.100.1/lib/rustlib/src/rust/library/core/src/slice/iter/macros.rs:279:24 loop-vectorize (success): vectorized loop (vectorization width: 2, interleaved count: 4)"
+          ],
+          "missed_vectorize_remarks": [
+            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/hc.rs:185:12 loop-vectorize (analysis): loop not vectorized: Cannot vectorize early exit loop with strided fault-only-first load",
+            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/hc.rs:185:12 loop-vectorize (missed): loop not vectorized",
+            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/hc.rs:296:17 loop-vectorize (analysis): loop not vectorized: unsafe dependent memory operations in loop. Use #pragma clang loop distribute(enable) to allow loop distribution to attempt to isolate the offending operations into a separate loop",
+            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/hc.rs:867:15 loop-vectorize (analysis): loop not vectorized: Cannot vectorize early exit loop with strided fault-only-first load"
+          ],
+          "mca": {
+            "available": true,
+            "mcpu": "apple-m2",
+            "mtriple": "aarch64-apple-darwin",
+            "loop_asm_insns": 4,
+            "iterations": 50,
+            "mca_ipc": 2.41,
+            "mca_uops_per_cycle": 4.22,
+            "mca_cycles_per_iter": 1.66,
+            "mca_block_rthroughput": 1.5,
+            "dependency_stall_ratio": 1.11,
+            "bottleneck_notes": [
+              "No resource or data dependency bottlenecks discovered."
+            ],
+            "top_pressure_ports": [],
+            "loop_asm_preview": [
+              "stp\tq0, q0, [x10, #-32]",
+              "add\tx0, x0, #64",
+              "stp\tq0, q0, [x10], #64",
+              "subs\tx12, x12, #64"
+            ]
+          }
+        }
+      },
+      "intel_kabylake_estimate": {
+        "cpu_id": "intel_kabylake",
+        "cpu_display_name": "Intel Core i7-8809G (Kaby Lake 4C/8T, NUC8i7HVK)",
+        "function_name": "compress_hc",
+        "working_set_kb": 1152.0,
+        "cache_residency_tier": "L3_OR_SLC_RESIDENT",
+        "modeled_random_load_cycles": 42.0,
+        "est_cycles_per_iter": 47.58,
+        "est_effective_ipc": 0.08,
+        "simd_utilization_ratio": 0.5,
+        "primary_regime": "CACHE_OR_DRAM_LATENCY_BOUND",
+        "bottleneck_flags": [
+          "HOT_LOOP_BOUNDS_CHECKS(25_panic_edges)",
+          "STACK_FRAME_TRAFFIC_OR_SPILLS(201_sp_ops)",
+          "INT_DIV_OR_REM_IN_LOOP(8)",
+          "WORKING_SET_EXCEEDS_L1D(1152KiB>32KiB->L3_OR_SLC_RESIDENT)",
+          "WORKING_SET_EXCEEDS_L2(1152KiB>256KiB)",
+          "SERIAL_CURSOR_DEPENDENCY_CHAIN",
+          "HIGH_INNER_LOOP_BRANCH_DENSITY(241_cond_br)",
+          "NARROW_128B_SIMD_ON_256B_CPU"
+        ],
+        "prescriptions": [
+          "Shrink hot table footprint (1152 KiB) toward Intel Core i7-8809G (Kaby Lake 4C/8T, NUC8i7HVK)'s 32 KiB L1D / 256 KiB L2 (e.g. `u16` window-relative offsets, smaller `HASH_LOG`, or 64B cache-line-packed tag+pos buckets), OR issue 4-8 independent probes per wave to hide miss latency via MSHRs.",
+          "Hoist Rust slice bounds checks out of the inner loop using `chunks_exact(N)` or a single outer `if let Some(win) = slice.get(pos..pos + FIXED)` + `.try_into().unwrap()`.",
+          "Reduce live temporaries or separate cold slow-path table setup behind a non-inlined function boundary to avoid stack spills.",
+          "Replace integer `/` or `%` in hot loops with power-of-two bitmasks (`& ((1 << LOG) - 1)`) or `wrapping_mul` fixed-point reciprocals."
+        ],
+        "static_profile": {
+          "function_name": "compress_hc",
+          "matched_symbol": "_RNvNtCsa8GEkDdhL6U_3lib2hc11compress_hc",
+          "compile_backend": "rustc_O3_aarch64",
+          "isa": "aarch64",
+          "num_basic_blocks": 433,
+          "num_loops": 36,
+          "max_loop_depth": 6,
+          "max_simd_bits": 128,
+          "loop_vec_loads": 0,
+          "loop_vec_stores": 36,
+          "loop_vec_alu_ops": 0,
+          "loop_scalar_loads": 134,
+          "loop_scalar_stores": 88,
+          "loop_int_alu_ops": 451,
+          "loop_mul_hash_ops": 17,
+          "loop_div_rem_ops": 8,
+          "swar_ctz_xor_ops": 8,
+          "loop_cond_branches": 241,
+          "loop_select_branchless_ops": 22,
+          "loop_bounds_check_edges": 25,
+          "loop_calls": 0,
+          "has_loop_carried_load_chain": true,
+          "has_loop_carried_cursor_chain": true,
+          "asm_total_insns": 2417,
+          "asm_simd_insns": 22,
+          "asm_cond_branches": 302,
+          "asm_csel_cmov_insns": 61,
+          "asm_stack_spill_ops": 201,
+          "vectorized_remarks": [
+            "note: /opt/homebrew/Cellar/rust/1.100.1/lib/rustlib/src/rust/library/core/src/iter/range.rs:1100:12 loop-vectorize (success): vectorized loop (vectorization width: 2, interleaved count: 4)",
+            "note: /opt/homebrew/Cellar/rust/1.100.1/lib/rustlib/src/rust/library/core/src/slice/iter/macros.rs:279:24 loop-vectorize (success): vectorized loop (vectorization width: 2, interleaved count: 4)"
+          ],
+          "missed_vectorize_remarks": [
+            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/hc.rs:185:12 loop-vectorize (analysis): loop not vectorized: Cannot vectorize early exit loop with strided fault-only-first load",
+            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/hc.rs:185:12 loop-vectorize (missed): loop not vectorized",
+            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/hc.rs:296:17 loop-vectorize (analysis): loop not vectorized: unsafe dependent memory operations in loop. Use #pragma clang loop distribute(enable) to allow loop distribution to attempt to isolate the offending operations into a separate loop",
+            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/hc.rs:867:15 loop-vectorize (analysis): loop not vectorized: Cannot vectorize early exit loop with strided fault-only-first load"
+          ],
+          "mca": {
+            "available": true,
+            "mcpu": "apple-m2",
+            "mtriple": "aarch64-apple-darwin",
+            "loop_asm_insns": 4,
+            "iterations": 50,
+            "mca_ipc": 2.41,
+            "mca_uops_per_cycle": 4.22,
+            "mca_cycles_per_iter": 1.66,
+            "mca_block_rthroughput": 1.5,
+            "dependency_stall_ratio": 1.11,
+            "bottleneck_notes": [
+              "No resource or data dependency bottlenecks discovered."
+            ],
+            "top_pressure_ports": [],
+            "loop_asm_preview": [
+              "stp\tq0, q0, [x10, #-32]",
+              "add\tx0, x0, #64",
+              "stp\tq0, q0, [x10], #64",
+              "subs\tx12, x12, #64"
+            ]
+          }
+        }
+      }
+    },
+    "decode_hotspot": {
+      "chunk_meta": {
+        "target_function": "decode_core",
+        "file_path": "/Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/block.rs",
+        "lines": "496-893",
+        "forbid_unsafe": true,
+        "msrv": "1.74",
+        "table_footprints": {},
+        "inlined_helpers": [
+          "fill_input_successors",
+          "copy_history",
+          "copy_match_chunks",
+          "read_len_ext"
+        ],
+        "prompt_chunk_lines": 500
+      },
+      "m2_max_estimate": {
+        "cpu_id": "m2_max",
+        "cpu_display_name": "Apple M2 Max (8P Avalanche + 4E Blizzard)",
+        "function_name": "decode_core",
+        "working_set_kb": 32.0,
+        "cache_residency_tier": "L1D_RESIDENT",
+        "modeled_random_load_cycles": 4.0,
+        "est_cycles_per_iter": 7.88,
+        "est_effective_ipc": 0.25,
+        "simd_utilization_ratio": 1.0,
+        "primary_regime": "SERIAL_DEPENDENCY_LATENCY_BOUND",
+        "bottleneck_flags": [
+          "HOT_LOOP_BOUNDS_CHECKS(38_panic_edges)",
+          "STACK_FRAME_TRAFFIC_OR_SPILLS(190_sp_ops)",
+          "SERIAL_CURSOR_DEPENDENCY_CHAIN",
+          "MCA_DEPENDENCY_STALL(1.66x_over_port_floor)",
+          "HIGH_INNER_LOOP_BRANCH_DENSITY(267_cond_br)"
+        ],
+        "prescriptions": [
+          "Break or shorten the loop-carried dependency chain (`IPC` is latency-capped, so shaving non-critical ALU instructions will not help): reduce chain steps via early tag/length pruning, precompute a small L1-resident transition/successor index, or unroll 2-4 independent streams/accumulators.",
+          "Hoist Rust slice bounds checks out of the inner loop using `chunks_exact(N)` or a single outer `if let Some(win) = slice.get(pos..pos + FIXED)` + `.try_into().unwrap()`.",
+          "Reduce live temporaries or separate cold slow-path table setup behind a non-inlined function boundary to avoid stack spills."
+        ],
+        "static_profile": {
+          "function_name": "decode_core",
+          "matched_symbol": "_RINvNtCsa8GEkDdhL6U_3lib5block11decode_coreKb0_KBG_KBG_KBG_KBG_EB4_",
+          "compile_backend": "rustc_O3_aarch64",
+          "isa": "aarch64",
+          "num_basic_blocks": 566,
+          "num_loops": 28,
+          "max_loop_depth": 2,
+          "max_simd_bits": 256,
+          "loop_vec_loads": 0,
+          "loop_vec_stores": 0,
+          "loop_vec_alu_ops": 0,
+          "loop_scalar_loads": 63,
+          "loop_scalar_stores": 28,
+          "loop_int_alu_ops": 285,
+          "loop_mul_hash_ops": 5,
+          "loop_div_rem_ops": 0,
+          "swar_ctz_xor_ops": 5,
+          "loop_cond_branches": 267,
+          "loop_select_branchless_ops": 4,
+          "loop_bounds_check_edges": 38,
+          "loop_calls": 0,
+          "has_loop_carried_load_chain": true,
+          "has_loop_carried_cursor_chain": true,
+          "asm_total_insns": 2568,
+          "asm_simd_insns": 79,
+          "asm_cond_branches": 359,
+          "asm_csel_cmov_insns": 13,
+          "asm_stack_spill_ops": 190,
+          "vectorized_remarks": [
+            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/block.rs:111:9 loop-vectorize (success): vectorized loop (vectorization width: 16, interleaved count: 4)",
+            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/block.rs:914:66 loop-vectorize (success): vectorized loop (vectorization width: 16, interleaved count: 4)",
+            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/block.rs:117:15 loop-vectorize (success): vectorized loop (vectorization width: 16, interleaved count: 2)",
+            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/block.rs:117:15 loop-vectorize (success): vectorized loop (vectorization width: 16, interleaved count: 4)"
+          ],
+          "missed_vectorize_remarks": [
+            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/block.rs:253:16 loop-vectorize (missed): the cost-model indicates that vectorization is not beneficial",
+            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/block.rs:253:16 loop-vectorize (missed): the cost-model indicates that interleaving is not beneficial",
+            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/block.rs:309:11 loop-vectorize (missed): loop not vectorized",
+            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/block.rs:250:15 loop-vectorize (analysis): loop not vectorized: value that could not be identified as reduction is used outside the loop"
+          ],
+          "mca": {
+            "available": true,
+            "mcpu": "apple-m2",
+            "mtriple": "aarch64-apple-darwin",
+            "loop_asm_insns": 2,
+            "iterations": 50,
+            "mca_ipc": 1.72,
+            "mca_uops_per_cycle": 3.45,
+            "mca_cycles_per_iter": 1.16,
+            "mca_block_rthroughput": 0.7,
+            "dependency_stall_ratio": 1.66,
+            "bottleneck_notes": [
+              "No resource or data dependency bottlenecks discovered."
+            ],
+            "top_pressure_ports": [],
+            "loop_asm_preview": [
+              "stp\tx9, x9, [x10], #16",
+              "subs\tx8, x8, #16"
+            ]
+          }
+        }
+      },
+      "intel_kabylake_estimate": {
+        "cpu_id": "intel_kabylake",
+        "cpu_display_name": "Intel Core i7-8809G (Kaby Lake 4C/8T, NUC8i7HVK)",
+        "function_name": "decode_core",
+        "working_set_kb": 32.0,
+        "cache_residency_tier": "L2_RESIDENT",
+        "modeled_random_load_cycles": 12.0,
+        "est_cycles_per_iter": 17.08,
+        "est_effective_ipc": 0.12,
+        "simd_utilization_ratio": 1.0,
+        "primary_regime": "CACHE_OR_DRAM_LATENCY_BOUND",
+        "bottleneck_flags": [
+          "HOT_LOOP_BOUNDS_CHECKS(38_panic_edges)",
+          "STACK_FRAME_TRAFFIC_OR_SPILLS(190_sp_ops)",
+          "WORKING_SET_EXCEEDS_L1D(32KiB>32KiB->L2_RESIDENT)",
+          "SERIAL_CURSOR_DEPENDENCY_CHAIN",
+          "MCA_DEPENDENCY_STALL(1.66x_over_port_floor)",
+          "HIGH_INNER_LOOP_BRANCH_DENSITY(267_cond_br)"
+        ],
+        "prescriptions": [
+          "Shrink hot table footprint (32 KiB) toward Intel Core i7-8809G (Kaby Lake 4C/8T, NUC8i7HVK)'s 32 KiB L1D / 256 KiB L2 (e.g. `u16` window-relative offsets, smaller `HASH_LOG`, or 64B cache-line-packed tag+pos buckets), OR issue 4-8 independent probes per wave to hide miss latency via MSHRs.",
+          "Hoist Rust slice bounds checks out of the inner loop using `chunks_exact(N)` or a single outer `if let Some(win) = slice.get(pos..pos + FIXED)` + `.try_into().unwrap()`.",
+          "Reduce live temporaries or separate cold slow-path table setup behind a non-inlined function boundary to avoid stack spills."
+        ],
+        "static_profile": {
+          "function_name": "decode_core",
+          "matched_symbol": "_RINvNtCsa8GEkDdhL6U_3lib5block11decode_coreKb0_KBG_KBG_KBG_KBG_EB4_",
+          "compile_backend": "rustc_O3_aarch64",
+          "isa": "aarch64",
+          "num_basic_blocks": 566,
+          "num_loops": 28,
+          "max_loop_depth": 2,
+          "max_simd_bits": 256,
+          "loop_vec_loads": 0,
+          "loop_vec_stores": 0,
+          "loop_vec_alu_ops": 0,
+          "loop_scalar_loads": 63,
+          "loop_scalar_stores": 28,
+          "loop_int_alu_ops": 285,
+          "loop_mul_hash_ops": 5,
+          "loop_div_rem_ops": 0,
+          "swar_ctz_xor_ops": 5,
+          "loop_cond_branches": 267,
+          "loop_select_branchless_ops": 4,
+          "loop_bounds_check_edges": 38,
+          "loop_calls": 0,
+          "has_loop_carried_load_chain": true,
+          "has_loop_carried_cursor_chain": true,
+          "asm_total_insns": 2568,
+          "asm_simd_insns": 79,
+          "asm_cond_branches": 359,
+          "asm_csel_cmov_insns": 13,
+          "asm_stack_spill_ops": 190,
+          "vectorized_remarks": [
+            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/block.rs:111:9 loop-vectorize (success): vectorized loop (vectorization width: 16, interleaved count: 4)",
+            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/block.rs:914:66 loop-vectorize (success): vectorized loop (vectorization width: 16, interleaved count: 4)",
+            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/block.rs:117:15 loop-vectorize (success): vectorized loop (vectorization width: 16, interleaved count: 2)",
+            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/block.rs:117:15 loop-vectorize (success): vectorized loop (vectorization width: 16, interleaved count: 4)"
+          ],
+          "missed_vectorize_remarks": [
+            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/block.rs:253:16 loop-vectorize (missed): the cost-model indicates that vectorization is not beneficial",
+            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/block.rs:253:16 loop-vectorize (missed): the cost-model indicates that interleaving is not beneficial",
+            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/block.rs:309:11 loop-vectorize (missed): loop not vectorized",
+            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/block.rs:250:15 loop-vectorize (analysis): loop not vectorized: value that could not be identified as reduction is used outside the loop"
+          ],
+          "mca": {
+            "available": true,
+            "mcpu": "apple-m2",
+            "mtriple": "aarch64-apple-darwin",
+            "loop_asm_insns": 2,
+            "iterations": 50,
+            "mca_ipc": 1.72,
+            "mca_uops_per_cycle": 3.45,
+            "mca_cycles_per_iter": 1.16,
+            "mca_block_rthroughput": 0.7,
+            "dependency_stall_ratio": 1.66,
+            "bottleneck_notes": [
+              "No resource or data dependency bottlenecks discovered."
+            ],
+            "top_pressure_ports": [],
+            "loop_asm_preview": [
+              "stp\tx9, x9, [x10], #16",
+              "subs\tx8, x8, #16"
+            ]
+          }
+        }
+      }
+    },
+    "simd_interleave8": {
+      "chunk_meta": {
+        "target_function": "interleave8",
+        "file_path": "/Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/simd.rs",
+        "lines": "6-56",
+        "forbid_unsafe": true,
+        "msrv": "1.74",
+        "table_footprints": {},
+        "inlined_helpers": [],
+        "prompt_chunk_lines": 54
+      },
+      "m2_max_estimate": {
+        "cpu_id": "m2_max",
+        "cpu_display_name": "Apple M2 Max (8P Avalanche + 4E Blizzard)",
+        "function_name": "interleave8",
+        "working_set_kb": 32.0,
+        "cache_residency_tier": "L1D_RESIDENT",
+        "modeled_random_load_cycles": 4.0,
+        "est_cycles_per_iter": 9.46,
+        "est_effective_ipc": 3.91,
+        "simd_utilization_ratio": 1.0,
+        "primary_regime": "SIMD_OR_MEMORY_BANDWIDTH_BOUND",
+        "bottleneck_flags": [
+          "STACK_FRAME_TRAFFIC_OR_SPILLS(12_sp_ops)"
+        ],
+        "prescriptions": [
+          "Loop already uses 1024-bit wide operations (`est_ipc=3.91`): focus on fusing multi-pass memory reads/writes to stay inside 128 KiB L1D, eliminating stack temporaries, and tuning tile size (`32B`/`64B`/`128B`).",
+          "Reduce live temporaries or separate cold slow-path table setup behind a non-inlined function boundary to avoid stack spills."
+        ],
+        "static_profile": {
+          "function_name": "interleave8",
+          "matched_symbol": "_RNvNtCsa8GEkDdhL6U_3lib4simd11interleave8",
+          "compile_backend": "rustc_O3_aarch64",
+          "isa": "aarch64",
+          "num_basic_blocks": 41,
+          "num_loops": 1,
+          "max_loop_depth": 1,
+          "max_simd_bits": 1024,
+          "loop_vec_loads": 0,
+          "loop_vec_stores": 2,
+          "loop_vec_alu_ops": 26,
+          "loop_scalar_loads": 16,
+          "loop_scalar_stores": 0,
+          "loop_int_alu_ops": 3,
+          "loop_mul_hash_ops": 0,
+          "loop_div_rem_ops": 0,
+          "swar_ctz_xor_ops": 0,
+          "loop_cond_branches": 1,
+          "loop_select_branchless_ops": 0,
+          "loop_bounds_check_edges": 0,
+          "loop_calls": 0,
+          "has_loop_carried_load_chain": false,
+          "has_loop_carried_cursor_chain": false,
+          "asm_total_insns": 355,
+          "asm_simd_insns": 24,
+          "asm_cond_branches": 28,
+          "asm_csel_cmov_insns": 1,
+          "asm_stack_spill_ops": 12,
+          "vectorized_remarks": [
+            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/simd.rs:139:18 loop-vectorize (success): vectorized loop (vectorization width: 8, interleaved count: 1)"
+          ],
+          "missed_vectorize_remarks": [
+            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/simd.rs:47:18 loop-vectorize (analysis): loop not vectorized: runtime pointer checks needed. Enable vectorization of this loop with '#pragma clang loop vectorize(enable)' when compiling with -Os/-Oz",
+            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/simd.rs:47:18 loop-vectorize (missed): the cost-model indicates that vectorization is not beneficial",
+            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/simd.rs:47:18 loop-vectorize (missed): the cost-model indicates that interleaving is not beneficial",
+            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/simd.rs:177:9 loop-vectorize (analysis): loop not vectorized: cannot prove it is safe to reorder memory operations"
+          ],
+          "mca": {
+            "available": true,
+            "mcpu": "apple-m2",
+            "mtriple": "aarch64-apple-darwin",
+            "loop_asm_insns": 37,
+            "iterations": 50,
+            "mca_ipc": 3.91,
+            "mca_uops_per_cycle": 5.6,
+            "mca_cycles_per_iter": 9.46,
+            "mca_block_rthroughput": 8.8,
+            "dependency_stall_ratio": 1.07,
+            "bottleneck_notes": [
+              "No resource or data dependency bottlenecks discovered."
+            ],
+            "top_pressure_ports": [],
+            "loop_asm_preview": [
+              "sub\tx25, x21, #4",
+              "sub\tx26, x23, #4",
+              "sub\tx27, x24, #4",
+              "sub\tx28, x20, #4",
+              "sub\tx30, x7, #4",
+              "ldp\ts4, s6, [x19, #-4]",
+              "ld1.s\t{ v4 }[1], [x25]",
+              "ld1.s\t{ v4 }[2], [x26]",
+              "ld1.s\t{ v4 }[3], [x27]",
+              "ld1.s\t{ v6 }[1], [x21]",
+              "ld1.s\t{ v6 }[2], [x23]",
+              "ld1.s\t{ v6 }[3], [x24]",
+              "ldp\ts5, s7, [x22, #-4]",
+              "ld1.s\t{ v5 }[1], [x28]",
+              "ld1.s\t{ v5 }[2], [x30]",
+              "ldp\ts17, s19, [x5, #-4]"
+            ]
+          }
+        }
+      },
+      "intel_kabylake_estimate": {
+        "cpu_id": "intel_kabylake",
+        "cpu_display_name": "Intel Core i7-8809G (Kaby Lake 4C/8T, NUC8i7HVK)",
+        "function_name": "interleave8",
+        "working_set_kb": 32.0,
+        "cache_residency_tier": "L2_RESIDENT",
+        "modeled_random_load_cycles": 12.0,
+        "est_cycles_per_iter": 9.46,
+        "est_effective_ipc": 3.91,
+        "simd_utilization_ratio": 1.0,
+        "primary_regime": "SIMD_OR_MEMORY_BANDWIDTH_BOUND",
+        "bottleneck_flags": [
+          "STACK_FRAME_TRAFFIC_OR_SPILLS(12_sp_ops)"
+        ],
+        "prescriptions": [
+          "Loop already uses 1024-bit wide operations (`est_ipc=3.91`): focus on fusing multi-pass memory reads/writes to stay inside 32 KiB L1D, eliminating stack temporaries, and tuning tile size (`32B`/`64B`/`128B`).",
+          "Reduce live temporaries or separate cold slow-path table setup behind a non-inlined function boundary to avoid stack spills."
+        ],
+        "static_profile": {
+          "function_name": "interleave8",
+          "matched_symbol": "_RNvNtCsa8GEkDdhL6U_3lib4simd11interleave8",
+          "compile_backend": "rustc_O3_aarch64",
+          "isa": "aarch64",
+          "num_basic_blocks": 41,
+          "num_loops": 1,
+          "max_loop_depth": 1,
+          "max_simd_bits": 1024,
+          "loop_vec_loads": 0,
+          "loop_vec_stores": 2,
+          "loop_vec_alu_ops": 26,
+          "loop_scalar_loads": 16,
+          "loop_scalar_stores": 0,
+          "loop_int_alu_ops": 3,
+          "loop_mul_hash_ops": 0,
+          "loop_div_rem_ops": 0,
+          "swar_ctz_xor_ops": 0,
+          "loop_cond_branches": 1,
+          "loop_select_branchless_ops": 0,
+          "loop_bounds_check_edges": 0,
+          "loop_calls": 0,
+          "has_loop_carried_load_chain": false,
+          "has_loop_carried_cursor_chain": false,
+          "asm_total_insns": 355,
+          "asm_simd_insns": 24,
+          "asm_cond_branches": 28,
+          "asm_csel_cmov_insns": 1,
+          "asm_stack_spill_ops": 12,
+          "vectorized_remarks": [
+            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/simd.rs:139:18 loop-vectorize (success): vectorized loop (vectorization width: 8, interleaved count: 1)"
+          ],
+          "missed_vectorize_remarks": [
+            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/simd.rs:47:18 loop-vectorize (analysis): loop not vectorized: runtime pointer checks needed. Enable vectorization of this loop with '#pragma clang loop vectorize(enable)' when compiling with -Os/-Oz",
+            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/simd.rs:47:18 loop-vectorize (missed): the cost-model indicates that vectorization is not beneficial",
+            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/simd.rs:47:18 loop-vectorize (missed): the cost-model indicates that interleaving is not beneficial",
+            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/simd.rs:177:9 loop-vectorize (analysis): loop not vectorized: cannot prove it is safe to reorder memory operations"
+          ],
+          "mca": {
+            "available": true,
+            "mcpu": "apple-m2",
+            "mtriple": "aarch64-apple-darwin",
+            "loop_asm_insns": 37,
+            "iterations": 50,
+            "mca_ipc": 3.91,
+            "mca_uops_per_cycle": 5.6,
+            "mca_cycles_per_iter": 9.46,
+            "mca_block_rthroughput": 8.8,
+            "dependency_stall_ratio": 1.07,
+            "bottleneck_notes": [
+              "No resource or data dependency bottlenecks discovered."
+            ],
+            "top_pressure_ports": [],
+            "loop_asm_preview": [
+              "sub\tx25, x21, #4",
+              "sub\tx26, x23, #4",
+              "sub\tx27, x24, #4",
+              "sub\tx28, x20, #4",
+              "sub\tx30, x7, #4",
+              "ldp\ts4, s6, [x19, #-4]",
+              "ld1.s\t{ v4 }[1], [x25]",
+              "ld1.s\t{ v4 }[2], [x26]",
+              "ld1.s\t{ v4 }[3], [x27]",
+              "ld1.s\t{ v6 }[1], [x21]",
+              "ld1.s\t{ v6 }[2], [x23]",
+              "ld1.s\t{ v6 }[3], [x24]",
+              "ldp\ts5, s7, [x22, #-4]",
+              "ld1.s\t{ v5 }[1], [x28]",
+              "ld1.s\t{ v5 }[2], [x30]",
+              "ldp\ts17, s19, [x5, #-4]"
+            ]
+          }
+        }
+      }
+    }
+  }
+}
