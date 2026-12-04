@@ -52,22 +52,25 @@ def main() -> int:
     if bench_bin.is_file() and dickens.is_file():
         print("\n=== 2A. LIVE HOTSPOT DISCOVERY: `lz4r` HC-9 COMPRESSION (Silesia `dickens`) ===")
         comp_rep = discover_hotspots_live(
-            [str(bench_bin), "spin", str(dickens), "9", "1", "0"],
+            [str(bench_bin), "spin", str(dickens), "9", "3", "0"],
             cwd=lz4r,
             sample_seconds=1,
+            warmup_seconds=1.5,
             top_k=8,
         )
         receipt["live_compress_hc9"] = comp_rep.to_dict()
         if comp_rep.exec_counters:
             ec = comp_rep.exec_counters
+            pcore = f"{ec.pcore_cycle_share * 100:.1f}%" if ec.pcore_cycle_share is not None else "unknown"
             print(
                 f"  PMU: wall={ec.wall_ms:.1f}ms | cycles={ec.cycles:,} | insns={ec.instructions:,} | "
-                f"IPC={ec.ipc:.3f} | P-core={ec.pcore_cycle_share*100:.1f}%"
+                f"IPC={ec.ipc:.3f} | P-core={pcore}"
             )
         for h in comp_rep.hotspots[:5]:
+            amdahl = f"{h.amdahl_speedup_if_2_0x:.3f}x" if h.amdahl_speedup_if_2_0x is not None else "unavailable"
             print(
                 f"  #{h.rank} excl={h.exclusive_pct:5.1f}% incl={h.inclusive_pct:5.1f}% "
-                f"amdahl@2x={h.amdahl_speedup_if_2_0x:.3f}x  {h.demangled}  [{h.source_location or '-'}]"
+                f"amdahl@2x={amdahl}  {h.demangled}  [{h.source_location or '-'}]"
             )
         for h in comp_rep.hotspots:
             if "lz4r_core" in h.demangled:
@@ -76,22 +79,25 @@ def main() -> int:
 
         print("\n=== 2B. LIVE HOTSPOT DISCOVERY: `lz4r` BLOCK DECODE (Silesia `dickens` L9) ===")
         dec_rep = discover_hotspots_live(
-            [str(bench_bin), "spin", str(dickens), "9", "1", "1"],
+            [str(bench_bin), "spin", str(dickens), "9", "3", "1"],
             cwd=lz4r,
             sample_seconds=1,
+            warmup_seconds=1.5,
             top_k=8,
         )
         receipt["live_decode_l9"] = dec_rep.to_dict()
         if dec_rep.exec_counters:
             ec = dec_rep.exec_counters
+            pcore = f"{ec.pcore_cycle_share * 100:.1f}%" if ec.pcore_cycle_share is not None else "unknown"
             print(
                 f"  PMU: wall={ec.wall_ms:.1f}ms | cycles={ec.cycles:,} | insns={ec.instructions:,} | "
-                f"IPC={ec.ipc:.3f} | P-core={ec.pcore_cycle_share*100:.1f}%"
+                f"IPC={ec.ipc:.3f} | P-core={pcore}"
             )
         for h in dec_rep.hotspots[:5]:
+            amdahl = f"{h.amdahl_speedup_if_2_0x:.3f}x" if h.amdahl_speedup_if_2_0x is not None else "unavailable"
             print(
                 f"  #{h.rank} excl={h.exclusive_pct:5.1f}% incl={h.inclusive_pct:5.1f}% "
-                f"amdahl@2x={h.amdahl_speedup_if_2_0x:.3f}x  {h.demangled}  [{h.source_location or '-'}]"
+                f"amdahl@2x={amdahl}  {h.demangled}  [{h.source_location or '-'}]"
             )
         for h in dec_rep.hotspots:
             if "lz4r_core" in h.demangled:
@@ -109,14 +115,10 @@ def main() -> int:
         print(f"\n=== 3. SURGICAL CHUNK + CROSS-CPU FORENSICS: `{fn_name}` ===")
         chunk = extract_optimization_chunk(core_src, fn_name)
         ws_kb = (sum(chunk.table_footprints.values()) / 1024.0) if chunk.table_footprints else 32.0
-        sprof = analyze_source_function(chunk.file_path, chunk.target_function, cpu="m2_max")
-        if chunk.outer_entry_symbol and sprof.num_loops == 0:
-            alt = analyze_source_function(chunk.file_path, chunk.outer_entry_symbol, cpu="m2_max")
-            if alt.num_loops > sprof.num_loops or alt.num_basic_blocks > sprof.num_basic_blocks:
-                alt.function_name = chunk.target_function
-                sprof = alt
-        est_m2 = evaluate_cpu_cost(sprof, "m2_max", working_set_kb=ws_kb, forbid_unsafe=chunk.forbid_unsafe, family=fam)
-        est_x86 = evaluate_cpu_cost(sprof, "intel_kabylake", working_set_kb=ws_kb, forbid_unsafe=chunk.forbid_unsafe, family=fam)
+        sprof_m2 = analyze_source_function(chunk.file_path, chunk.target_function, cpu="m2_max")
+        sprof_x86 = analyze_source_function(chunk.file_path, chunk.target_function, cpu="intel_kabylake")
+        est_m2 = evaluate_cpu_cost(sprof_m2, "m2_max", working_set_kb=ws_kb, forbid_unsafe=chunk.forbid_unsafe, family=fam)
+        est_x86 = evaluate_cpu_cost(sprof_x86, "intel_kabylake", working_set_kb=ws_kb, forbid_unsafe=chunk.forbid_unsafe, family=fam)
 
         dossier = render_synthesis_dossier(
             core_src,

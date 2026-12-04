@@ -364,12 +364,15 @@ int main(int argc, char **argv) {{
 
 
 def _classify_failures(passed: list[str], failed: list[dict[str, str]], exit_code: int) -> tuple[str, str]:
-    if exit_code >= 128 or any("PANIC" in f["detail"] for f in failed):
+    if exit_code < 0 or exit_code >= 128 or any("PANIC" in f["detail"] for f in failed):
         sample = failed[0]["detail"] if failed else f"signal_exit={exit_code}"
         return (
             "PANIC_OR_CRASH",
             f"Candidate panicked or crashed ({sample}). Check slice bounds `pos + TILE <= len` on short/empty inputs and unaligned pointer casts.",
         )
+
+    if not failed:
+        return ("EXEC_FAILED", f"Differential harness did not complete its cases (exit_code={exit_code}).")
 
     if any("CANARY_OOB" in f["detail"] for f in failed):
         sample = next(f for f in failed if "CANARY_OOB" in f["detail"])
@@ -479,10 +482,12 @@ def run_differential_micro_fuzz(
                 c_name, detail = rest.split("|", 1) if "|" in rest else ("unknown", rest)
                 failed.append({"case": c_name, "detail": detail})
 
-        if run_p.returncode != 0 or failed:
+        expected = {"empty_0b", "tiny_1b", "subvec_15b", "aligned_64b", "odd_prime_79b",
+                    "rle_overlap_257b", "mixed_text_and_noise_521b"}
+        if run_p.returncode != 0 or failed or set(passed) != expected:
             cat, summary = _classify_failures(passed, failed, run_p.returncode)
             return DiffTestVerdict(
-                ok=True,
+                ok=cat not in ("PANIC_OR_CRASH", "EXEC_FAILED"),
                 parity_passed=False,
                 bug_category=cat,
                 diagnostic_summary=summary,
@@ -498,6 +503,7 @@ def run_differential_micro_fuzz(
                 rounds=abba_rounds,
                 baseline_label="baseline",
                 candidate_label="candidate",
+                fixed_work=True,
             )
 
         sp_str = f" (ABBA cycle speedup={abba_res.cycle_reduction_ratio:.3f}x, wall={abba_res.wall_speedup:.3f}x)" if (abba_res and abba_res.ok) else ""

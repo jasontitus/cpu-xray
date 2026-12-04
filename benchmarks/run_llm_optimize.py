@@ -26,9 +26,11 @@ sys.path.insert(0, str(ROOT / "src"))
 from cpu_xray.autotuner import (
     build_llm_optimization_prompt,
     evaluate_and_sweep_llm_response,
+    require_spliceable_chunk,
     splice_candidate_into_file_text,
 )
 from cpu_xray.hotspot import extract_optimization_chunk
+from cpu_xray.profiler import accepts_optimization
 
 
 def _resolve_api_credentials(api_base: str, api_key_env: str) -> tuple[str, str]:
@@ -90,8 +92,9 @@ def main() -> int:
     ap.add_argument("--project-root", default="")
     ap.add_argument("--test-cmd", default="")
     ap.add_argument("--build-cmd", default="")
-    ap.add_argument("--base-bench", default="")
-    ap.add_argument("--cand-bench", default="")
+    ap.add_argument("--base-bench", default="", help="Direct baseline binary performing equal fixed work; no shell-wrapper children")
+    ap.add_argument("--cand-bench", default="", help="Direct candidate binary performing the same fixed work")
+    ap.add_argument("--fixed-work", action="store_true", help="Confirm both benchmarks perform equal fixed work")
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--apply-winner", action="store_true")
     ap.add_argument("--out-json", default="", help="Optional path to save full 2-turn JSON receipt")
@@ -137,15 +140,13 @@ def main() -> int:
             baseline_bench_cmd=args.base_bench or None,
             candidate_bench_cmd=args.cand_bench or None,
             abba_rounds=args.rounds,
+            fixed_work=args.fixed_work,
         )
         history.append({"turn": turn_idx, "raw_reply": reply, "evaluation": rep.to_dict()})
 
-        if rep.parity_passed:
-            if best_report is None:
-                best_report = rep
-            elif rep.abba_result and best_report.abba_result:
-                if rep.abba_result.cycle_reduction_ratio > best_report.abba_result.cycle_reduction_ratio:
-                    best_report = rep
+        accepted = accepts_optimization(rep.abba_result, parity_passed=rep.parity_passed)
+        if accepted and (best_report is None or rep.abba_result.cycle_reduction_ratio > best_report.abba_result.cycle_reduction_ratio):
+            best_report = rep
 
         verdict_str = rep.abba_result.verdict if rep.abba_result else ("PARITY_OK" if rep.parity_passed else "FAILED")
         print(
@@ -154,7 +155,7 @@ def main() -> int:
             file=sys.stderr,
         )
 
-        if rep.parity_passed and rep.abba_result and rep.abba_result.verdict == "VERIFIED_FASTER":
+        if accepted:
             break
         if turn_idx < args.turns:
             messages.append(
@@ -164,9 +165,12 @@ def main() -> int:
                 }
             )
 
-    if args.apply_winner and best_report and best_report.parity_passed and best_report.winning_code:
+    if (args.apply_winner and best_report and best_report.winning_code
+            and accepts_optimization(best_report.abba_result, parity_passed=best_report.parity_passed)):
         src = Path(args.source).resolve()
-        chunk = extract_optimization_chunk(src.parent if src.is_file() else src, args.function)
+        chunk_root = src.parent if src.is_file() and src.suffix == ".rs" else src
+        chunk = extract_optimization_chunk(chunk_root, args.function, cpu=cpus[0])
+        require_spliceable_chunk(chunk)
         orig_txt = Path(chunk.file_path).read_text(encoding="utf-8")
         Path(chunk.file_path).write_text(
             splice_candidate_into_file_text(orig_txt, chunk.start_line, chunk.end_line, best_report.winning_code),
@@ -187,7 +191,7 @@ def main() -> int:
         out_p.write_text(json.dumps(receipt, indent=2), encoding="utf-8")
     else:
         print(json.dumps(receipt, indent=2))
-    return 0 if (best_report and best_report.parity_passed) else 2
+    return 0 if best_report else 2
 
 
 if __name__ == "__main__":

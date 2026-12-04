@@ -31,13 +31,13 @@ In a real CPU codebase like [`lz4r`](https://github.com/jasontitus/lz4r) (~620 K
 └────────────────────────────────────┬───────────────────────────────────────┘
                                      ▼
 ┌────────────────────────────────────────────────────────────────────────────┐
-│ 3. DIAGNOSE & PROMPT (`cpu-xray analyze` / `cpu-xray dossier`)             │
-│    • Compiles crate/file at `-O3` with vectorization remarks, builds exact │
-│      CFG Dominators (`Dom(u)`), detects `panic_bounds_check` edges &       │
-│      `phi -> gep -> load -> phi` dependency chains, and simulates inner    │
-│      loops in `llvm-mca -bottleneck-analysis`.                             │
-│    • Evaluates 5-Regime CPU Physics across target CPUs (e.g. M2 Max + x86) │
-│      and emits Turn-1 Guardrails (~115 tok) + Turn-2 Forensics (~230 tok). │
+│ 3. MODEL & PROMPT (`cpu-xray analyze` / `cpu-xray dossier`)               │
+│    • Compiles synthetic crate/file codegen with explicit provenance.     │
+│      This is not automatically the workload's release/LTO artifact.     │
+│    • Computes CFG/dependency evidence and heuristic-region llvm-mca.     │
+│      Loop selection and cache tiers are hypotheses, not measurements.   │
+│    • Generates independent supported-target evidence; unavailable       │
+│      symbols/targets have no cycle estimate and cannot win tuning.      │
 └────────────────────────────────────┬───────────────────────────────────────┘
                                      ▼
 ┌────────────────────────────────────────────────────────────────────────────┐
@@ -51,6 +51,11 @@ In a real CPU codebase like [`lz4r`](https://github.com/jasontitus/lz4r) (~620 K
 ---
 
 ## 2. Live Empirical Results on `Apple M2 Max` & `../lz4r`
+
+The captures below are historical. Older dossier versions reused primary-CPU
+analysis across targets and could fall back to unrelated symbols or default
+working sets. They are not validation of the current static predictions;
+current acceptance requires matching provenance and measured equal-work gains.
 
 Full machine-readable telemetry is archived in [`docs/receipts/lz4r_xray_live_receipt.json`](receipts/lz4r_xray_live_receipt.json).
 

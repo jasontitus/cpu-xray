@@ -22,6 +22,7 @@ Verify `quiet_for_timing: true` and inspect actual L1D -> L2 -> SLC/L3 -> DRAM p
 ./scripts/cpu-xray host-status --mem-probe --max-kb 65536
 ```
 Do not run acceptance timings while heavy builds, tests, or background jobs inflate `loadavg_1m`.
+The probe measures the current host; the static cost model does not ingest these measurements automatically.
 
 ### Step 2: Outer Layer — Discover Amdahl Hotspots (Match the Real Workload!)
 **CRITICAL:** A profile is only as truthful as the workload command you hand it (e.g. `lz4 -b1` runs multithreaded frame compression, NOT `LZ4_compress_HC(..., 1)`).
@@ -29,6 +30,20 @@ Do not run acceptance timings while heavy builds, tests, or background jobs infl
   ```bash
   ./scripts/cpu-xray discover --cwd <repo_dir> -- <bench_binary> <args...>
   ```
+  Use `--warmup-seconds <delay>` to exclude known setup from sampling, and keep the process alive for the delay plus the sampling interval. Check the sampled functions to confirm setup is excluded. Counters cover a separate whole-process run, not that interval. Do not treat sparse samples as a precise Amdahl estimate; hidden system frames remain in its denominator. Blocked or multiple-thread stacks make CPU-work leverage uncertain: Amdahl estimates are unavailable, not thread-stack percentages presented as speedup predictions.
+- **For exact release instructions and inline source**, opt into raw Time Profiler sampling on macOS (requires Xcode `xcrun xctrace` and LLVM `llvm-symbolizer` / `llvm-objdump`):
+  ```bash
+  ./scripts/cpu-xray discover --instructions --seconds 2 --warmup-seconds 0.5 \
+    --trace-output /tmp/workload.trace -- <release_bench_binary> <args...>
+  ./scripts/cpu-xray discover --instructions --trace /tmp/workload.trace \
+    --binary <same_release_bench_binary> --debug-file <matching.dSYM> --warmup-seconds 0.5 --json
+  ```
+  Preserve that optimized artifact and its matching DWARF/dSYM. Instruction import needs raw `time-sample` Running / Timer Fired leaf PCs; an aggregated call tree, biased `time-profile` address, or caller return address is not an exact sampled PC. `--binary` requires `--trace --instructions`; `--trace-output` saves live instruction captures only. Default discovery without `--instructions` remains `/usr/bin/sample`.
+  Build with full optimized DWARF (C/C++ `-O3 -g`, Rust release `debug = 2` without stripping); generate and preserve the matching dSYM before cleaning debug-map objects. Missing or never-emitted debug information cannot be reconstructed from assembly. `--debug-file` selects a DWARF file or dSYM for either live or saved `--instructions`. Otherwise an adjacent `<binary>.dSYM` is selected when present, with executable/debug-map fallback only when no separate artifact is selected. UUID/architecture verification is mandatory: bad selected debug artifacts reject DWARF without silently falling back, while exact instructions still come only from the verified executable.
+  Verify artifact SHA-256, Mach-O UUID/architecture, runtime load address, and ASLR-corrected object PCs. Inspect each actual release instruction and its small same-function context alongside **all available DWARF inline frames**, innermost to outermost, with file/line/column; missing debug information is not a complete chain. JSON preserves the full evidence. Reject guessed instructions or mismatched binaries; heed unavailable/coverage warnings. Weights belong once to sampled PCs, not to every inline frame, and percentages retain the full workload denominator.
+  Inspect separate debug artifact identity and per-site symbolizer/source status. Weighted instruction coverage is not source availability: innermost source coverage requires a known file/positive line; multi-frame inline coverage means at least two supplied frames, never proof of complete inline ancestry. Both retain the full workload denominator.
+  For compiler-outlined helpers, inspect separately labeled native caller contexts. Raw return/LR evidence must resolve to a verified call instruction in the matching image; it is not another sampled PC. Contextual coverage counts a known source line in any supplied caller frame, not recovered helper source. Shared helpers retain distinct callers/weights; never add contextual weights to leaf heat or replace missing leaf inline frames with caller frames.
+  These are execution samples, **not causal cache-miss, branch-mispredict, or stall-event counts**. PMU counters are a separate whole-process execution. Keep the workload alive through warmup plus sampling, and inspect capture/exit warnings: a time-limited recording may stop the target rather than prove successful workload completion.
 - **If targeting a specific C/C++ library API without a dedicated CLI benchmark**, use `c-harness` (zero boilerplate C files needed!):
   ```bash
   # Discover hotspots on exact API call:
@@ -57,17 +72,18 @@ Do not run acceptance timings while heavy builds, tests, or background jobs infl
    ```bash
    ./scripts/cpu-xray dossier --phase full --source <src_dir_or_file> --function <hotspot_fn_or_file:line> --cpus local,intel_kabylake --family <hint>
    ```
-3. **State a falsifiable hypothesis** tied to the diagnosed `primary_regime` before editing code. Consult [references/REGIME_PLAYBOOK.md](./references/REGIME_PLAYBOOK.md) for regime-specific transforms.
+   For C/C++, pass the source translation unit and, when available, `--compile-commands <build/compile_commands.json>`. For header targets or ambiguous directories also pass `--translation-unit <source.c>`. `extract-chunk`, `analyze`, and `dossier` accept repeated `--cflag=-DNAME=VALUE` / `--cflag=-UNAME` overrides. Inspect preprocessing provenance: active compiler-selected definitions are required; failed/ambiguous preprocessing must not fall back to raw inactive branches. Without a database, the reported context is synthetic for the requested target. Preprocessed text is not verbatim source; candidate application requires independently verified original function bounds and rejects ambiguous macro-generated definitions.
+3. **State a falsifiable hypothesis** using the modeled `primary_regime` and workload evidence before editing code. Static table sizes, assumed cache latencies and branch probabilities are not measured bottlenecks. Unsupported CPU/symbol analysis must remain unavailable, not a tuning winner. Consult [references/REGIME_PLAYBOOK.md](./references/REGIME_PLAYBOOK.md) for candidate transforms.
 
 ### Step 4: Edit & Static Codegen Gate (Before Timing!)
 Edit the target function (or expose 1–3 compile-time `const` / `#ifndef` tuning knobs) and run the Turn-2 static check:
 ```bash
 ./scripts/cpu-xray dossier --phase turn2 --source <edited_file> --function <target_fn> --cpus local
 ```
-Confirm the compiler actually emitted the intended codegen change (for example: `bounds_panics_in_loop` dropped, `max_simd_bits` rose to `128b`/`256b`, `sp_ops` spills shrank, or `llvm-mca` `dep_stall_ratio` decreased).
+Treat the dossier as **synthetic codegen evidence**, not proof about the release binary: its standalone compiler invocation can differ from Cargo/LTO/features. Inspect the matching release artifact's instructions before claiming an actual codegen change. Confirm target/symbol identity and reported compiler/MCA provenance. Heuristic loop selection is not sampled hot-loop attribution. A decrease in synthetic bounds checks or spills suggests an experiment; it does not establish a speedup.
 
 ### Step 5: Correctness, Canary Micro-Fuzzing & Const Sweeping
-1. Run the project's full native test suite (`cargo test`, `ctest`, etc.).
+1. Run the project's tests covering the changed code, its callers, and named edge cases after the final edit. Use the full native suite only when no narrower checks cover the change.
 2. For isolated byte/buffer transforms (`fn(inp: &[u8], out: &mut [u8]) -> usize`) or reductions, run the 7-regime (`0B`, `1B`, `15B`, `64B`, `79B` prime, `257B` RLE overlap, `521B` mixed) canary verifier:
    ```bash
    ./scripts/cpu-xray diff-test --baseline <ref.rs> --candidate <cand.rs> --function <fn> --abi byte_transform
@@ -78,16 +94,18 @@ Confirm the compiler actually emitted the intended codegen change (for example: 
      --project-root <repo_dir> --test-cmd "cargo test --quiet" \
      --build-cmd "cargo build --release" \
      --base-bench "/tmp/xray_frozen_baseline <args>" \
-     --cand-bench "<release_bench_binary> <args>" --rounds 3
+     --cand-bench "<release_bench_binary> <args>" --fixed-work --rounds 3
    ```
 
 ### Step 6: Palindromic ABBA Hardware-Counter Acceptance Gate
 Rebuild the release binary (never overlapping compilation with timing) and compare against `/tmp/xray_frozen_baseline`:
 ```bash
-./scripts/cpu-xray abba --rounds 5 --cwd <repo_dir> \
+./scripts/cpu-xray abba --fixed-work --rounds 5 --cwd <repo_dir> \
   --base "/tmp/xray_frozen_baseline <args>" \
   --cand "<release_bench_binary> <args>"
 ```
-- **Accept** ONLY when `verdict == "VERIFIED_FASTER"` AND `min_pcore_share >= 0.90`.
-- **Re-run** if `verdict == "NOISY_OR_ECORE_DRIFT"` (`min_pcore_share < 0.85` or `noise_cv_pct > 8%`).
-- **Revert cleanly** (`git checkout -- <file>`) on `REGRESSION` or `NEAR_PARITY` that adds complexity without measurable cycle reduction.
+- **Equal work is mandatory:** `--fixed-work` attests both commands execute the same input and fixed operation count. Never compare total cycles for duration-limited `spin` runs; faster code simply performs more work. Execute the benchmark directly, not a shell that launches a different measured child.
+- **Accept** only with passing correctness, `VERIFIED_FASTER`, available hardware-counter/residency evidence, `min_pcore_share >= 0.90`, `noise_cv_pct <= 8`, and a quiet host. Wall-only results or unknown residency are not hardware verification.
+- **Re-run** noisy/core-drift results under controlled conditions; do not accept a large apparent gain as an exception to noise gates.
+- **Revert only your candidate edits** on regression or near-parity without meaningful benefit. Preserve unrelated work.
+- **Continue the optimization loop:** one rejected candidate is not a completed optimization search. Use its counter/codegen movement to revise the hypothesis. Report explicitly when the skill fails to identify a measurable improvement; never imply that absence of one proves none exists.

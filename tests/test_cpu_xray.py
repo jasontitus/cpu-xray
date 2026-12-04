@@ -119,6 +119,81 @@ pub fn walk_chain(tbl: &MatchTables, mut pos: usize, steps: usize) -> usize {
             self.assertIn("fn hash4", chunk.assembled_prompt_chunk)
             self.assertIn("const HASH_LOG", chunk.assembled_prompt_chunk)
 
+    def test_rust_array_parameters_infer_dossier_working_set(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            source = root / "hc.rs"
+            source.write_text(
+                """
+const HASH_LOG: u32 = 18;
+pub struct Unrelated { unused: [u64; 1 << 20] }
+pub trait Declared {
+    fn declaration(&self, chain: &[u16; 1 << 16]);
+}
+pub fn search<'a>(
+    head: &'a mut [u32; 1 << HASH_LOG],
+    chain: &[u16; 1 << 16],
+    mut pos: usize,
+    steps: usize,
+) -> usize {
+    let view: &[u32; 1 << HASH_LOG] = head;
+    let mut acc = 0;
+    for _ in 0..steps {
+        pos = chain[pos & 0xffff] as usize;
+        acc ^= view[pos] as usize;
+    }
+    acc
+}
+pub fn shifted_result() -> [u8; 16 >> 1] {
+    [0; 8]
+}
+""",
+                encoding="utf-8",
+            )
+            # Same-named constants from another module must not size these parameters.
+            (root / "other.rs").write_text("const HASH_LOG: u32 = 12;\n", encoding="utf-8")
+            for path in (source, root):
+                with self.subTest(path=path):
+                    chunk = extract_optimization_chunk(path, "search")
+                    self.assertEqual(chunk.table_footprints, {
+                        "parameter:head": 1 << 20,
+                        "parameter:chain": 1 << 17,
+                    })
+                    self.assertIn("parameter:head: 1024.0 KiB", chunk.assembled_prompt_chunk)
+                    self.assertNotIn("shifted_result", chunk.function_source)
+                    with self.assertRaisesRegex(ValueError, "not found"):
+                        extract_optimization_chunk(path, "declaration")
+                    result = extract_optimization_chunk(path, "shifted_result")
+                    self.assertEqual(result.table_footprints, {})
+                    self.assertIn("[0; 8]", result.function_source)
+
+            dossier = render_synthesis_dossier(source, "search", ["m2_max", "intel_kabylake"])
+            self.assertIn("capacity hypothesis=L2_RESIDENT (assumed ws=1152KiB", dossier)
+            self.assertIn("capacity hypothesis=L3_OR_SLC_RESIDENT (assumed ws=1152KiB", dossier)
+            override = render_synthesis_dossier(source, "search", ["m2_max"], working_set_kb=64)
+            self.assertIn("capacity hypothesis=L1D_RESIDENT (assumed ws=64KiB", override)
+
+    def test_rust_unresolved_array_lengths_are_not_invented(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            source = Path(d) / "arrays.rs"
+            source.write_text(
+                """
+pub fn walk<const N: usize>(fixed: &[u16; 64], unknown: &[u8; N], slice: &[u8]) -> u64 {
+    let mut sum = 0;
+    for &v in fixed {
+        sum += v as u64;
+    }
+    for &v in unknown.iter().chain(slice) {
+        sum += v as u64;
+    }
+    sum
+}
+""",
+                encoding="utf-8",
+            )
+            chunk = extract_optimization_chunk(source, "walk")
+            self.assertEqual(chunk.table_footprints, {"parameter:fixed": 128})
+
     def test_ir_asm_mca_and_5_regime_cost_model(self) -> None:
         with tempfile.TemporaryDirectory() as d:
             rs_file = Path(d) / "kernels.rs"
@@ -166,12 +241,13 @@ pub fn pointer_chase(ring: &[u32; 65536], mut idx: usize, steps: usize) -> usize
             est_x86_big = evaluate_cpu_cost(p_chase, "intel_kabylake", working_set_kb=1152.0, forbid_unsafe=True)
             self.assertEqual(est_m2_big.cache_residency_tier, "L2_RESIDENT")
             self.assertEqual(est_x86_big.cache_residency_tier, "L3_OR_SLC_RESIDENT")
-            self.assertEqual(est_x86_big.primary_regime, "CACHE_OR_DRAM_LATENCY_BOUND")
+            self.assertIsNone(est_x86_big.est_cycles_per_iter)
+            self.assertFalse(est_x86_big.ranking_eligible)
 
             t1 = render_turn1_guardrails("m2_max", lang="rust", forbid_unsafe=True, working_set_kb=1152.0)
             self.assertIn("TURN-1 GUARDRAILS", t1)
             full_d = render_synthesis_dossier(rs_file, "pointer_chase", ["m2_max", "intel_kabylake"], working_set_kb=1152.0)
-            self.assertIn("Cross-CPU Regime & Cache Evaluation", full_d)
+            self.assertIn("Cross-CPU Static Hypotheses", full_d)
 
     def test_diff_tester_catches_odd_tail_bug_and_verifies_fast_simd(self) -> None:
         with tempfile.TemporaryDirectory() as d:

@@ -22,7 +22,6 @@ import math
 import os
 from pathlib import Path
 import re
-import shlex
 import shutil
 import subprocess
 import time
@@ -30,6 +29,8 @@ from typing import Any
 import xml.etree.ElementTree as ET
 
 from .profiler import ExecSample, exec_with_counters
+from .c_context import C_SUFFIXES, CPreprocessingError, active_items, original_span, resolve_c_context
+from .sampled_code import SampledCodeReport
 
 _SAMPLE_NODE_RE = re.compile(
     r"^(?P<prefix>[\s+!:|]*?)(?P<count>\d+)\s+(?P<sym>.+?)\s+\(in\s+(?P<bin>[^)]+)\)"
@@ -60,6 +61,10 @@ _RUST_CONST_RE = re.compile(
     r"^[ \t]*(?:pub(?:\([^)]*\))?\s+)?const\s+(?P<name>[A-Z][A-Z0-9_]*)\s*:\s*(?P<ty>[^=]+?)\s*=\s*(?P<val>[^;]+);",
     re.MULTILINE,
 )
+_RUST_ELEM_BYTES = {
+    "u8": 1, "i8": 1, "u16": 2, "i16": 2,
+    "u32": 4, "i32": 4, "u64": 8, "i64": 8, "usize": 8,
+}
 _C_DEFINE_RE = re.compile(
     r"^[ \t]*#[ \t]*define[ \t]+(?P<name>[A-Z_][A-Z0-9_]*)[ \t]+(?P<val>[^\r\n/\\]+)",
     re.MULTILINE,
@@ -104,13 +109,16 @@ def demangle_symbols(symbols: list[str]) -> dict[str, str]:
     if not symbols:
         return {}
     uniq = sorted(set(symbols))
+    # Mach-O prefixes external names with another underscore. Demanglers expect
+    # the ABI spelling (_R / _Z), but callers still need the original symbol key.
+    abi_symbols = [s[1:] if s.startswith(("__R", "__Z")) else s for s in uniq]
     tool = _find_demangler()
     out: dict[str, str] = {}
     if tool:
         try:
             proc = subprocess.run(
                 [tool],
-                input="\n".join(uniq) + "\n",
+                input="\n".join(abi_symbols) + "\n",
                 capture_output=True,
                 text=True,
                 timeout=5,
@@ -166,9 +174,9 @@ class HotspotEntry:
     top_caller: str
     source_location: str | None = None
     hot_offsets: list[str] = field(default_factory=list)
-    amdahl_speedup_if_1_5x: float = 1.0
-    amdahl_speedup_if_2_0x: float = 1.0
-    amdahl_max_ceiling: float = 1.0
+    amdahl_speedup_if_1_5x: float | None = 1.0
+    amdahl_speedup_if_2_0x: float | None = 1.0
+    amdahl_max_ceiling: float | None = 1.0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -183,6 +191,7 @@ class HotspotReport:
     bottleneck_shares: dict[str, float] = field(default_factory=dict)
     hotspots: list[HotspotEntry] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    sampled_code: SampledCodeReport | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -203,7 +212,7 @@ def parse_macos_sample_output(
     top_k: int = 12,
     binary_path: str | Path | None = None,
 ) -> HotspotReport:
-    """Parse `/usr/bin/sample` call-graph text into exact exclusive/inclusive hotspots + `atos -i` inlined DWARF frames."""
+    """Parse stack shares; suppress Amdahl when blocked/multiple threads confound CPU work."""
     load_addr_m = re.search(r"^Load Address:\s+(0x[0-9a-fA-F]+)", sample_txt, flags=re.MULTILINE)
     load_addr = load_addr_m.group(1) if load_addr_m else None
     cg_idx = sample_txt.find("Call graph:")
@@ -243,6 +252,12 @@ def parse_macos_sample_output(
             node["parent_idx"] = p_idx
             nodes[p_idx]["children_sum"] += node["count"]
         stack.append(idx)
+
+    # `sample` observes sleeping threads too, unlike an on-CPU sampler.
+    ambiguous_work = sum(n["parent_idx"] < 0 for n in nodes) > 1 or any(
+        re.search(r"(?i)(?:wait|sleep|mach_msg|kevent|workq_kernreturn)", n["sym"])
+        for n in nodes
+    )
 
     # Resolve inlined DWARF leaf functions (`static` C / Rust LTO) on leaf nodes using `/usr/bin/atos -i` when binary_path is known
     atos_bin = "/usr/bin/atos"
@@ -335,7 +350,8 @@ def parse_macos_sample_output(
             caller_sym = node.get("inlined_into") or (nodes[p_idx]["sym"] if p_idx >= 0 else "(root)")
             caller_pair[sym][caller_sym] += self_w
 
-    total_excl = sum(excl.values())
+    # Filtering display rows must not inflate whole-workload leverage.
+    total_excl = sum(max(0.0, node["count"] - node["children_sum"]) for node in nodes)
     all_syms = list(set(excl.keys()) | set(incl.keys()) | {c for cs in caller_pair.values() for c in cs})
     demangled_map = demangle_symbols(all_syms)
 
@@ -352,9 +368,11 @@ def parse_macos_sample_output(
         in_w = max(ex_w, incl[sym])
         ex_pct = (ex_w / denom * 100.0) if denom > 0 else 0.0
         in_pct = min(100.0, (in_w / denom * 100.0)) if denom > 0 else 0.0
-        # Use inclusive share if exclusive is tiny wrapper, else exclusive share for Amdahl
-        leverage_share = (ex_w / denom) if ex_w >= 0.25 * in_w else (in_w / denom)
-        s15, s20, smax = _compute_amdahl(leverage_share)
+        # Speeding up this function's own work does not accelerate its callees.
+        s15, s20, smax = (
+            (None, None, None) if ambiguous_work
+            else _compute_amdahl(ex_w / denom if denom > 0 else 0.0)
+        )
         top_caller_raw = caller_pair[sym].most_common(1)[0][0] if caller_pair[sym] else "(root)"
         top_loc = sym_loc[sym].most_common(1)[0][0] if sym_loc[sym] else None
         offs = [k for k, _ in sym_off[sym].most_common(4)]
@@ -384,11 +402,22 @@ def parse_macos_sample_output(
         total_weight=round(denom, 1),
         weight_unit="samples",
         hotspots=entries,
+        warnings=["AMDAHL_UNAVAILABLE: blocked or multiple thread stacks do not establish CPU-work shares."]
+        if ambiguous_work else [],
     )
 
 
-def parse_xctrace_bundle(trace_path: str | Path, *, table: str = "cpu-profile", top_k: int = 12) -> HotspotReport:
+def parse_xctrace_bundle(trace_path: str | Path, *, table: str = "cpu-profile", top_k: int = 12,
+                        binary_path: str | Path | None = None, warmup_seconds: float = 0.0,
+                        sample_seconds: float | None = None,
+                        debug_file: str | Path | None = None) -> HotspotReport:
     """Import an Apple Instruments `.trace` bundle (`cpu-profile`, `time-profile`, `CountingModeSamples`)."""
+    if debug_file is not None and binary_path is None:
+        raise ValueError("debug_file requires binary_path for instruction resolution")
+    if binary_path is not None:
+        from .trace_instructions import parse_instruction_trace
+        return parse_instruction_trace(trace_path, binary_path, warmup_seconds=warmup_seconds,
+                                       sample_seconds=sample_seconds, top_k=top_k, debug_file=debug_file)
     trace_s = str(trace_path)
     warnings: list[str] = []
     used_table = table
@@ -536,13 +565,21 @@ def discover_hotspots_live(
     sample_seconds: int = 1,
     top_k: int = 12,
     include_system: bool = False,
+    warmup_seconds: float = 0.0,
 ) -> HotspotReport:
-    """Run `argv` once for clean `cpu_runner` hardware counters, then sample stacks at 1 ms resolution."""
+    """Measure whole-process counters separately, then sample one PID after an explicit startup delay."""
     sample_seconds = max(1, int(sample_seconds))
-    warnings: list[str] = []
+    if not math.isfinite(warmup_seconds) or warmup_seconds < 0:
+        raise ValueError("warmup_seconds must be finite and nonnegative")
+    warnings: list[str] = [
+        "COUNTER_SCOPE: counters cover a separate whole-process run, not the sampled interval."
+    ]
 
     # 1. Measure clean unperturbed hardware counters (`cycles`, `instructions`, `ipc`, `pcore_share`)
-    hw_sample = exec_with_counters(argv, label="profile_probe", cwd=cwd, timeout_s=max(30.0, sample_seconds * 10.0))
+    hw_sample = exec_with_counters(
+        argv, label="profile_probe", cwd=cwd,
+        timeout_s=max(30.0, warmup_seconds + sample_seconds * 10.0),
+    )
     if hw_sample.exit_code != 0:
         return HotspotReport(
             mode="live_sample",
@@ -557,45 +594,41 @@ def discover_hotspots_live(
         warnings.append("macOS `/usr/bin/sample` not found; returning whole-process hardware counters only.")
         return HotspotReport(mode="counters_only", total_weight=0.0, weight_unit="samples", exec_counters=hw_sample, warnings=warnings)
 
-    # 2. If single invocation ran in < 350 ms, loop it briefly in a shell so 1 ms stack sampling gets >= 200 samples
-    run_argv = list(argv)
-    if hw_sample.wall_ms < 350.0:
-        reps = min(150, max(4, int(math.ceil(900.0 / max(2.0, hw_sample.wall_ms))))) if "math" in globals() else max(4, int(900.0 / max(2.0, hw_sample.wall_ms)) + 1)
-        quoted = " ".join(shlex.quote(a) for a in argv)
-        run_argv = ["/bin/sh", "-c", f"i=0; while [ $i -lt {reps} ]; do {quoted} >/dev/null 2>&1 || exit $?; i=$((i+1)); done"]
-        target_bin_name = Path(argv[0]).name
-    else:
-        target_bin_name = ""
+    # A short process cannot be made representative by sampling another
+    # same-named invocation. Ask for a persistent workload instead.
+    if hw_sample.wall_ms < (warmup_seconds + sample_seconds) * 1000:
+        warnings.append("SHORT_WORKLOAD: extend the benchmark to cover startup delay plus the sampling interval.")
 
     proc = subprocess.Popen(
-        run_argv,
+        argv,
         cwd=str(cwd) if cwd is not None else None,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
     try:
-        # Brief 10 ms settle so child exec completes
-        time.sleep(0.01)
-        if target_bin_name:
-            # Sample the inner target binary by name if looped via /bin/sh, else PID
-            sp = subprocess.run(
-                [sample_bin, target_bin_name, str(sample_seconds), "1", "-wait", "-mayDie"],
-                capture_output=True,
-                text=True,
-                timeout=sample_seconds + 8,
+        time.sleep(warmup_seconds + 0.01)
+        if proc.poll() is not None:
+            return HotspotReport(
+                mode="counters_only", total_weight=0.0, weight_unit="samples",
+                exec_counters=hw_sample,
+                warnings=warnings + ["TARGET_EXITED_BEFORE_SAMPLING: use a longer-lived workload."],
             )
-        else:
-            sp = subprocess.run(
-                [sample_bin, str(proc.pid), str(sample_seconds), "1", "-mayDie"],
-                capture_output=True,
-                text=True,
-                timeout=sample_seconds + 8,
-            )
+        sp = subprocess.run(
+            [sample_bin, str(proc.pid), str(sample_seconds), "1", "-mayDie"],
+            capture_output=True,
+            text=True,
+            timeout=sample_seconds + 8,
+        )
     finally:
         try:
             proc.wait(timeout=max(5, sample_seconds + 5))
         except subprocess.TimeoutExpired:
             proc.terminate()
+            try:
+                proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
 
     cand_bin = Path(argv[0])
     if cwd is not None and not cand_bin.is_absolute():
@@ -607,6 +640,10 @@ def discover_hotspots_live(
         binary_path=cand_bin if cand_bin.is_file() else None,
     )
     rep.exec_counters = hw_sample
+    if sp.returncode != 0:
+        warnings.append(f"SAMPLER_FAILED: exit_code={sp.returncode}; {sp.stderr.strip()[:200]}")
+    if rep.total_weight < 200:
+        warnings.append(f"INSUFFICIENT_SAMPLES: {rep.total_weight:g} sampled stacks; use a longer-lived workload.")
     rep.warnings.extend(warnings)
     return rep
 
@@ -658,6 +695,121 @@ def _find_matching_brace(text: str, open_pos: int) -> int:
                 return i
         i += 1
     return n - 1
+
+
+def _mask_rust_noncode(text: str) -> str:
+    """Preserve offsets while hiding comments and literals from structural scans."""
+    token = re.compile(r'//[^\n]*|/\*|(?:b?r)(?P<hashes>\#*)\"|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])\'', re.DOTALL)
+    parts: list[str] = []
+    pos = 0
+    while match := token.search(text, pos):
+        start, end = match.span()
+        if match.group() == "/*":
+            depth = 1
+            while depth and end < len(text):
+                nested = re.search(r"/\*|\*/", text[end:])
+                if nested is None:
+                    end = len(text)
+                    break
+                depth += 1 if nested.group() == "/*" else -1
+                end += nested.end()
+        elif match.group("hashes") is not None:
+            terminator = '"' + match.group("hashes")
+            close = text.find(terminator, end)
+            end = len(text) if close < 0 else close + len(terminator)
+        parts.extend((text[pos:start], re.sub(r"[^\n]", " ", text[start:end])))
+        pos = end
+    parts.append(text[pos:])
+    return "".join(parts)
+
+
+def _rust_scope(text: str, offset: int) -> tuple[int, ...]:
+    stack: list[int] = []
+    for match in re.finditer(r"[{}]", text[:offset]):
+        if match.group() == "{":
+            stack.append(match.start())
+        elif stack:
+            stack.pop()
+    return tuple(stack)
+
+
+def _rust_scoped_constants(text: str, offset: int) -> dict[str, int]:
+    """Resolve this scope's constants; associated constants require qualification."""
+    scope = _rust_scope(text, offset)
+    shadowed: set[str] = set()
+    while scope:
+        opening = scope[-1]
+        # Delimiters inside array types/const generics are not item boundaries.
+        boundary = scope[-2] + 1 if len(scope) > 1 else 0
+        nesting: list[str] = []
+        angles = 0
+        for i in range(boundary, opening):
+            ch = text[i]
+            if ch in "([{":
+                nesting.append(ch)
+            elif ch in ")]}":
+                if nesting:
+                    nesting.pop()
+                if ch == "}" and not nesting and angles == 0:
+                    boundary = i + 1
+            elif not nesting:
+                if ch == "<" and text[i - 1:i] != "<" and text[i + 1:i + 2] != "<":
+                    angles += 1
+                elif ch == ">" and text[i - 1:i] != "-":
+                    angles = max(0, angles - 1)
+                elif ch == ";":
+                    boundary = i + 1
+                    angles = 0
+        header = text[boundary:opening]
+        declaration = re.search(r"\b(fn|impl|trait|mod|struct|enum|union)\b", header)
+        if declaration is None or declaration.group(1) not in ("impl", "trait"):
+            break
+        shadowed.update(re.findall(r"\bconst\s+(\w+)\s*:", header))
+        scope = scope[:-1]
+    expressions: dict[str, list[str]] = collections.defaultdict(list)
+    for match in _RUST_CONST_RE.finditer(text):
+        if _rust_scope(text, match.start()) == scope and match.group("name") not in shadowed:
+            expressions[match.group("name")].append(match.group("val"))
+    known: dict[str, int] = {}
+    for _ in range(len(expressions)):
+        changed = False
+        for name, values in expressions.items():
+            if name not in known and len(values) == 1:
+                value = _eval_simple_int_const(values[0], known)
+                if value is not None:
+                    known[name] = value
+                    changed = True
+        if not changed:
+            break
+    return known
+
+
+def _find_rust_body_start(text: str, pos: int, limit: int) -> int:
+    """Locate a function body, without treating array-length shifts as generics."""
+    paren_depth = 0
+    angle_depth = 0
+    bracket_depth = 0
+    while pos < limit:
+        ch = text[pos]
+        if ch == "[":
+            bracket_depth += 1
+        elif ch == "]":
+            bracket_depth = max(0, bracket_depth - 1)
+        elif bracket_depth == 0:
+            if ch == "(":
+                paren_depth += 1
+            elif ch == ")":
+                paren_depth = max(0, paren_depth - 1)
+            elif ch == "<":
+                angle_depth += 1
+            elif ch == ">" and (pos == 0 or text[pos - 1] != "-"):
+                angle_depth = max(0, angle_depth - 1)
+            elif ch == ";" and paren_depth == 0 and angle_depth == 0:
+                return -1
+            elif ch == "{" and paren_depth == 0 and angle_depth == 0:
+                return pos
+        pos += 1
+    return -1
 
 
 @dataclass
@@ -871,10 +1023,10 @@ def _scan_c_items_linear(
                                 and not (fn_name.isupper() and "_" in fn_name and "inline" not in before_fn.lower())
                             ):
                                 # Compute start line of signature
-                                sig_offset_in_txt = txt.rfind(fn_name, max(last_top_delim, i - 900), i)
-                                s_line = line_of(sig_offset_in_txt if sig_offset_in_txt >= 0 else i)
-                                if s_line > 1 and lines[s_line - 2].strip() and not lines[s_line - 2].strip().endswith((";", "}", "*/")):
-                                    s_line -= 1
+                                sig_start = last_top_delim
+                                while sig_start < i and txt[sig_start].isspace():
+                                    sig_start += 1
+                                s_line = line_of(sig_start)
                                 e_line = line_of(end_pos)
                                 snippet = "\n".join(lines[s_line - 1 : e_line])
                                 is_inl = bool(re.search(r"\b(inline|__inline__|FORCE_INLINE|LZ4_FORCE_INLINE)\b", before_fn))
@@ -934,9 +1086,10 @@ def index_source_tree(source_root: str | Path) -> list[SourceItem]:
             continue
         file_texts[fp] = txt
         if fp.suffix == ".rs":
-            for cm in _RUST_CONST_RE.finditer(txt):
+            masked = _mask_rust_noncode(txt)
+            for cm in _RUST_CONST_RE.finditer(masked):
                 cname = cm.group("name")
-                cval = _eval_simple_int_const(cm.group("val"), known_consts)
+                cval = _rust_scoped_constants(masked, cm.start()).get(cname)
                 if cval is not None:
                     known_consts[cname] = cval
                 line_no = txt.count("\n", 0, cm.start()) + 1
@@ -948,7 +1101,7 @@ def index_source_tree(source_root: str | Path) -> list[SourceItem]:
                         start_line=line_no,
                         end_line=line_no,
                         is_inline=False,
-                        source=cm.group(0).strip(),
+                        source=txt[cm.start():cm.end()].strip(),
                         estimated_bytes=cval,
                     )
                 )
@@ -976,7 +1129,7 @@ def index_source_tree(source_root: str | Path) -> list[SourceItem]:
     # Re-resolve dependent consts/macros up to 2 passes (e.g. `LZ4HC_HASH_LOG` -> `LZ4MID_HASHLOG` -> `LZ4MID_HASHTABLESIZE`)
     for _ in range(2):
         for it in items:
-            if it.kind == "const" and it.estimated_bytes is None:
+            if it.kind == "const" and it.estimated_bytes is None and not it.file_path.endswith(".rs"):
                 m = _RUST_CONST_RE.match(it.source)
                 if m:
                     val = _eval_simple_int_const(m.group("val"), known_consts)
@@ -1017,14 +1170,15 @@ def index_source_tree(source_root: str | Path) -> list[SourceItem]:
             line_starts.append(line_starts[-1] + len(ln) + 1)
 
         if fp.suffix == ".rs":
+            masked = _mask_rust_noncode(txt)
             # Structs
-            for sm in _RUST_STRUCT_RE.finditer(txt):
-                brace_pos = txt.find("{", sm.end())
-                semi_pos = txt.find(";", sm.end())
+            for sm in _RUST_STRUCT_RE.finditer(masked):
+                brace_pos = masked.find("{", sm.end())
+                semi_pos = masked.find(";", sm.end())
                 if semi_pos >= 0 and (brace_pos < 0 or semi_pos < brace_pos):
                     end_pos = semi_pos
                 elif brace_pos >= 0:
-                    end_pos = _find_matching_brace(txt, brace_pos)
+                    end_pos = _find_matching_brace(masked, brace_pos)
                 else:
                     continue
                 s_line = txt.count("\n", 0, sm.start()) + 1
@@ -1034,7 +1188,9 @@ def index_source_tree(source_root: str | Path) -> list[SourceItem]:
                 e_line = txt.count("\n", 0, end_pos) + 1
                 snippet = "\n".join(lines[s_line - 1 : e_line])
                 # Estimate heap/array table footprint if `vec![0; EXPR]` or `[u32; EXPR]` appears nearby
-                est_b = _estimate_rust_struct_table_bytes(sm.group("name"), txt, known_consts)
+                struct_consts = _rust_scoped_constants(masked, sm.start())
+                unique = sum(m.group("name") == sm.group("name") for m in _RUST_STRUCT_RE.finditer(masked)) == 1
+                est_b = _estimate_rust_struct_table_bytes(sm.group("name"), masked, struct_consts) if unique else None
                 items.append(
                     SourceItem(
                         kind="struct",
@@ -1052,33 +1208,14 @@ def index_source_tree(source_root: str | Path) -> list[SourceItem]:
             test_mod_match = re.search(r"^[ \t]*#\[cfg\(test\)\]", txt, flags=re.MULTILINE)
             code_limit = test_mod_match.start() if test_mod_match else len(txt)
 
-            for fm in _RUST_FN_RE.finditer(txt):
+            for fm in _RUST_FN_RE.finditer(masked):
                 if fm.start() >= code_limit:
                     break
-                # Find signature `{` (as opposed to `;` in trait decls)
-                pos = fm.end()
-                brace_pos = -1
-                paren_depth = 0
-                angle_depth = 0
-                while pos < code_limit:
-                    ch = txt[pos]
-                    if ch == "(":
-                        paren_depth += 1
-                    elif ch == ")":
-                        paren_depth = max(0, paren_depth - 1)
-                    elif ch == "<":
-                        angle_depth += 1
-                    elif ch == ">" and (pos == 0 or txt[pos - 1] != "-"):
-                        angle_depth = max(0, angle_depth - 1)
-                    elif ch == ";" and paren_depth == 0 and angle_depth == 0:
-                        break
-                    elif ch == "{" and paren_depth == 0 and angle_depth == 0:
-                        brace_pos = pos
-                        break
-                    pos += 1
+                # Array types may contain `<<`/`>>`, not generic delimiters.
+                brace_pos = _find_rust_body_start(masked, fm.end(), code_limit)
                 if brace_pos < 0:
                     continue
-                end_pos = _find_matching_brace(txt, brace_pos)
+                end_pos = _find_matching_brace(masked, brace_pos)
                 s_line = txt.count("\n", 0, fm.start()) + 1
                 is_inl = False
                 while s_line > 1 and lines[s_line - 2].strip().startswith(("#[", "///")):
@@ -1112,7 +1249,6 @@ def index_source_tree(source_root: str | Path) -> list[SourceItem]:
 
 def _estimate_rust_struct_table_bytes(struct_name: str, file_txt: str, known_consts: dict[str, int]) -> int | None:
     """Detect fixed arrays `[u32; EXPR]` or `vec![0; EXPR]` inside `impl StructName` constructors."""
-    elem_sizes = {"u8": 1, "i8": 1, "u16": 2, "i16": 2, "u32": 4, "i32": 4, "u64": 8, "i64": 8, "usize": 8}
     m_struct = re.search(rf"\bstruct\s+{re.escape(struct_name)}\s*\{{(.*?)\}}", file_txt, flags=re.DOTALL)
     if not m_struct:
         return None
@@ -1122,14 +1258,14 @@ def _estimate_rust_struct_table_bytes(struct_name: str, file_txt: str, known_con
 
     # Check fixed-size array fields `field: [u32; EXPR]`
     for fm in re.finditer(r"(\w+)\s*:\s*\[\s*(u8|i8|u16|i16|u32|i32|u64|i64|usize)\s*;\s*([^\]]+)\]", sbody):
-        eb = elem_sizes.get(fm.group(2), 1)
+        eb = _RUST_ELEM_BYTES[fm.group(2)]
         cnt = _eval_simple_int_const(fm.group(3), known_consts)
         if cnt:
             total_bytes += eb * cnt
 
     # Check `Vec<u32>` fields + `vec![0; EXPR]` inside `impl StructName`
     for vm in re.finditer(r"(\w+)\s*:\s*Vec<\s*(u8|i8|u16|i16|u32|i32|u64|i64|usize)\s*>", sbody):
-        field_elem_bytes[vm.group(1)] = elem_sizes.get(vm.group(2), 1)
+        field_elem_bytes[vm.group(1)] = _RUST_ELEM_BYTES[vm.group(2)]
 
     if field_elem_bytes:
         m_impl = re.search(rf"\bimpl\s+{re.escape(struct_name)}\s*\{{(.*?)\n\}}", file_txt, flags=re.DOTALL)
@@ -1142,6 +1278,77 @@ def _estimate_rust_struct_table_bytes(struct_name: str, file_txt: str, known_con
                     total_bytes += eb * cnt
 
     return total_bytes if total_bytes > 0 else None
+
+
+def _estimate_rust_parameter_table_bytes(
+    source: str, known_consts: dict[str, int],
+) -> dict[str, int]:
+    """Count fixed-array parameters, not local views or helper aliases of them."""
+    source = _mask_rust_noncode(source)
+    fn = _RUST_FN_RE.search(source)
+    if fn is None:
+        return {}
+    body_start = _find_rust_body_start(source, fn.end(), len(source))
+    if body_start < 0:
+        return {}
+    signature = source[fn.end():body_start]
+    # Locate the argument list after any generic parameters.
+    depth = 0
+    begin = -1
+    for i, ch in enumerate(signature):
+        if ch == "<":
+            depth += 1
+        elif ch == ">" and (i == 0 or signature[i - 1] != "-"):
+            depth = max(0, depth - 1)
+        elif ch == "(" and depth == 0:
+            begin = i + 1
+            break
+    if begin < 0:
+        return {}
+    constants = dict(known_consts)
+    for name in re.findall(r"\bconst\s+(\w+)\s*:", signature[:begin]):
+        constants.pop(name, None)
+    params: list[str] = []
+    start = begin
+    parens = brackets = angles = braces = 0
+    for i in range(begin, len(signature)):
+        ch = signature[i]
+        if ch == ")" and parens == brackets == angles == braces == 0:
+            params.append(signature[start:i])
+            break
+        if ch == "," and parens == brackets == angles == braces == 0:
+            params.append(signature[start:i])
+            start = i + 1
+        elif ch == "(":
+            parens += 1
+        elif ch == ")":
+            parens -= 1
+        elif ch == "[":
+            brackets += 1
+        elif ch == "]":
+            brackets -= 1
+        elif ch == "{":
+            braces += 1
+        elif ch == "}":
+            braces -= 1
+        elif brackets == braces == 0:
+            if ch == "<":
+                angles += 1
+            elif ch == ">" and signature[i - 1] != "-":
+                angles = max(0, angles - 1)
+    elem_types = "|".join(_RUST_ELEM_BYTES)
+    footprints: dict[str, int] = {}
+    for argument in params:
+        param = re.fullmatch(
+            rf"\s*(?:mut\s+)?(\w+)\s*:\s*(?:&\s*(?:'\w+\s+)?(?:mut\s+)?)?"
+            rf"\[\s*({elem_types})\s*;\s*([^\]]+)\]\s*", argument,
+        )
+        if param is None:
+            continue
+        count = _eval_simple_int_const(param.group(3), constants)
+        if count is not None and count > 0:
+            footprints[f"parameter:{param.group(1)}"] = _RUST_ELEM_BYTES[param.group(2)] * count
+    return footprints
 
 
 def discover_static_candidates(
@@ -1240,6 +1447,7 @@ class ExtractedChunk:
     inlined_helpers: list[dict[str, Any]] = field(default_factory=list)
     function_source: str = ""
     assembled_prompt_chunk: str = ""
+    preprocessing_provenance: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -1290,13 +1498,49 @@ def extract_optimization_chunk(
     target: str,
     *,
     max_helper_lines: int = 90,
+    cpu=None,
+    compile_commands: str | Path | None = None,
+    translation_unit: str | Path | None = None,
+    extra_cflags: list[str] | None = None,
 ) -> ExtractedChunk:
     """Extract a self-contained LLM optimization chunk (`fn` + `#[inline]` helpers + structs + table footprints)."""
     root = Path(source_root).resolve()
-    items = index_source_tree(root)
+    c_context = None
+    preprocessing_provenance: dict[str, Any] = {}
+    rust_items: list[SourceItem] | None = None
+    is_c = root.suffix in C_SUFFIXES or compile_commands is not None or translation_unit is not None
+    if root.is_dir() and not is_c:
+        has_c = any(p.suffix in C_SUFFIXES for p in root.rglob("*") if p.is_file())
+        has_rust = any(root.rglob("*.rs"))
+        if has_c and has_rust:
+            # Preserve Rust extraction in mixed crates, without guessing a C TU.
+            rust_items = [item for item in index_source_tree(root) if Path(item.file_path).suffix == ".rs"]
+            rust_target = short_symbol_leaf(target)
+            source_location = target.rsplit(":", 1) if ":" in target and "::" not in target else []
+            matches_rust = any(
+                item.kind == "fn" and (
+                    rust_target.lower() in item.name.lower() or (
+                        len(source_location) == 2 and source_location[1].isdigit()
+                        and item.file_path.endswith(source_location[0])
+                        and item.start_line <= int(source_location[1]) <= item.end_line
+                    )
+                ) for item in rust_items
+            )
+            if not matches_rust:
+                raise CPreprocessingError("Mixed source tree requires an explicit C source file or translation unit")
+            has_c = False
+        is_c = has_c
+    if is_c:
+        c_context = resolve_c_context(root, cpu=cpu, compile_commands=compile_commands,
+                                      translation_unit=translation_unit, extra_cflags=extra_cflags)
+        items, preprocessing_provenance = active_items(c_context)
+        if root.is_file() and str(root) not in preprocessing_provenance["dependency_paths"]:
+            raise CPreprocessingError("Requested source is not part of the selected translation unit")
+    else:
+        items = rust_items if rust_items is not None else index_source_tree(root)
     fns = [it for it in items if it.kind == "fn"]
     if not fns:
-        raise ValueError(f"No functions indexed under {root}")
+        raise (CPreprocessingError if is_c else ValueError)(f"No functions indexed under {root}")
 
     # Match `target` by `file.rs:line`, `module::fn_name`, or `fn_name`
     chosen: SourceItem | None = None
@@ -1317,24 +1561,26 @@ def extract_optimization_chunk(
             if len(parts) >= 2:
                 mod_hint = parts[-2]
         candidates = [fn for fn in fns if fn.name == bare]
-        if not candidates:
+        if not candidates and not is_c:
             candidates = [fn for fn in fns if bare.lower() in fn.name.lower()]
         if mod_hint and len(candidates) > 1:
             mod_cands = [fn for fn in candidates if Path(fn.file_path).stem == mod_hint]
             if mod_cands:
                 candidates = mod_cands
+        if is_c and len(candidates) > 1:
+            raise CPreprocessingError(f"Ambiguous active C/C++ definition for `{target}`")
         if candidates:
             # Prefer largest / highest static_score implementation over tiny 1-line wrapper
             candidates.sort(key=lambda x: (x.static_score, x.end_line - x.start_line), reverse=True)
             chosen = candidates[0]
 
     if chosen is None:
-        raise ValueError(f"Target function `{target}` not found under {root}")
+        raise (CPreprocessingError if is_c else ValueError)(f"Target function `{target}` not found under {root}")
 
     # Unwrap thin 0-loop dispatcher/monomorphization wrappers (e.g. `decode_mapped_input` -> `decode` -> `decode_core`)
     outer_entry_sym: str | None = None
     cur_fn = chosen
-    for _hop in range(2):
+    for _hop in range(0 if is_c else 2):
         has_loop = bool(re.search(r"\b(for|while|loop)\b", cur_fn.source))
         line_span = cur_fn.end_line - cur_fn.start_line + 1
         if has_loop or line_span > 40:
@@ -1354,10 +1600,22 @@ def extract_optimization_chunk(
             outer_entry_sym = cur_fn.name
         cur_fn = best_callee
     chosen = cur_fn
+    if is_c:
+        span = original_span(chosen)
+        preprocessing_provenance["spliceable"] = span is not None
+        preprocessing_provenance["splice_reason"] = (
+            "Unique whole-line original definition verified" if span else
+            "Expanded definition has no unique whole-line original declaration"
+        )
+        if span is not None:
+            chosen.start_line, chosen.end_line = span
 
     fp = Path(chosen.file_path)
-    lang = "rust" if fp.suffix == ".rs" else ("cpp" if fp.suffix in (".cc", ".cpp", ".hpp") else "c")
-    forbid_unsafe, no_std, msrv = _detect_crate_constraints(fp, root if root.is_dir() else root.parent)
+    lang = c_context.language if c_context else "rust"
+    forbid_unsafe, no_std, msrv = (
+        _detect_crate_constraints(fp, root if root.is_dir() else root.parent)
+        if lang == "rust" else (False, False, None)
+    )
 
     tokens_in_fn = set(re.findall(r"\b[A-Za-z_]\w*\b", chosen.source)) - _RUST_KEYWORDS - {chosen.name}
 
@@ -1383,12 +1641,25 @@ def extract_optimization_chunk(
             if s.estimated_bytes:
                 table_footprints[s.name] = s.estimated_bytes
 
+    if lang == "rust":
+        file_source = _mask_rust_noncode(fp.read_text(encoding="utf-8", errors="ignore"))
+        offset = sum(len(line) for line in file_source.splitlines(keepends=True)[:chosen.start_line - 1])
+        declaration = re.compile(rf"\bfn\s+{re.escape(chosen.name)}\b").search(file_source, offset)
+        if declaration is not None:
+            offset = declaration.start()
+        known_consts = _rust_scoped_constants(file_source, offset)
+        table_footprints.update(_estimate_rust_parameter_table_bytes(chosen.source, known_consts))
+
     # 3. Called intra-crate `#[inline]` / `FORCE_INLINE` / short helper functions
     call_names = set(re.findall(r"\b([A-Za-z_]\w*)\s*(?:::<[^>]*>)?\s*\(", chosen.source)) - _RUST_KEYWORDS - _C_CONTROL_KEYWORDS - {chosen.name}
     helper_candidates = [
         it for it in fns
         if it.name in call_names and (it.is_inline or (it.end_line - it.start_line) <= 35)
     ]
+    if is_c:
+        helper_counts = collections.Counter(it.name for it in helper_candidates)
+        if any(count > 1 for count in helper_counts.values()):
+            raise CPreprocessingError("Ambiguous active C/C++ helper definitions")
     helper_candidates.sort(key=lambda x: (x.file_path != chosen.file_path, not x.is_inline, x.end_line - x.start_line))
     inlined_helpers: list[dict[str, Any]] = []
     used_h_lines = 0
@@ -1404,7 +1675,7 @@ def extract_optimization_chunk(
         inlined_helpers.append(
             {
                 "name": h.name,
-                "file": Path(h.file_path).name,
+                "file": h.file_path if is_c else Path(h.file_path).name,
                 "lines": f"{h.start_line}-{h.end_line}",
                 "source": h.source,
             }
@@ -1429,6 +1700,13 @@ def extract_optimization_chunk(
     blocks: list[str] = [
         f"// === CPU X-RAY EXTRACTED CHUNK: `{chosen.name}` ({fp.name}:{chosen.start_line}-{chosen.end_line}) [{', '.join(header_flags)}] ==="
     ]
+    if preprocessing_provenance:
+        blocks.append(
+            f"// C context: {preprocessing_provenance['kind']}; "
+            f"TU={preprocessing_provenance['entry']}; compiler={preprocessing_provenance['compiler']}; "
+            f"cwd={preprocessing_provenance['cwd']}; flags={preprocessing_provenance['flags']}\n"
+            "// Active compiler-preprocessed definitions; original compiler-reported file/line spans, not verbatim source. Not verified release codegen."
+        )
     if table_footprints:
         fp_str = ", ".join(f"{k}: {v / 1024.0:.1f} KiB ({v} B)" for k, v in table_footprints.items())
         blocks.append(f"// Static Data-Structure Footprints: {fp_str}")
@@ -1457,4 +1735,5 @@ def extract_optimization_chunk(
         inlined_helpers=inlined_helpers,
         function_source=chosen.source,
         assembled_prompt_chunk="\n\n".join(blocks),
+        preprocessing_provenance=preprocessing_provenance,
     )

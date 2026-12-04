@@ -1,6 +1,7 @@
 # CPU X-Ray 5-Regime Optimization Playbook
 
 Reference sheet for translating `cpu-xray analyze` / `dossier` regimes into concrete Rust, C, and C++ transformations.
+These signatures generate hypotheses, not measured bottleneck diagnoses. Confirm exact build/symbol provenance and test each transform with equal-work timings. Static capacity tiers do not establish cache-miss rates; calibrated host latencies are separate evidence.
 
 ---
 

@@ -57,8 +57,11 @@ def query_host_status() -> dict[str, Any]:
     proc = subprocess.run([str(runner), "host-info"], capture_output=True, text=True, check=True, timeout=10)
     info = json.loads(proc.stdout)
     p_cores = max(1, int(info.get("p_cores") or 1))
-    load1 = float(info.get("loadavg_1m") or 0.0)
-    info["quiet_for_timing"] = load1 < max(3.5, p_cores * 0.55)
+    load1 = info.get("loadavg_1m")
+    info["quiet_for_timing"] = (
+        isinstance(load1, (int, float)) and math.isfinite(load1)
+        and 0 <= load1 < max(3.5, p_cores * 0.55)
+    )
     return info
 
 
@@ -92,9 +95,11 @@ class ExecSample:
     cycles: int
     instructions: int
     ipc: float
-    pcore_cycle_share: float
+    pcore_cycle_share: float | None
     energy_mj: float
     peak_rss_mb: float
+    pmu_ok: bool = False
+    residency_known: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -113,14 +118,35 @@ class ABBAResult:
     instruction_ratio_cand_over_base: float
     baseline_ipc: float
     candidate_ipc: float
-    min_pcore_share: float
+    min_pcore_share: float | None
     noise_cv_pct: float
     verdict: str               # "VERIFIED_FASTER", "NEAR_PARITY", "REGRESSION", "NOISY_OR_ECORE_DRIFT", "EXEC_FAILED"
     warnings: list[str] = field(default_factory=list)
     samples: list[ExecSample] = field(default_factory=list)
+    pmu_ok: bool = False
+    residency_known: bool = False
+    quiet_for_timing: bool = False
+    fixed_work: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def accepts_optimization(result: ABBAResult | None, *, parity_passed: bool) -> bool:
+    """Single fail-closed gate for applying the selected, correctness-checked candidate."""
+    return bool(
+        parity_passed is True
+        and result is not None
+        and result.ok
+        and result.fixed_work
+        and result.verdict == "VERIFIED_FASTER"
+        and result.pmu_ok
+        and result.residency_known
+        and result.min_pcore_share is not None
+        and 0.90 <= result.min_pcore_share <= 1.0
+        and 0.0 <= result.noise_cv_pct <= 8.0
+        and result.quiet_for_timing
+    )
 
 
 def exec_with_counters(
@@ -150,21 +176,26 @@ def exec_with_counters(
             cycles=0,
             instructions=0,
             ipc=0.0,
-            pcore_cycle_share=0.0,
+            pcore_cycle_share=None,
             energy_mj=0.0,
             peak_rss_mb=0.0,
         )
     raw = json.loads(proc.stdout.strip().splitlines()[-1])
     return ExecSample(
         label=label,
-        exit_code=int(raw.get("exit_code", proc.returncode)),
-        wall_ms=round(float(raw.get("wall_ns", 0)) / 1e6, 3),
+        exit_code=int(raw.get("exit_code", proc.returncode)) or (
+            proc.returncode or (1 if raw.get("ok") is not True else 0)
+        ),
+        wall_ms=float(raw.get("wall_ns", 0)) / 1e6,
         cycles=int(raw.get("cycles", 0)),
         instructions=int(raw.get("instructions", 0)),
         ipc=round(float(raw.get("ipc", 0.0)), 3),
-        pcore_cycle_share=round(float(raw.get("pcore_cycle_share", 1.0)), 4),
+        pcore_cycle_share=(float(raw["pcore_cycle_share"])
+                           if raw.get("residency_known") is True and raw.get("pcore_cycle_share") is not None else None),
         energy_mj=round(float(raw.get("energy_nj", 0)) / 1e6, 3),
         peak_rss_mb=round(float(raw.get("peak_phys_footprint_bytes", 0)) / (1024.0 * 1024.0), 2),
+        pmu_ok=raw.get("pmu_ok") is True,
+        residency_known=raw.get("residency_known") is True,
     )
 
 
@@ -179,13 +210,14 @@ def run_abba_comparison(
     candidate_label: str = "candidate",
     min_meaningful_speedup: float = 1.02,
     timeout_s: float = 60.0,
+    fixed_work: bool = False,
 ) -> ABBAResult:
-    """Run palindromic `A-B-B-A` process pairs with hardware cycle/IPC/P-core telemetry."""
+    """Compare directly executed binaries; fixed_work attests equal iteration/input work, not equal time."""
     rounds = max(1, int(rounds))
     warnings: list[str] = []
 
     host = query_host_status()
-    if not host.get("quiet_for_timing", True):
+    if host.get("quiet_for_timing") is not True:
         warnings.append(f"HIGH_HOST_LOAD(loadavg_1m={host.get('loadavg_1m')})")
 
     if warmup:
@@ -260,7 +292,14 @@ def run_abba_comparison(
     c_ins = statistics.median(s.instructions for s in cand_samples)
     b_ipc = statistics.median(s.ipc for s in base_samples)
     c_ipc = statistics.median(s.ipc for s in cand_samples)
-    min_pcore = min(s.pcore_cycle_share for s in samples)
+    pmu_ok = all(s.pmu_ok and s.cycles > 0 and s.instructions > 0 for s in samples)
+    residency_known = all(
+        s.residency_known and s.pcore_cycle_share is not None and 0 <= s.pcore_cycle_share <= 1
+        for s in samples
+    )
+    min_pcore = min(s.pcore_cycle_share for s in samples) if residency_known else None
+    # Check both ends of the timing window; a quiet startup alone is insufficient.
+    quiet = host.get("quiet_for_timing") is True and query_host_status().get("quiet_for_timing") is True
 
     def _cv_pct(vals: list[float]) -> float:
         if len(vals) < 2:
@@ -268,20 +307,30 @@ def run_abba_comparison(
         mean = statistics.mean(vals)
         return (statistics.stdev(vals) / mean * 100.0) if mean > 0 else 0.0
 
-    cv_pct = max(_cv_pct([s.wall_ms for s in base_samples]), _cv_pct([s.wall_ms for s in cand_samples]))
+    cv_pct = max(
+        _cv_pct([s.wall_ms for s in base_samples]),
+        _cv_pct([s.wall_ms for s in cand_samples]),
+        _cv_pct([s.cycles for s in base_samples]),
+        _cv_pct([s.cycles for s in cand_samples]),
+    )
     wall_speedup = (b_ms / c_ms) if c_ms > 0 else 0.0
-    cyc_speedup = (b_cyc / c_cyc) if c_cyc > 0 else wall_speedup
-    ins_ratio = (c_ins / b_ins) if b_ins > 0 else 1.0
+    cyc_speedup = (b_cyc / c_cyc) if pmu_ok else 0.0
+    ins_ratio = (c_ins / b_ins) if pmu_ok else 0.0
 
-    if min_pcore < 0.90:
+    if min_pcore is not None and min_pcore < 0.90:
         warnings.append(f"ECORE_RESIDENCY_CONTAMINATION(min_pcore_share={min_pcore:.3f})")
     if cv_pct > 5.0:
         warnings.append(f"HIGH_RUN_VARIANCE(cv={cv_pct:.2f}%)")
     if b_cyc > 0 and c_cyc > 0 and math.fabs(wall_speedup - cyc_speedup) > 0.08 * max(1.0, wall_speedup):
         warnings.append(f"FREQUENCY_OR_IO_DRIFT(wall={wall_speedup:.3f}x_vs_cycles={cyc_speedup:.3f}x)")
 
-    eff_speedup = cyc_speedup if (b_cyc > 0 and c_cyc > 0) else wall_speedup
-    if min_pcore < 0.85 or (cv_pct > 8.0 and math.fabs(eff_speedup - 1.0) < 0.08):
+    eff_speedup = cyc_speedup
+    if not fixed_work:
+        verdict = "FIXED_WORK_UNCONFIRMED"
+        warnings.append("Equal fixed work must be confirmed; fixed-duration workloads are not comparable.")
+    elif not pmu_ok or not residency_known:
+        verdict = "HARDWARE_EVIDENCE_UNAVAILABLE"
+    elif not quiet or min_pcore < 0.90 or cv_pct > 8.0:
         verdict = "NOISY_OR_ECORE_DRIFT"
     elif eff_speedup >= min_meaningful_speedup and wall_speedup >= 1.01:
         verdict = "VERIFIED_FASTER"
@@ -302,9 +351,13 @@ def run_abba_comparison(
         instruction_ratio_cand_over_base=round(ins_ratio, 4),
         baseline_ipc=round(b_ipc, 3),
         candidate_ipc=round(c_ipc, 3),
-        min_pcore_share=round(min_pcore, 4),
-        noise_cv_pct=round(cv_pct, 2),
+        min_pcore_share=min_pcore,
+        noise_cv_pct=cv_pct,
         verdict=verdict,
         warnings=warnings,
         samples=samples,
+        pmu_ok=pmu_ok,
+        residency_known=residency_known,
+        quiet_for_timing=quiet,
+        fixed_work=fixed_work,
     )

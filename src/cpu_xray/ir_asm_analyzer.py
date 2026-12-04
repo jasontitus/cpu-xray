@@ -4,15 +4,15 @@ Supports:
   1. Rust crates (`src/lib.rs` + sibling modules like `hc.rs`, `block.rs`, `simd.rs`) and standalone `.rs` files
      via `rustc -C opt-level=3 -C debuginfo=1 -C remark=loop-vectorize --emit=llvm-ir,asm`.
   2. C / C++ sources via `clang / clang++ -O3 -gline-tables-only -Rpass=loop-vectorize -Rpass-missed=loop-vectorize`.
-  3. Existing compiled binaries (Mach-O / ELF) via `llvm-objdump --disassemble-symbols` + `llvm-mca`.
+  3. Caller-provided compiled artifacts (Mach-O / ELF) via `llvm-objdump --disassemble-symbols` (no inferred build equivalence).
 
 Computes:
   - Exact CFG Dominators (`Dom(u)`) on LLVM IR basic blocks for natural-loop detection (`num_loops`, `max_loop_depth`).
   - Vector vs. scalar instruction & memory classification (`max_simd_bits`, `loop_vec_loads`, `loop_scalar_loads`,
     `loop_vec_alu_ops`, `swar_bitscan_ops`).
-  - Hot-loop `panic_bounds_check` / slice-trap edge detection and loop-carried `phi -> gep -> load -> phi`
+  - Static-loop `panic_bounds_check` / slice-trap edge detection and loop-carried `phi -> gep -> load -> phi`
     pointer/index-chasing dependency chains.
-  - Native inner-loop assembly extraction and live `llvm-mca` out-of-order simulation (`mca_ipc`,
+  - Heuristic assembly-region extraction and `llvm-mca` out-of-order simulation (`mca_ipc`,
     `mca_cycles_per_iter`, `mca_block_rthroughput`, and `dependency_stall_ratio = cycles_per_iter / rthroughput`).
 """
 from __future__ import annotations
@@ -29,6 +29,7 @@ import tempfile
 from typing import Any
 
 from .cpu_profiles import CPUProfile, resolve_cpu_profile
+from .c_context import canonical_cpu, preprocess, resolve_c_context
 from .hotspot import demangle_symbols, short_symbol_leaf
 from .profiler import _get_cache_root
 
@@ -61,6 +62,9 @@ class MCALoopSimulation:
     available: bool
     mcpu: str = ""
     mtriple: str = ""
+    effective_mcpu: str = ""
+    unavailable_reason: str = ""
+    selection_method: str = "heuristic CFG cycle or straight-line fallback; not measured hotness"
     loop_asm_insns: int = 0
     iterations: int = 0
     mca_ipc: float = 0.0
@@ -82,6 +86,10 @@ class StaticCodeProfile:
     matched_symbol: str
     compile_backend: str
     isa: str
+    available: bool = True
+    unavailable_reason: str = ""
+    target_cpu_id: str = ""
+    compile_provenance: dict[str, Any] = field(default_factory=dict)
 
     # CFG & Dominator-verified natural loops (LLVM IR)
     num_basic_blocks: int = 0
@@ -120,7 +128,7 @@ class StaticCodeProfile:
     vectorized_remarks: list[str] = field(default_factory=list)
     missed_vectorize_remarks: list[str] = field(default_factory=list)
 
-    # `llvm-mca` simulation of innermost hot loop
+    # Simulation of a heuristic-selected assembly region, not a measured hot loop.
     mca: MCALoopSimulation = field(default_factory=lambda: MCALoopSimulation(available=False))
 
     def to_dict(self) -> dict[str, Any]:
@@ -167,7 +175,8 @@ def _instrument_c_target_for_retention(src_text: str, target_fn: str) -> str:
         return src_text
     # Match top-level definition of `target_fn(...) {` (not `;` prototype!)
     pat = re.compile(
-        rf"(^[ \t]*)(?P<quals>(?:(?:static|inline|__inline__|__forceinline|LZ4_FORCE_INLINE|MEM_FORCE_INLINE|FORCE_INLINE)\s+)*)"
+        rf"(^[ \t]*)"
+        rf"(?P<quals>(?:(?:static|inline|__inline__|__forceinline|LZ4_FORCE_INLINE|MEM_FORCE_INLINE|FORCE_INLINE|__attribute__\s*\(\([^)]*\)\))\s+)*)"
         rf"(?P<ret>[A-Za-z_][\w \t\*]*?\s+)(?P<fn>{re.escape(target_fn)})\b(?P<params>\s*\([^;{{}}]*\)\s*\{{)",
         flags=re.MULTILINE,
     )
@@ -178,10 +187,15 @@ def _instrument_c_target_for_retention(src_text: str, target_fn: str) -> str:
         keep_static = "static " if "static" in quals else ""
         ret = m.group("ret")
         # Strip inline/force-inline macros on the target function itself while keeping its body at -O3
+        attributes = []
+        for attribute in re.findall(r"__attribute__\s*\(\(([^)]*)\)\)", quals):
+            kept = [part.strip() for part in attribute.split(",") if part.strip() not in ("always_inline", "__always_inline__")]
+            if kept:
+                attributes.append("__attribute__((" + ", ".join(kept) + "))")
         ret_clean = re.sub(r"\b(inline|__inline__|__forceinline|LZ4_FORCE_INLINE|MEM_FORCE_INLINE|FORCE_INLINE)\b", "", ret)
-        return f"{indent}{keep_static}__attribute__((used, noinline)) {ret_clean}{m.group('fn')}{m.group('params')}"
+        return f"{indent}{keep_static}{' '.join(attributes)} __attribute__((used, noinline)) {ret_clean}{m.group('fn')}{m.group('params')}"
 
-    modified, count = pat.subn(_repl, src_text, count=1)
+    modified, count = pat.subn(_repl, src_text)
     return modified if count > 0 else src_text
 
 
@@ -191,175 +205,141 @@ def compile_source_to_ir_and_asm(
     cpu: CPUProfile | str | None = None,
     extra_defines: dict[str, Any] | None = None,
     retain_symbol: str | None = None,
+    provenance: dict[str, Any] | None = None,
+    compile_commands: str | Path | None = None,
+    translation_unit: str | Path | None = None,
+    extra_cflags: list[str] | None = None,
 ) -> tuple[str, str, list[str], str]:
-    """Compile `.rs`, `.c`, or `.cpp` to `(llvm_ir_text, asm_text, compiler_remarks, backend_tag)`."""
+    """Compile synthetic standalone evidence, never a substitute for release/LTO codegen."""
     src = Path(source_path).resolve()
     prof = resolve_cpu_profile(cpu) if not isinstance(cpu, CPUProfile) else cpu
     defs = dict(extra_defines or {})
+    is_rust = src.suffix == ".rs"
+    entry = _resolve_rust_entry_root(src) if is_rust else src
+    c_context = None
+    if not is_rust:
+        c_context = resolve_c_context(src, cpu=prof, compile_commands=compile_commands,
+                                      translation_unit=translation_unit,
+                                      extra_cflags=[*(f"-D{k}={v}" for k, v in defs.items()), *(extra_cflags or [])])
+        entry = c_context.entry
+    if is_rust and prof.isa != resolve_cpu_profile("local").isa:
+        raise RuntimeError(f"Rust cross-ISA codegen unavailable for {prof.cpu_id}; no matching target stdlib configured")
 
-    # Cache key includes source mtime/hash + target CPU + defines + retained symbol
-    h = hashlib.sha256()
-    h.update(b"cpu_xray_ir_v2\0")
-    h.update(prof.cpu_id.encode("utf-8"))
-    h.update((retain_symbol or "").encode("utf-8"))
-    h.update(str(sorted(defs.items())).encode("utf-8"))
-
-    if src.suffix == ".rs":
-        entry = _resolve_rust_entry_root(src)
-        # Hash all `.rs` files in entry directory so edits invalidate cleanly
-        for rfile in sorted(entry.parent.rglob("*.rs")):
-            if "target" not in rfile.parts:
-                try:
-                    h.update(str(rfile).encode("utf-8"))
-                    h.update(rfile.read_bytes())
-                except OSError:
-                    pass
+    tool = (shutil.which("rustc") or "/opt/homebrew/bin/rustc") if is_rust else c_context.compiler
+    # Preserve argv[0]: rustup's rustc proxy and clang++ select behavior by invocation name.
+    tool = str(Path(tool).absolute())
+    version = subprocess.run([tool, "--version"], capture_output=True, text=True, timeout=10)
+    if version.returncode:
+        raise RuntimeError(f"Compiler version unavailable: {version.stderr[-600:]}")
+    if is_rust:
+        flags = ["--edition", "2021", "-C", "opt-level=3", "-C", "debuginfo=1",
+                 "-C", "link-dead-code", "-C", "remark=loop-vectorize",
+                 "--crate-type", "lib", "-C", f"target-cpu={prof.llvm_mcpu}"]
+        for ddir in _find_cargo_deps_dirs(entry):
+            flags.extend(["-L", f"dependency={ddir}"])
+        for k, v in defs.items():
+            flags.extend(["--cfg", f'{k}="{v}"' if not isinstance(v, bool) else k])
     else:
-        entry = src
-        h.update(src.read_bytes())
+        flags = c_context.flags
+
+    context = {
+        "kind": "synthetic_standalone",
+        "production_equivalent": False,
+        "limitations": "Standalone O3; no Cargo/release build configuration or ThinLTO/link-time context. C retention may add used/noinline.",
+        "compiler": tool, "compiler_version": version.stdout.strip(),
+        "compiler_realpath": str(Path(tool).resolve()),
+        "flags": flags, "source": str(src), "entry": str(entry),
+        "cwd": str(Path.cwd()), "requested_cpu": prof.cpu_id,
+        "effective_mcpu": prof.llvm_mcpu, "effective_isa": prof.isa,
+        "environment": {k: os.environ[k] for k in (
+            "PATH", "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "SDKROOT",
+            "MACOSX_DEPLOYMENT_TARGET", "LIBRARY_PATH", "RUSTUP_TOOLCHAIN",
+        ) if k in os.environ},
+    }
+    if c_context is not None:
+        context.update(c_context.provenance())
+        context.pop("effective_mcpu")
+        context.pop("effective_isa")
+    if provenance is not None:
+        provenance.update(context)
+    h = hashlib.sha256(b"cpu_xray_ir_v4\0")
+    h.update(repr(context).encode())
+    h.update((retain_symbol or "").encode())
+    if is_rust:
+        dependencies = sorted(p for p in entry.parent.rglob("*.rs") if "target" not in p.parts)
+    else:
+        pp_text, dependencies = preprocess(c_context)
+        if src.is_file() and src not in dependencies:
+            raise ValueError("Requested source is not part of the selected translation unit")
+        h.update(pp_text.encode())
+    for dependency in dependencies:
+        h.update(str(dependency).encode())
+        h.update(dependency.read_bytes())
+    context["dependency_paths"] = [str(p) for p in dependencies]
+    if provenance is not None:
+        provenance["dependency_paths"] = context["dependency_paths"]
+        provenance["cache_fingerprint"] = h.hexdigest()
 
     cache_dir = _get_cache_root() / "ir_asm" / h.hexdigest()[:24]
-    ir_cache = cache_dir / "out.ll"
-    asm_cache = cache_dir / "out.s"
-    rem_cache = cache_dir / "remarks.txt"
-    meta_cache = cache_dir / "backend.txt"
+    ir_cache, asm_cache = cache_dir / "out.ll", cache_dir / "out.s"
+    rem_cache, meta_cache = cache_dir / "remarks.txt", cache_dir / "backend.txt"
     if ir_cache.is_file() and asm_cache.is_file() and meta_cache.is_file():
-        return (
-            ir_cache.read_text(encoding="utf-8", errors="ignore"),
-            asm_cache.read_text(encoding="utf-8", errors="ignore"),
-            rem_cache.read_text(encoding="utf-8", errors="ignore").splitlines() if rem_cache.is_file() else [],
-            meta_cache.read_text(encoding="utf-8").strip(),
-        )
+        return (ir_cache.read_text(), asm_cache.read_text(),
+                rem_cache.read_text().splitlines() if rem_cache.is_file() else [], meta_cache.read_text().strip())
 
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    host_isa = resolve_cpu_profile("local").isa
-
-    if src.suffix == ".rs":
-        rustc = shutil.which("rustc") or "/opt/homebrew/bin/rustc"
-        cmd = [
-            rustc,
-            "--edition",
-            "2021",
-            "-C",
-            "opt-level=3",
-            "-C",
-            "debuginfo=1",
-            "-C",
-            "link-dead-code",
-            "-C",
-            "remark=loop-vectorize",
-            "--crate-type",
-            "lib",
-            "--emit=llvm-ir,asm",
-        ]
-        # Apply target-cpu if same ISA as host rustc stdlib
-        if prof.isa == host_isa:
-            cmd.extend(["-C", f"target-cpu={prof.llvm_mcpu}"])
-        for ddir in _find_cargo_deps_dirs(entry):
-            cmd.extend(["-L", f"dependency={ddir}"])
-        for k, v in defs.items():
-            cmd.extend(["--cfg", f'{k}="{v}"' if not isinstance(v, bool) else k])
-
-        with tempfile.TemporaryDirectory() as tmpd:
-            cmd.extend([str(entry), "--out-dir", tmpd])
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=45)
-            if proc.returncode != 0:
-                # Fallback without target-cpu in case older rustc rejects newer mcpu name
-                cmd_fb = [c for c in cmd if not c.startswith("target-cpu=")]
-                if "-C" in cmd_fb:
-                    # Clean orphaned `-C` before removed `target-cpu=`
-                    cleaned_cmd: list[str] = []
-                    skip_next = False
-                    for i, tok in enumerate(cmd):
-                        if skip_next:
-                            skip_next = False
-                            continue
-                        if tok == "-C" and i + 1 < len(cmd) and cmd[i + 1].startswith("target-cpu="):
-                            skip_next = True
-                            continue
-                        cleaned_cmd.append(tok)
-                    proc = subprocess.run(cleaned_cmd, capture_output=True, text=True, timeout=45)
-            if proc.returncode != 0:
-                raise RuntimeError(f"rustc compile failed: {proc.stderr[-600:]}")
-
-            ll_files = list(Path(tmpd).glob("*.ll"))
-            s_files = list(Path(tmpd).glob("*.s"))
-            ir_txt = ll_files[0].read_text(encoding="utf-8", errors="ignore") if ll_files else ""
-            asm_txt = s_files[0].read_text(encoding="utf-8", errors="ignore") if s_files else ""
+    with tempfile.TemporaryDirectory() as tmpd:
+        if is_rust:
+            proc = subprocess.run(
+                [tool, *flags, "--emit=llvm-ir,asm", str(entry), "--out-dir", tmpd],
+                capture_output=True, text=True, timeout=45,
+            )
+            if proc.returncode or _unsupported_cpu_diagnostic(proc.stderr):
+                raise RuntimeError(f"rustc compile failed for {prof.cpu_id}: {proc.stderr[-600:]}")
+            ll_files, s_files = list(Path(tmpd).glob("*.ll")), list(Path(tmpd).glob("*.s"))
+            if len(ll_files) != 1 or len(s_files) != 1:
+                raise RuntimeError("rustc did not produce unique IR and assembly outputs")
+            ir_txt, asm_txt = ll_files[0].read_text(), s_files[0].read_text()
             remarks = [ln.strip() for ln in proc.stderr.splitlines() if "loop-vectorize" in ln]
-            backend = f"rustc_O3_{host_isa}"
-
-            # Bonus: if user requested cross-ISA analysis (e.g. Intel Skylake x86_64 on an ARM Mac!)
-            # and Homebrew `llc` is present, we keep host IR analysis + note ISA!
-    else:
-        is_cpp = src.suffix in (".cc", ".cpp", ".cxx", ".hpp")
-        clang = _find_llvm_tool("clang++" if is_cpp else "clang") or ("/usr/bin/clang++" if is_cpp else "/usr/bin/clang")
-        base_flags = [
-            "-O3",
-            "-gline-tables-only",
-            "-I",
-            str(src.parent),
-            "-Rpass=loop-vectorize",
-            "-Rpass-missed=loop-vectorize",
-            "-Rpass-analysis=loop-vectorize",
-        ]
-        if is_cpp:
-            base_flags.append("-std=c++17")
-        # Clang supports cross-target `-target` + `-mcpu`/`-march` out of the box for freestanding/stdlib-light C!
-        cross_flags = ["-target", prof.llvm_mtriple]
-        if prof.isa == "x86_64":
-            cross_flags.append(f"-march={prof.llvm_mcpu}")
+            backend = f"rustc_O3_{prof.isa}"
         else:
-            cross_flags.append(f"-mcpu={prof.llvm_mcpu}")
-        def_flags = [f"-D{k}={v}" for k, v in defs.items()]
-
-        with tempfile.TemporaryDirectory() as tmpd:
-            compile_input = src
+            compile_input = entry
+            input_flags: list[str] = []
             if retain_symbol:
-                orig_c = src.read_text(encoding="utf-8", errors="ignore")
-                inst_c = _instrument_c_target_for_retention(orig_c, retain_symbol)
-                if inst_c != orig_c:
-                    compile_input = Path(tmpd) / src.name
-                    compile_input.write_text(inst_c, encoding="utf-8")
-
-            ll_out = Path(tmpd) / "out.ll"
-            s_out = Path(tmpd) / "out.s"
+                # Instrument the active expanded TU, including header definitions,
+                # never the first raw #if branch or a relocated source include tree.
+                inst_c = _instrument_c_target_for_retention(pp_text, retain_symbol)
+                if inst_c != pp_text:
+                    compile_input = Path(tmpd) / ("retained.ii" if c_context.language == "cpp" else "retained.i")
+                    compile_input.write_text(inst_c)
+                    input_flags = ["-x", "c++-cpp-output" if c_context.language == "cpp" else "cpp-output"]
+            ll_out, s_out = Path(tmpd) / "out.ll", Path(tmpd) / "out.s"
             p_ir = subprocess.run(
-                [clang, *base_flags, *cross_flags, *def_flags, "-S", "-emit-llvm", str(compile_input), "-o", str(ll_out)],
-                capture_output=True,
-                text=True,
-                timeout=30,
+                [tool, *flags, *input_flags, "-S", "-emit-llvm", str(compile_input), "-o", str(ll_out)],
+                cwd=c_context.cwd, capture_output=True, text=True, timeout=30,
             )
-            used_cross = p_ir.returncode == 0
-            active_target_flags = cross_flags if used_cross else []
-            if not used_cross:
-                p_ir = subprocess.run(
-                    [clang, *base_flags, *def_flags, "-S", "-emit-llvm", str(compile_input), "-o", str(ll_out)],
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
-                )
-                if p_ir.returncode != 0:
-                    raise RuntimeError(f"clang IR compile failed: {p_ir.stderr[-600:]}")
+            if p_ir.returncode or _unsupported_cpu_diagnostic(p_ir.stderr):
+                raise RuntimeError(f"clang IR compile failed for {prof.cpu_id}: {p_ir.stderr[-600:]}")
             p_asm = subprocess.run(
-                [clang, *base_flags, *active_target_flags, *def_flags, "-S", str(compile_input), "-o", str(s_out)],
-                capture_output=True,
-                text=True,
-                timeout=30,
+                [tool, *flags, *input_flags, "-S", str(compile_input), "-o", str(s_out)],
+                cwd=c_context.cwd, capture_output=True, text=True, timeout=30,
             )
-            if p_asm.returncode != 0:
-                raise RuntimeError(f"clang ASM compile failed: {p_asm.stderr[-600:]}")
-
-            ir_txt = ll_out.read_text(encoding="utf-8", errors="ignore")
-            asm_txt = s_out.read_text(encoding="utf-8", errors="ignore")
+            if p_asm.returncode or _unsupported_cpu_diagnostic(p_asm.stderr):
+                raise RuntimeError(f"clang ASM compile failed for {prof.cpu_id}: {p_asm.stderr[-600:]}")
+            ir_txt, asm_txt = ll_out.read_text(), s_out.read_text()
             remarks = [ln.strip() for ln in p_ir.stderr.splitlines() if "loop-vectorize" in ln or "remark:" in ln]
-            backend = f"clang_O3_{prof.isa if used_cross else host_isa}"
-
-    ir_cache.write_text(ir_txt, encoding="utf-8")
-    asm_cache.write_text(asm_txt, encoding="utf-8")
-    rem_cache.write_text("\n".join(remarks), encoding="utf-8")
-    meta_cache.write_text(backend, encoding="utf-8")
+            backend = f"clang_O3_{prof.isa}"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    ir_cache.write_text(ir_txt)
+    asm_cache.write_text(asm_txt)
+    rem_cache.write_text("\n".join(remarks))
+    meta_cache.write_text(backend)
     return ir_txt, asm_txt, remarks, backend
+
+
+def _unsupported_cpu_diagnostic(stderr: str) -> bool:
+    return any(s in stderr.lower() for s in (
+        "not a recognized processor", "ignoring processor", "unknown target cpu", "unsupported cpu",
+    ))
 
 
 # ---------------------------------------------------------------------------
@@ -392,6 +372,29 @@ def _extract_ir_functions(ir_txt: str) -> list[tuple[str, list[str]]]:
     return out
 
 
+def _parse_make_dependencies(text: str) -> list[str]:
+    """Read Clang's single -MT cpu_xray rule, including Make-escaped filenames."""
+    text = re.sub(r"\\\r?\n", "", text)
+    if not text.startswith("cpu_xray:"):
+        raise RuntimeError("Compiler dependency output is missing the requested target")
+    words = re.findall(r"(?:\\.|[^\s])+", text.partition(":")[2])
+    return [re.sub(r"\\([ \t#:\\])", r"\1", word).replace("$$", "$") for word in words]
+
+
+def _source_symbol_path(symbol: str, *, erase_generics: bool, erase_signature: bool) -> str:
+    """Erase only identity details the caller did not explicitly request."""
+    symbol = re.sub(r"::h[0-9a-f]{16}$", "", symbol)
+    if erase_generics:
+        while True:
+            stripped = re.sub(r"<[^<>]*>", "", symbol)
+            if stripped == symbol:
+                break
+            symbol = stripped
+    if erase_signature:
+        symbol = symbol.split("(", 1)[0]
+    return symbol.strip().rstrip(":")
+
+
 def _select_best_symbol(
     candidates: list[str],
     target_fn: str,
@@ -400,28 +403,29 @@ def _select_best_symbol(
     if not candidates:
         return None
     dem_map = demangle_symbols(candidates)
-    bare_target = short_symbol_leaf(target_fn)
-    scored: list[tuple[int, str]] = []
+    exact = [raw for raw in candidates if raw == target_fn or raw == f"_{target_fn}" or dem_map.get(raw) == target_fn]
+    if exact:
+        return exact[0] if len(exact) == 1 else None
+    erase_generics = "<" not in target_fn and "(" not in target_fn
+    erase_signature = "(" not in target_fn
+    target_path = _source_symbol_path(target_fn, erase_generics=erase_generics, erase_signature=erase_signature)
+    bare_target = short_symbol_leaf(target_path)
+    matches: list[str] = []
     for raw in candidates:
         dem = dem_map.get(raw, raw)
-        leaf = short_symbol_leaf(dem)
-        score = 0
-        if raw == target_fn or raw == f"_{target_fn}" or dem == target_fn:
-            score += 100
-        if leaf == bare_target:
-            score += 70
-        elif bare_target.lower() in leaf.lower():
-            score += 30
-        if file_stem_hint and f"::{file_stem_hint}::" in dem:
-            score += 25
-        if "::tests::" in dem or "fmt::Debug" in dem or "drop_in_place" in dem:
-            score -= 80
-        if score > 0:
-            scored.append((score, raw))
-    if not scored:
-        return None
-    scored.sort(key=lambda x: x[0], reverse=True)
-    return scored[0][1]
+        path = _source_symbol_path(dem, erase_generics=erase_generics, erase_signature=erase_signature)
+        if short_symbol_leaf(path) != bare_target:
+            continue
+        # Qualified paths and explicit specializations/signatures must match too.
+        if "::" in target_path or not erase_generics or not erase_signature:
+            if path != target_path and not path.endswith("::" + target_path):
+                continue
+        matches.append(raw)
+    if file_stem_hint and len(matches) > 1:
+        scoped = [raw for raw in matches if f"::{file_stem_hint}::" in dem_map.get(raw, raw)]
+        if scoped:
+            matches = scoped
+    return matches[0] if len(matches) == 1 else None
 
 
 def _compute_natural_loops(
@@ -772,7 +776,12 @@ def disassemble_binary_symbol(binary_path: str | Path, target_fn: str) -> tuple[
         timeout=20,
     )
     asm_lines: list[str] = []
-    isa = "aarch64" if "arm64" in dp.stdout.lower() or "aarch64" in dp.stdout.lower() else "x86_64"
+    if dp.returncode:
+        return "", [], "unknown"
+    output = dp.stdout.lower()
+    isa = "aarch64" if "arm64" in output or "aarch64" in output else (
+        "x86_64" if "x86-64" in output or "x86_64" in output else "unknown"
+    )
     for ln in dp.stdout.splitlines():
         # Strip leading hex address `100004a20:      add x0, x1, x2`
         m = re.match(r"^\s*[0-9a-fA-F]+:\s+(.+)$", ln)
@@ -819,7 +828,7 @@ def _score_asm_loop_cluster(insns: list[str]) -> float:
 
 
 def _extract_innermost_asm_loop(asm_lines: list[str]) -> list[str]:
-    """Extract the steady-state hot-cycle trace of the dominant loop in `asm_lines` for `llvm-mca`."""
+    """Select a heuristic CFG cycle (or straight-line fallback); no runtime hotness evidence."""
     bbs: list[dict[str, Any]] = []
     bb_map: dict[str, int] = {}
     cur_bb: dict[str, Any] | None = None
@@ -922,7 +931,7 @@ def _extract_innermost_asm_loop(asm_lines: list[str]) -> list[str]:
                     san_c = _sanitize_mca_insns(raw_c)
                     if 2 <= len(san_c) <= 140:
                         sc = _score_asm_loop_cluster([x.strip() for x in san_c])
-                        # Prefer realistic steady-state hot path (8..64 insns) over bloated slow-path detours
+                        # Prefer compact cycles (8..64 insns); this is not a measured hot path.
                         if 8 <= len(san_c) <= 64:
                             sc *= 1.35
                         if sc > best_cycle_score:
@@ -953,6 +962,7 @@ def run_llvm_mca_on_loop(loop_insns: list[str], cpu: CPUProfile, *, iterations: 
             mtriple=cpu.llvm_mtriple,
             loop_asm_insns=len(loop_insns),
             loop_asm_preview=[x.strip() for x in loop_insns[:16]],
+            unavailable_reason="llvm-mca or assembly region unavailable",
         )
 
     snippet = "\n".join(loop_insns) + "\n"
@@ -963,19 +973,22 @@ def run_llvm_mca_on_loop(loop_insns: list[str], cpu: CPUProfile, *, iterations: 
         f"-iterations={iterations}",
         "-bottleneck-analysis",
     ]
-    proc = subprocess.run(cmd, input=snippet, capture_output=True, text=True, timeout=15)
-    if proc.returncode != 0 and cpu.llvm_mcpu in ("apple-m4", "znver5"):
-        fb_mcpu = "apple-m2" if cpu.isa == "aarch64" else "znver4"
-        cmd[2] = f"-mcpu={fb_mcpu}"
+    try:
         proc = subprocess.run(cmd, input=snippet, capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return MCALoopSimulation(
+            available=False, mcpu=cpu.llvm_mcpu, mtriple=cpu.llvm_mtriple,
+            unavailable_reason=f"llvm-mca unavailable: {exc}",
+        )
 
-    if proc.returncode != 0:
+    if proc.returncode != 0 or _unsupported_cpu_diagnostic(proc.stderr):
         return MCALoopSimulation(
             available=False,
             mcpu=cpu.llvm_mcpu,
             mtriple=cpu.llvm_mtriple,
             loop_asm_insns=len(loop_insns),
             bottleneck_notes=[f"llvm-mca skipped: {proc.stderr.strip()[:160]}"],
+            unavailable_reason=f"Requested MCA model unavailable: {proc.stderr.strip()[:160]}",
             loop_asm_preview=[x.strip() for x in loop_insns[:16]],
         )
 
@@ -1004,11 +1017,17 @@ def run_llvm_mca_on_loop(loop_insns: list[str], cpu: CPUProfile, *, iterations: 
 
     cyc_per_iter = tot_cycles / float(iters) if iters > 0 else 0.0
     stall_ratio = (cyc_per_iter / max(0.20, rthroughput)) if rthroughput > 0 else 1.0
+    if tot_cycles <= 0 or rthroughput <= 0:
+        return MCALoopSimulation(
+            available=False, mcpu=cpu.llvm_mcpu, mtriple=cpu.llvm_mtriple,
+            unavailable_reason="llvm-mca returned no usable cycle/throughput evidence",
+        )
 
     return MCALoopSimulation(
         available=True,
         mcpu=cpu.llvm_mcpu,
         mtriple=cpu.llvm_mtriple,
+        effective_mcpu=cpu.llvm_mcpu,
         loop_asm_insns=len(loop_insns),
         iterations=iters,
         mca_ipc=round(ipc, 3),
@@ -1027,21 +1046,67 @@ def analyze_source_function(
     *,
     cpu: CPUProfile | str | None = None,
     extra_defines: dict[str, Any] | None = None,
+    release_artifact: str | Path | None = None,
+    compile_commands: str | Path | None = None,
+    translation_unit: str | Path | None = None,
+    extra_cflags: list[str] | None = None,
 ) -> StaticCodeProfile:
     """Compile `source_path` and build a full `StaticCodeProfile` (IR CFG + remarks + ASM + `llvm-mca`)."""
     src = Path(source_path).resolve()
     prof = resolve_cpu_profile(cpu) if not isinstance(cpu, CPUProfile) else cpu
-    ir_txt, asm_txt, remarks, backend = compile_source_to_ir_and_asm(
-        src,
-        cpu=prof,
-        extra_defines=extra_defines,
-        retain_symbol=function_name,
-    )
-
-    ir_info = analyze_ir_function(ir_txt, function_name, file_stem_hint=src.stem)
-    asm_funcs = _extract_asm_functions(asm_txt)
-    matched_asm_sym = _select_best_symbol(list(asm_funcs.keys()), function_name, file_stem_hint=src.stem)
-    asm_lines = asm_funcs.get(matched_asm_sym, []) if matched_asm_sym else []
+    provenance: dict[str, Any] = {}
+    try:
+        if release_artifact is not None:
+            artifact = Path(release_artifact).resolve()
+            provenance = {
+                "kind": "provided_artifact_disassembly", "artifact": str(artifact),
+                "sha256": hashlib.sha256(artifact.read_bytes()).hexdigest(),
+                "production_equivalent": None,
+                "limitations": "Caller-provided artifact; source/build correspondence and target CPU flags not verified. No IR or measured loop selection.",
+            }
+            matched_asm_sym, asm_lines, artifact_isa = disassemble_binary_symbol(artifact, function_name)
+            if artifact_isa != prof.isa:
+                raise RuntimeError(f"Artifact ISA {artifact_isa} does not match requested {prof.isa}")
+            ir_info, remarks, backend = {}, [], f"artifact_{artifact_isa}"
+        else:
+            ir_txt, asm_txt, remarks, backend = compile_source_to_ir_and_asm(
+                src, cpu=prof, extra_defines=extra_defines, retain_symbol=function_name, provenance=provenance,
+                compile_commands=compile_commands, translation_unit=translation_unit, extra_cflags=extra_cflags,
+            )
+            triple_match = re.search(r'^target triple = "([^"]+)"', ir_txt, re.MULTILINE)
+            triple = triple_match.group(1) if triple_match else ""
+            actual_isa = triple.split("-", 1)[0]
+            if actual_isa == "arm64":
+                actual_isa = "aarch64"
+            provenance["effective_triple"] = triple
+            if actual_isa != prof.isa:
+                raise RuntimeError(f"Emitted IR target {triple or 'unknown'} does not match requested ISA {prof.isa}")
+            ir_info = analyze_ir_function(ir_txt, function_name, file_stem_hint=src.stem)
+            if not ir_info.get("found"):
+                raise RuntimeError("Requested function identity absent or ambiguous in emitted IR")
+            if src.suffix != ".rs" and provenance:
+                effective_cpus = set(re.findall(r'"target-cpu"="([^"]+)"', ir_txt))
+                provenance["effective_mcpu"] = sorted(effective_cpus)
+                requested_cpu = canonical_cpu(
+                    provenance["compiler"], provenance.get("compiler_version", ""),
+                    prof.llvm_mtriple, prof.llvm_mcpu, prof.isa,
+                )
+                provenance["canonical_requested_cpu"] = requested_cpu
+                if effective_cpus != {requested_cpu}:
+                    raise RuntimeError(f"Emitted CPU context {sorted(effective_cpus)} does not match requested {prof.llvm_mcpu} ({requested_cpu}); build flags were not overridden")
+            asm_funcs = _extract_asm_functions(asm_txt)
+            # Once IR identity is known, select that exact identity in assembly too.
+            matched_asm_sym = _select_best_symbol(
+                list(asm_funcs), ir_info.get("matched_symbol", function_name), file_stem_hint=src.stem,
+            )
+            asm_lines = asm_funcs.get(matched_asm_sym, []) if matched_asm_sym else []
+        if not ir_info.get("found") and (not matched_asm_sym or not asm_lines):
+            raise RuntimeError("Requested function identity absent or ambiguous in emitted IR/assembly")
+    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        return StaticCodeProfile(
+            function_name=function_name, matched_symbol="", compile_backend="unavailable", isa=prof.isa,
+            available=False, unavailable_reason=str(exc), target_cpu_id=prof.cpu_id, compile_provenance=provenance,
+        )
 
     asm_total = asm_simd = asm_cbr = asm_csel = asm_spills = 0
     simd_re = _AARCH64_SIMD_MNEM if prof.isa == "aarch64" else _X86_SIMD_MNEM
@@ -1069,17 +1134,19 @@ def analyze_source_function(
         vec_ok = [r for r in remarks if "vectorized loop" in r][:2]
 
     loop_body = _extract_innermost_asm_loop(asm_lines)
-    # Run llvm-mca: Clang cross-target produces matching ISA ASM directly!
-    asm_isa = "x86_64" if "x86_64" in backend else ("aarch64" if "aarch64" in backend else resolve_cpu_profile("local").isa)
-    mca_cpu = prof if prof.isa == asm_isa else resolve_cpu_profile("local")
-    mca_res = run_llvm_mca_on_loop(loop_body, mca_cpu)
-
-    matched_sym = ir_info.get("matched_symbol") or matched_asm_sym or function_name
+    asm_isa = prof.isa
+    mca_res = (
+        run_llvm_mca_on_loop(loop_body, prof) if release_artifact is None else
+        MCALoopSimulation(available=False, unavailable_reason="Artifact lacks verified target CPU/build context and loop CFG")
+    )
+    matched_sym = ir_info.get("matched_symbol") or matched_asm_sym or ""
     return StaticCodeProfile(
         function_name=function_name,
         matched_symbol=matched_sym,
         compile_backend=backend,
         isa=asm_isa,
+        target_cpu_id=prof.cpu_id,
+        compile_provenance=provenance,
         num_basic_blocks=int(ir_info.get("num_basic_blocks", 0)),
         num_loops=int(ir_info.get("num_loops", 0)),
         max_loop_depth=int(ir_info.get("max_loop_depth", 0)),

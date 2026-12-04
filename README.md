@@ -20,11 +20,15 @@ Unlike GPU kernels (which are already isolated `kernel void` shaders with explic
   - Profiles live commands via unprivileged PMU counters + `/usr/bin/sample` 1 ms DWARF stack sampling, imports Instruments `.trace` bundles (`cpu-profile`, `CountingModeSamples`, `MetricTable`), or scans source trees statically.
   - Ranks functions by **Amdahl's Law whole-program leverage** (`exclusive %`, whole-program speedup at `1.5x` and `2.0x`, theoretical ceiling).
   - Slices a crate down to a self-contained ~80–220 line optimization chunk: automatically unwraps 0-loop `#[inline(never)]` wrappers (`decode_mapped_input` -> `decode` -> `decode_core`), resolves intra-crate `#[inline]` helpers, detects `#![forbid(unsafe_code)]` and `Cargo.toml` MSRV, and evaluates static table byte footprints (`1 << HASH_LOG` -> `1,152 KiB`).
+  - Counts Rust fixed-array parameters as well as struct-backed tables, including lengths such as `[u32; 1 << HASH_LOG]`. These are static size estimates, not measured hot working sets; use `--working-set-kb` when workload residency differs.
+  - Live sampling accepts `--warmup-seconds` to exclude known startup; hardware counters still cover a separate whole-process execution. Amdahl estimates use exclusive work and retain system time in the denominator even when system rows are hidden.
+  - Opt-in `discover --instructions` records raw Time Profiler PCs and resolves them to exact matching release-artifact instructions, object addresses after ASLR correction, and every available DWARF inline frame. Default discovery remains `/usr/bin/sample` stack sampling.
 - **`ir_asm_analyzer.py` — Compiler IR, Vectorization Remarks & `llvm-mca` Simulator:**
   - Compiles Rust crates/files (`rustc -C opt-level=3 -C remark=loop-vectorize --emit=llvm-ir,asm`) or C/C++ (`clang -O3 -Rpass=loop-vectorize -Rpass-missed=loop-vectorize`), or disassembles symbols from existing Mach-O/ELF binaries.
+  - Dossier codegen is synthetic and reports compiler/target provenance; it is not automatically the workload's release/LTO binary. Unknown symbols and unsupported targets are unavailable evidence, not zero-cost winners.
   - Computes **exact CFG Dominators (`Dom(u)`)** for natural-loop detection, classifies SIMD (`128b NEON`, `256b AVX2`, `512b AVX-512`) vs. `64b` SWAR (`xor` + `ctz`) vs. scalar instructions, counts `panic_bounds_check` edges inside loops, detects `phi -> gep -> load -> phi` loop-carried pointer/cursor chains, and simulates extracted inner-loop assembly in **`llvm-mca -bottleneck-analysis`** (`dependency_stall_ratio = cycles_per_iter / block_rthroughput`).
 - **`cost_model.py` — 5-Regime CPU Physics & Two-Phase LLM Prompting:**
-  - Evaluates working-set residency (`L1D_RESIDENT`, `L2_RESIDENT`, `L3_OR_SLC_RESIDENT`, `DRAM_SPILL`) and classifies functions into `SERIAL_DEPENDENCY_LATENCY_BOUND`, `CACHE_OR_DRAM_LATENCY_BOUND`, `BRANCH_MISPREDICT_OR_BOUNDS_BOUND`, `SCALAR_PORT_OR_MISSED_SIMD_BOUND`, or `SIMD_OR_MEMORY_BANDWIDTH_BOUND`.
+  - Models working-set capacity tiers (`L1D_RESIDENT`, `L2_RESIDENT`, `L3_OR_SLC_RESIDENT`, `DRAM_SPILL`) and proposes five bottleneck hypotheses. Cache latencies and branch probabilities are assumptions, not observed miss rates.
   - Emits **Turn-1 Guardrails** (~115 tokens), **Turn-2 Surgical Forensics** (~230 tokens), and **Full Multi-CPU Dossiers**.
 - **`cpu_profiles.py` — Multi-ISA Microarchitectural Database & Idiom Sheets:**
   - Built-in profiles for `m1`, `m1_ultra`, `m2_max`, `m4_pro`, `m5_max`, `intel_kabylake` (`i7-8809G`), `amd_zen4`, `amd_zen5`, and `neoverse_v2`, plus Safe-Rust (`#![forbid(unsafe_code)]`) vs. `core::arch` / `<arm_neon.h>` / `<immintrin.h>` idiom sheets.
@@ -95,7 +99,7 @@ cpu-xray dossier --phase full --source ../lz4r/crates/lz4r-core/src --function c
 cpu-xray diff-test --baseline ref.rs --candidate cand.rs --function xor_transform --abi byte_transform
 
 # 7. Palindromic ABBA hardware-counter comparison between any two binaries/commands
-cpu-xray abba --rounds 3 --base "./bin_v1 bench" --cand "./bin_v2 bench"
+cpu-xray abba --fixed-work --rounds 3 --base "./bin_v1 bench" --cand "./bin_v2 bench"
 
 # 8. Headless LLM Prompt + Autotune Sweep (`rust`/`c` block + `tuning` JSON specializations)
 cpu-xray prompt ../lz4r/crates/lz4r-core/src --function interleave8 --cpus m2_max,intel_kabylake > turn1_prompt.txt
@@ -106,6 +110,69 @@ cpu-xray autotune ../lz4r/crates/lz4r-core/src --function interleave8 --response
 python3 benchmarks/run_llm_optimize.py ../lz4r/crates/lz4r-core/src --function interleave8 \
   --model deepseek-ai/DeepSeek-V4.1-Flash-1017 --project-root ../lz4r --test-cmd "cargo test -p lz4r-core --quiet"
 ```
+
+### Build-aware C/C++ extraction
+
+Use a source translation unit, not a directory-wide guess, when extracting C or
+C++ functions. The compiler evaluates includes, macros, and conditional branches
+before CPU-XRay selects the target and helpers:
+
+```bash
+cpu-xray extract-chunk src/codec.c --function decode \
+  --compile-commands build/compile_commands.json --json
+cpu-xray dossier --source include/codec.h --translation-unit src/codec.c \
+  --compile-commands build/compile_commands.json --function decode --cpus local
+# Without a build database, select explicit synthetic preprocessing flags:
+cpu-xray extract-chunk src/codec.c --function decode --cpu local \
+  --cflag=-DFEATURE=1 --cflag=-UOLD_FEATURE
+```
+
+`--compile-commands` accepts a compilation database file or directory. Relative
+includes and flags use the selected command's working directory; commands are
+not executed through a shell. Multiple matching commands or translation units,
+missing includes, and preprocessing failures are errors, not permission to use
+inactive raw definitions. `extract-chunk`, `analyze`, and `dossier` expose these
+options. Reports retain preprocessing/compiler provenance; without a database,
+the target-specific context is synthetic, not a verified production build.
+
+Extracted C/C++ text is preprocessed, not a verbatim replacement for the source
+file. Applying candidates requires a separately verified original function span.
+Ordinary conditional definitions remain editable; macro-generated or ambiguous
+definitions are rejected rather than overwriting unrelated source.
+
+### Sampled PCs → release instructions → inline source
+
+On macOS, use Xcode's `xcrun xctrace` Time Profiler plus LLVM `llvm-symbolizer` and `llvm-objdump`. Build with full optimized DWARF (for example C/C++ `-O3 -g`, or Rust release `debug = 2` without stripping), then preserve the exact release binary and matching dSYM/debug-map object files before cleaning or rebuilding. Generate a dSYM while those objects remain available. Do not substitute a synthetic dossier build or rebuilt binary: discarded or never-emitted debug information cannot be reconstructed from assembly.
+
+```bash
+# Launch the release workload directly; optionally retain the raw recording.
+cpu-xray discover --instructions --seconds 2 --warmup-seconds 0.5 \
+  --trace-output /tmp/workload.trace -- ./target/release/bench <workload-args>
+
+# Re-import that capture against the exact artifact; JSON retains all evidence.
+cpu-xray discover --instructions --trace /tmp/workload.trace \
+  --binary ./target/release/bench --debug-file /symbols/bench.dSYM \
+  --warmup-seconds 0.5 --json
+```
+
+Instruction import requires **raw Time Profiler `time-sample` data**, not just an aggregated call-tree export. Running / Timer Fired samples supply actual leaf PCs; biased `time-profile` frame addresses and caller return addresses are not exact sampled instructions. `--binary` requires `--trace --instructions`; `--trace-output` is for live `--instructions` captures only. Without `--instructions`, existing sampling and trace-import behavior is unchanged.
+
+`--debug-file` accepts a DWARF file or `.dSYM` bundle for live or saved `--instructions` capture only. Without it, an adjacent `<binary>.dSYM` is selected when present; otherwise executable/debug-map symbolization remains available. Selected debug artifacts must match the executable and sampled image UUID/architecture. A bad or mismatched selection fails closed for DWARF, without silently falling back to executable debug information; exact assembly still comes only from the verified executable.
+
+The report identifies the artifact by path, SHA-256, Mach-O UUID, and architecture. UUID/architecture must match the recorded image; runtime load address and the artifact's preferred `__TEXT` address determine the ASLR slide and object PC. Mismatches, missing raw PCs/tools/debug information, and PCs that do not match an instruction boundary remain explicitly unavailable rather than guessed.
+
+Each site includes its workload sample weight and percentage, runtime/object PC, actual release instruction, small same-function instruction context, and **all supplied inline frames**, innermost to outermost, with file/line/column. The report records separate debug artifact identity and per-site symbolizer/source status. Instruction coverage is distinct from weighted innermost source coverage (known file and positive line) and multi-frame inline coverage (at least two supplied frames). Neither source nor multi-frame coverage certifies complete inline ancestry. Weight belongs to the sampled PC once, not once per inline frame; all coverage percentages retain the full workload denominator. Text shows the evidence directly; `--json` preserves all sites and frames.
+
+For compiler-outlined helpers, the report also retains **native caller contexts**:
+recorded return addresses, verified call instructions, and the caller's supplied
+DWARF frames. These are separate from the sampled leaf PC and its inline chain.
+Several callers of one shared helper retain separate sample weights; caller
+context never creates additional instruction heat. Contextual source coverage
+requires a verified call site and at least one caller frame with a known source
+line. An outer caller may be known while the helper or inner inline line remains
+unavailable. Missing/ambiguous unwind or call-boundary evidence stays explicit.
+
+Sampling identifies where execution was observed, **not causal cache-miss, branch-mispredict, or stall-event counts**. PMU counters cover a separate whole-process run, not the sampled interval. Keep the target alive through warmup plus capture; Time Profiler can stop the target at its time limit, so inspect capture/exit warnings rather than treating a saved trace as proof of successful workload completion.
 
 ---
 

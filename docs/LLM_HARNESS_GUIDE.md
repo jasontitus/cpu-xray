@@ -17,11 +17,11 @@ Once installed, open any Rust, C, or C++ workspace (for example `../lz4r`) and a
 
 [`skills/cpu-xray/SKILL.md`](../skills/cpu-xray/SKILL.md) and [`REGIME_PLAYBOOK.md`](../skills/cpu-xray/references/REGIME_PLAYBOOK.md) enforce a strict 6-step loop:
 1. **`host-status --mem-probe`** — Confirms low host load and calibrates L1D/L2/SLC/DRAM pointer-chase latencies.
-2. **`discover --cwd <repo> -- <bench_cmd>`** — Collects PMU `cycles`, `IPC`, `P-core %`, and ranks functions by Amdahl's-law whole-program leverage.
-3. **Freeze baseline + `dossier --phase full`** — Copies the unmodified binary to `/tmp/xray_frozen_baseline`, unwraps thin `#[inline(never)]` dispatchers (`decode_mapped_input` -> `decode_core`), computes `1 << HASH_LOG` static table KiB, and diagnoses the 5-regime bottleneck across target CPUs.
-4. **Edit + `dossier --phase turn2`** — Verifies static codegen actually improved (`bounds_panics_in_loop` dropped, `max_simd_bits` increased, or `llvm-mca` `dep_stall_ratio` decreased) *before* timing.
+2. **`discover --warmup-seconds <delay> --cwd <repo> -- <bench_cmd>`** — Samples a persistent workload after known setup. Counters cover a separate whole-process execution; exclusive-work Amdahl estimates retain hidden system time in their denominator.
+3. **Freeze baseline + `dossier --phase full`** — Copies the unmodified binary to `/tmp/xray_frozen_baseline`, extracts relevant source/table sizes, and generates static bottleneck hypotheses. Each supported target gets independent codegen; missing targets/symbols have no cycle estimate.
+4. **Edit + `dossier --phase turn2`** — Examines synthetic compiler output and provenance. It does not reproduce Cargo release/LTO automatically; verify intended instruction changes in the matching release artifact before making production codegen claims.
 5. **Correctness + `diff-test` / `autotune`** — Runs native tests plus 7-regime canary micro-fuzzing (`0B`, `1B`, `15B`, `64B`, `79B`, `257B` RLE overlap, `521B`).
-6. **Palindromic `abba --rounds 5`** — Retains the edit ONLY on `VERIFIED_FASTER` with `min_pcore_share >= 0.90`; reverts cleanly otherwise.
+6. **Palindromic `abba --fixed-work --rounds 5`** — Requires equal input/operation counts, successful correctness checks, known hardware counters/residency, a quiet host, noise ≤8%, and `VERIFIED_FASTER` with `min_pcore_share >= 0.90`. A timed `spin` loop is unsuitable: faster code does more work. Invoke the benchmark directly, not through a parent shell whose own counters would be measured.
 
 ---
 
@@ -64,13 +64,13 @@ cpu-xray autotune ../lz4r/crates/lz4r-core/src --function compress_hc --response
   --project-root ../lz4r \
   --test-cmd "cargo test -p lz4r-core --quiet" \
   --build-cmd "cargo build --release -p lz4r-bench" \
-  --base-bench "/tmp/lz4r_bench_base spin testdata/silesia/dickens 9 1 0" \
-  --cand-bench "target/release/lz4r-bench spin testdata/silesia/dickens 9 1 0" \
-  --rounds 3 --apply-winner
+  --base-bench "/tmp/lz4r_bench_base work testdata/silesia/dickens 9 20 0" \
+  --cand-bench "target/release/lz4r-bench work testdata/silesia/dickens 9 20 0" \
+  --fixed-work --rounds 3 --apply-winner
 ```
 1. **Strips `<think>...</think>`** and parses `default` + all `tuning` constant tuples.
-2. **Gate A (Zero-Oracle Static Compile & Cost Ranker):** Splices each specialization into a temporary copy of the crate, compiles via `rustc -C opt-level=3` + `llvm-mca`, discards broken/uncompilable or `unsafe`-violating variants automatically, ranks passing variants per CPU (`m2_max`, `intel_kabylake`), and generates a `#[cfg(target_arch = ...)]` constant block if ARM64 and x86-64 prefer different parameters.
-3. **Gate B (Parity + Palindromic ABBA Sweep):** Runs either 7-regime canary micro-fuzzing (`--baseline-file`) or guarded crate splicing (`--test-cmd` -> `--build-cmd` -> `abba`, always restoring the original file unless `--apply-winner` succeeds with `VERIFIED_FASTER`).
+2. **Gate A (Static Compile & Cost Ranker):** Splices each specialization into a temporary copy, compiles it, and uses only available, matching-target evidence for provisional rankings. Static compilation never establishes correctness or measured performance.
+3. **Gate B (Parity + Palindromic ABBA Sweep):** Runs either 7-regime canary micro-fuzzing (`--baseline-file`) or guarded crate splicing (`--test-cmd` -> `--build-cmd` -> equal-work `abba`). Correctness belongs to the selected candidate, not any other variant. Source is restored unless `--apply-winner` passes the shared correctness/performance acceptance predicate; untested or failed-build candidates cannot be applied.
 4. **Emits `turn2_prompt`:** Ready-to-send surgical feedback if Turn 1 failed parity or did not beat baseline.
 
 Or run the entire 2-turn API conversation automatically with [`benchmarks/run_llm_optimize.py`](../benchmarks/run_llm_optimize.py):

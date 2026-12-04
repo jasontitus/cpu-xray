@@ -22,6 +22,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 import json
+import math
 from pathlib import Path
 import re
 import shlex
@@ -38,10 +39,11 @@ from .cost_model import (
     render_turn1_guardrails,
 )
 from .cpu_profiles import resolve_cpu_profile
+from .c_context import CPreprocessingError
 from .diff_tester import DiffTestVerdict, run_differential_micro_fuzz
 from .hotspot import ExtractedChunk, extract_optimization_chunk
 from .ir_asm_analyzer import analyze_source_function
-from .profiler import ABBAResult, run_abba_comparison
+from .profiler import ABBAResult, accepts_optimization, run_abba_comparison
 
 _THINK_RE = re.compile(r"<think>.*?</think>", flags=re.DOTALL | re.IGNORECASE)
 _TUNING_BLOCK_RE = re.compile(r"```tuning\s*(.*?)```", flags=re.DOTALL | re.IGNORECASE)
@@ -90,6 +92,13 @@ def build_autotune_contract_footer(lang: str = "rust") -> str:
     )
 
 
+def require_spliceable_chunk(chunk: ExtractedChunk) -> None:
+    """Reject source rewriting unless C preprocessing verified the raw span."""
+    if chunk.language in ("c", "cpp") and not chunk.preprocessing_provenance.get("spliceable", False):
+        reason = chunk.preprocessing_provenance.get("splice_reason", "original source span is unverified")
+        raise CPreprocessingError(f"Cannot safely replace C/C++ source: {reason}")
+
+
 def build_llm_optimization_prompt(
     source_path: str | Path,
     function_name: str,
@@ -102,8 +111,8 @@ def build_llm_optimization_prompt(
     """Build the complete Turn-1 prompt sent to an LLM to optimize `function_name`."""
     cpus = target_cpus or ["local"]
     src = Path(source_path).resolve()
-    chunk_root = src.parent if src.is_file() else src
-    chunk = extract_optimization_chunk(chunk_root, function_name)
+    chunk_root = src.parent if src.is_file() and src.suffix == ".rs" else src
+    chunk = extract_optimization_chunk(chunk_root, function_name, cpu=cpus[0])
     ws_kb = working_set_kb
     if ws_kb is None:
         ws_kb = (sum(chunk.table_footprints.values()) / 1024.0) if chunk.table_footprints else 32.0
@@ -310,25 +319,18 @@ def _rank_key_for_cost(est: CPUCostEstimate) -> tuple[float, int, int]:
 
 
 def _render_rust_cfg_dispatch(best_by_cpu: dict[str, VariantEvaluation]) -> str:
-    """Emit ready-to-drop Rust `#[cfg(target_arch = ...)]` constants when different CPUs prefer different knobs."""
-    if not best_by_cpu:
-        return ""
-    arm_v = next((v for cid, v in best_by_cpu.items() if resolve_cpu_profile(cid).isa == "aarch64"), None)
-    x86_v = next((v for cid, v in best_by_cpu.items() if resolve_cpu_profile(cid).isa == "x86_64"), None)
-    if not arm_v or not x86_v or arm_v.defines == x86_v.defines:
-        chosen = arm_v or x86_v
-        if not chosen or not chosen.defines:
-            return ""
-        return "\n".join(f"const {k}: usize = {int(v)};" for k, v in chosen.defines.items() if isinstance(v, int))
-
-    lines: list[str] = ["// Per-ISA Autotuned Constants (CPU X-Ray)"]
-    all_keys = sorted(set(arm_v.defines.keys()) | set(x86_v.defines.keys()))
-    for k in all_keys:
-        av = arm_v.defines.get(k)
-        xv = x86_v.defines.get(k)
-        if isinstance(av, int) and isinstance(xv, int):
-            lines.append(f"#[cfg(target_arch = \"aarch64\")]\nconst {k}: usize = {av};")
-            lines.append(f"#[cfg(target_arch = \"x86_64\")]\nconst {k}: usize = {xv};")
+    """Suggest constants only for analyzed ISAs with an unambiguous static choice."""
+    by_isa: dict[str, list[VariantEvaluation]] = {}
+    for cid, variant in best_by_cpu.items():
+        by_isa.setdefault(resolve_cpu_profile(cid).isa, []).append(variant)
+    lines: list[str] = []
+    for isa, variants in sorted(by_isa.items()):
+        defines = variants[0].defines
+        if any(v.defines != defines for v in variants[1:]):
+            continue
+        for key, value in defines.items():
+            if type(value) is int and value >= 0:
+                lines.append(f'#[cfg(target_arch = "{isa}")]\nconst {key}: usize = {value};')
     return "\n".join(lines)
 
 
@@ -351,18 +353,23 @@ def evaluate_and_sweep_llm_response(
     candidate_bench_cmd: str | None = None,
     abba_rounds: int = 2,
     max_live_sweep_variants: int = 3,
+    fixed_work: bool = False,
 ) -> AutotuneSweepReport:
     """Parse an LLM response, statically compile-gate & rank all `tuning` variants, verify parity, and ABBA-time."""
     cpus = target_cpus or ["local"]
     primary_cpu = cpus[0]
     src = Path(source_path).resolve()
-    chunk_root = src.parent if src.is_file() else src
 
     chunk: ExtractedChunk | None = None
     try:
-        chunk = extract_optimization_chunk(chunk_root, function_name)
+        chunk_root = src.parent if src.is_file() and src.suffix == ".rs" else src
+        chunk = extract_optimization_chunk(chunk_root, function_name, cpu=primary_cpu)
+    except CPreprocessingError:
+        raise
     except Exception:
         chunk = None
+    if chunk is not None and not baseline_standalone_file:
+        require_spliceable_chunk(chunk)
 
     lang = chunk.language if chunk else ("rust" if src.suffix == ".rs" else "c")
     forbid_unsafe = chunk.forbid_unsafe if chunk else False
@@ -384,11 +391,18 @@ def evaluate_and_sweep_llm_response(
     # Assemble candidate variant list: default + all `tuning` entries (deduplicated)
     raw_variants: list[tuple[str, dict[str, Any], str]] = [("default", {}, parsed.code)]
     seen_code: set[str] = {parsed.code.strip()}
+    seen_labels = {"default"}
     for spec in parsed.tuning_specs:
         v_code = apply_const_overrides(parsed.code, spec["defines"], lang=lang)
         if v_code.strip() not in seen_code:
             seen_code.add(v_code.strip())
-            raw_variants.append((spec["label"], spec["defines"], v_code))
+            label = spec["label"]
+            suffix = 2
+            while label in seen_labels:
+                label = f"{spec['label']}_{suffix}"
+                suffix += 1
+            seen_labels.add(label)
+            raw_variants.append((label, spec["defines"], v_code))
 
     target_fn = chunk.target_function if chunk else function_name
     evals: list[VariantEvaluation] = []
@@ -431,29 +445,41 @@ def evaluate_and_sweep_llm_response(
             else:
                 work_file.write_text(v_code, encoding="utf-8")
 
-            try:
-                sprof = analyze_source_function(work_file, target_fn, cpu=primary_cpu)
-                if chunk and chunk.outer_entry_symbol and sprof.num_loops == 0:
-                    alt = analyze_source_function(work_file, chunk.outer_entry_symbol, cpu=primary_cpu)
-                    if alt.num_loops > sprof.num_loops:
-                        alt.function_name = target_fn
-                        sprof = alt
-            except Exception as exc:
-                evals.append(VariantEvaluation(label=lbl, defines=defs, compiled=False, compile_error=str(exc)[-400:]))
-                continue
-
             per_cpu: dict[str, dict[str, Any]] = {}
+            compiled = False
+            errors: list[str] = []
             for cid in cpus:
-                est = evaluate_cpu_cost(sprof, cid, working_set_kb=ws_kb, forbid_unsafe=forbid_unsafe, family=family)
-                per_cpu[resolve_cpu_profile(cid).cpu_id] = {
-                    "est_cycles_per_iter": est.est_cycles_per_iter,
-                    "primary_regime": est.primary_regime,
-                    "cache_tier": est.cache_residency_tier,
-                    "max_simd_bits": sprof.max_simd_bits,
-                    "bounds_panics": sprof.loop_bounds_check_edges,
-                    "rank_key": _rank_key_for_cost(est),
-                }
-            evals.append(VariantEvaluation(label=lbl, defines=defs, compiled=True, per_cpu_cost=per_cpu))
+                cpu_id = resolve_cpu_profile(cid).cpu_id
+                try:
+                    sprof = analyze_source_function(work_file, target_fn, cpu=cid)
+                    if sprof.available and chunk and chunk.outer_entry_symbol and sprof.num_loops == 0:
+                        alt = analyze_source_function(work_file, chunk.outer_entry_symbol, cpu=cid)
+                        if alt.available and alt.num_loops > sprof.num_loops:
+                            alt.function_name = target_fn
+                            sprof = alt
+                    compiled = compiled or sprof.available
+                    est = evaluate_cpu_cost(sprof, cid, working_set_kb=ws_kb, forbid_unsafe=forbid_unsafe, family=family)
+                    eligible = (est.ranking_eligible and est.est_cycles_per_iter is not None
+                                and math.isfinite(est.est_cycles_per_iter) and est.est_cycles_per_iter > 0)
+                    per_cpu[cpu_id] = {
+                        "available": sprof.available,
+                        "unavailable_reason": sprof.unavailable_reason,
+                        "ranking_eligible": eligible,
+                        "est_cycles_per_iter": est.est_cycles_per_iter,
+                        "primary_regime": est.primary_regime,
+                        "cache_tier": est.cache_residency_tier,
+                        "max_simd_bits": sprof.max_simd_bits,
+                        "bounds_panics": sprof.loop_bounds_check_edges,
+                    }
+                    if eligible:
+                        per_cpu[cpu_id]["rank_key"] = _rank_key_for_cost(est)
+                    if not sprof.available:
+                        errors.append(f"{cpu_id}: {sprof.unavailable_reason}")
+                except (OSError, ValueError, RuntimeError) as exc:
+                    errors.append(f"{cpu_id}: {exc}")
+                    per_cpu[cpu_id] = {"available": False, "ranking_eligible": False, "unavailable_reason": str(exc)}
+            evals.append(VariantEvaluation(label=lbl, defines=defs, compiled=compiled,
+                                           compile_error="; ".join(errors)[-400:] or None, per_cpu_cost=per_cpu))
 
     compiling = [ev for ev in evals if ev.compiled]
     if not compiling:
@@ -477,193 +503,116 @@ def evaluate_and_sweep_llm_response(
     static_best_by_cpu: dict[str, str] = {}
     best_eval_by_cpu: dict[str, VariantEvaluation] = {}
     for cid in {resolve_cpu_profile(c).cpu_id for c in cpus}:
-        ranked_c = sorted(compiling, key=lambda ev: ev.per_cpu_cost[cid]["rank_key"])
-        static_best_by_cpu[cid] = ranked_c[0].label
-        best_eval_by_cpu[cid] = ranked_c[0]
+        ranked_c = sorted(
+            (ev for ev in compiling if ev.per_cpu_cost[cid]["ranking_eligible"]),
+            key=lambda ev: ev.per_cpu_cost[cid]["rank_key"],
+        )
+        if ranked_c:
+            static_best_by_cpu[cid] = ranked_c[0].label
+            best_eval_by_cpu[cid] = ranked_c[0]
 
-    ordered_compiling = sorted(compiling, key=lambda ev: ev.per_cpu_cost[primary_cid]["rank_key"])
-    chosen_winner = ordered_compiling[0]
-    best_diff: DiffTestVerdict | None = None
-    best_abba: ABBAResult | None = None
-    any_parity_pass = False
+    # Unrankable compiled candidates may still be correctness-tested and measured;
+    # unavailable costs must never masquerade as zero-cost static winners.
+    ordered_compiling = sorted(
+        compiling, key=lambda ev: ev.per_cpu_cost[primary_cid].get("rank_key", (math.inf, 0, 0))
+    )
+    diffs: dict[str, DiffTestVerdict] = {}
+    measurements: dict[str, ABBAResult] = {}
 
-    # -----------------------------------------------------------------------
-    # Gate B1: Standalone Canary Micro-Fuzz + ABBA Sweep
-    # -----------------------------------------------------------------------
+    def record(ev: VariantEvaluation, diff: DiffTestVerdict, abba: ABBAResult | None = None) -> None:
+        ev.parity_passed = diff.ok and diff.parity_passed
+        ev.bug_category = diff.bug_category
+        diffs[ev.label] = diff
+        if abba is not None:
+            measurements[ev.label] = abba
+            ev.abba_speedup = abba.wall_speedup
+            ev.abba_cycle_ratio = abba.cycle_reduction_ratio
+            ev.abba_verdict = abba.verdict
+
     if baseline_standalone_file is not None:
         base_f = Path(baseline_standalone_file).resolve()
-        ext = base_f.suffix
         with tempfile.TemporaryDirectory() as tmpd:
-            td = Path(tmpd)
-            best_speedup = -1.0
-            for ev in ordered_compiling[:max_live_sweep_variants]:
-                cand_f = td / f"cand_{ev.label}{ext}"
+            for index, ev in enumerate(ordered_compiling[:max_live_sweep_variants]):
+                cand_f = Path(tmpd) / f"candidate_{index}{base_f.suffix}"
                 cand_f.write_text(variant_codes[ev.label], encoding="utf-8")
-                verdict = run_differential_micro_fuzz(
-                    base_f,
-                    cand_f,
-                    function_name=target_fn,
-                    abi=diff_abi,
-                    run_abba_on_pass=True,
-                    abba_rounds=abba_rounds,
+                diff = run_differential_micro_fuzz(
+                    base_f, cand_f, function_name=target_fn, abi=diff_abi,
+                    run_abba_on_pass=True, abba_rounds=abba_rounds,
                 )
-                ev.parity_passed = verdict.parity_passed
-                ev.bug_category = verdict.bug_category
-                if verdict.abba_result and verdict.abba_result.ok:
-                    ev.abba_speedup = verdict.abba_result.wall_speedup
-                    ev.abba_cycle_ratio = verdict.abba_result.cycle_reduction_ratio
-                    ev.abba_verdict = verdict.abba_result.verdict
-
-                if verdict.parity_passed:
-                    any_parity_pass = True
-                    sp = verdict.abba_result.cycle_reduction_ratio if (verdict.abba_result and verdict.abba_result.ok) else 1.0
-                    if sp > best_speedup:
-                        best_speedup = sp
-                        chosen_winner = ev
-                        best_diff = verdict
-                        best_abba = verdict.abba_result
-                elif best_diff is None:
-                    best_diff = verdict
-
-            # Render Turn-2 digest on `chosen_winner`
-            win_f = td / f"winner{ext}"
-            win_f.write_text(variant_codes[chosen_winner.label], encoding="utf-8")
-            t2 = render_compact_turn2_digest(
-                win_f,
-                target_fn,
-                primary_cpu,
-                working_set_kb=ws_kb,
-                forbid_unsafe=forbid_unsafe,
-                family=family,
-                abba_result=best_abba,
-                diff_verdict=best_diff,
-            )
-
-    # -----------------------------------------------------------------------
-    # Gate B2: Whole-Project Guarded Splice + Test + Build + ABBA Sweep
-    # -----------------------------------------------------------------------
+                record(ev, diff, diff.abba_result)
     elif chunk is not None and (test_cmd or (build_cmd and baseline_bench_cmd and candidate_bench_cmd)):
         proj_dir = Path(project_root).resolve() if project_root else Path(chunk.file_path).parent
-        target_rs = Path(chunk.file_path)
-        backup_txt = target_rs.read_text(encoding="utf-8")
-        best_speedup = -1.0
+        target_file = Path(chunk.file_path)
+        backup_txt = target_file.read_text(encoding="utf-8")
         try:
             for ev in ordered_compiling[:max_live_sweep_variants]:
-                spliced_txt = splice_candidate_into_file_text(
-                    backup_txt,
-                    chunk.start_line,
-                    chunk.end_line,
-                    variant_codes[ev.label],
-                )
-                target_rs.write_text(spliced_txt, encoding="utf-8")
-
-                if test_cmd:
-                    tp = subprocess.run(
-                        shlex.split(test_cmd),
-                        cwd=str(proj_dir),
-                        capture_output=True,
-                        text=True,
-                        timeout=120,
-                    )
-                    if tp.returncode != 0:
-                        ev.parity_passed = False
-                        ev.bug_category = "PROJECT_TEST_FAILED"
-                        if best_diff is None:
-                            best_diff = DiffTestVerdict(
-                                ok=True,
-                                parity_passed=False,
-                                bug_category="PROJECT_TEST_FAILED",
-                                diagnostic_summary=(tp.stdout + "\n" + tp.stderr).strip()[-400:],
-                            )
-                        continue
-
-                ev.parity_passed = True
-                ev.bug_category = "NONE"
-                any_parity_pass = True
-
-                if build_cmd and baseline_bench_cmd and candidate_bench_cmd:
-                    bp = subprocess.run(
-                        shlex.split(build_cmd),
-                        cwd=str(proj_dir),
-                        capture_output=True,
-                        text=True,
-                        timeout=180,
-                    )
-                    if bp.returncode != 0:
-                        ev.parity_passed = False
-                        ev.bug_category = "BUILD_FAILED"
-                        continue
-                    abba = run_abba_comparison(
-                        shlex.split(baseline_bench_cmd),
-                        shlex.split(candidate_bench_cmd),
-                        rounds=abba_rounds,
-                        cwd=proj_dir,
-                        baseline_label="baseline",
-                        candidate_label=ev.label,
-                    )
-                    ev.abba_speedup = abba.wall_speedup
-                    ev.abba_cycle_ratio = abba.cycle_reduction_ratio
-                    ev.abba_verdict = abba.verdict
-                    sp = abba.cycle_reduction_ratio if abba.ok else 0.0
-                    if sp > best_speedup:
-                        best_speedup = sp
-                        chosen_winner = ev
-                        best_abba = abba
-                        best_diff = DiffTestVerdict(
-                            ok=True,
-                            parity_passed=True,
-                            bug_category="NONE",
-                            diagnostic_summary=f"Project test suite passed (`{test_cmd or 'build'}`).",
-                        )
-                else:
-                    chosen_winner = ev
-                    best_diff = DiffTestVerdict(
-                        ok=True,
-                        parity_passed=True,
-                        bug_category="NONE",
-                        diagnostic_summary=f"Project test suite passed (`{test_cmd}`).",
-                    )
-                    break
-
-            # Write `chosen_winner` temporarily so Turn-2 static IR/MCA reflects it before restoring backup
-            target_rs.write_text(
-                splice_candidate_into_file_text(backup_txt, chunk.start_line, chunk.end_line, variant_codes[chosen_winner.label]),
-                encoding="utf-8",
-            )
-            t2 = render_compact_turn2_digest(
-                target_rs,
-                target_fn,
-                primary_cpu,
-                working_set_kb=ws_kb,
-                forbid_unsafe=forbid_unsafe,
-                family=family,
-                abba_result=best_abba,
-                diff_verdict=best_diff,
-            )
-        finally:
-            target_rs.write_text(backup_txt, encoding="utf-8")
-    else:
-        # Static-only compile-gate & cost ranking mode
-        any_parity_pass = True
-        with tempfile.TemporaryDirectory() as tmpd:
-            ext = ".rs" if lang == "rust" else ".c"
-            wf = Path(tmpd) / f"static_win{ext}"
-            if chunk:
-                orig_txt = Path(chunk.file_path).read_text(encoding="utf-8")
-                wf.write_text(
-                    splice_candidate_into_file_text(orig_txt, chunk.start_line, chunk.end_line, variant_codes[chosen_winner.label]),
+                target_file.write_text(
+                    splice_candidate_into_file_text(backup_txt, chunk.start_line, chunk.end_line, variant_codes[ev.label]),
                     encoding="utf-8",
                 )
-            else:
-                wf.write_text(variant_codes[chosen_winner.label], encoding="utf-8")
-            t2 = render_compact_turn2_digest(
-                wf,
-                target_fn,
-                primary_cpu,
-                working_set_kb=ws_kb,
-                forbid_unsafe=forbid_unsafe,
-                family=family,
-            )
+                parity = False
+                failed = False
+                for command, category, timeout in ((test_cmd, "PROJECT_TEST_FAILED", 120),
+                                                   (build_cmd, "BUILD_FAILED", 180)):
+                    if not command:
+                        continue
+                    try:
+                        proc = subprocess.run(shlex.split(command), cwd=str(proj_dir), capture_output=True,
+                                              text=True, timeout=timeout)
+                    except (OSError, subprocess.TimeoutExpired) as exc:
+                        record(ev, DiffTestVerdict(ok=False, parity_passed=False, bug_category=category,
+                                                  diagnostic_summary=str(exc)[-400:]))
+                        failed = True
+                        break
+                    if proc.returncode != 0:
+                        record(ev, DiffTestVerdict(ok=False, parity_passed=False, bug_category=category,
+                                                  diagnostic_summary=(proc.stdout + "\n" + proc.stderr).strip()[-400:]))
+                        failed = True
+                        break
+                    if category == "PROJECT_TEST_FAILED":
+                        parity = True
+                if failed:
+                    continue
+                abba = None
+                if build_cmd and baseline_bench_cmd and candidate_bench_cmd:
+                    abba = run_abba_comparison(
+                        shlex.split(baseline_bench_cmd), shlex.split(candidate_bench_cmd),
+                        rounds=abba_rounds, cwd=proj_dir, baseline_label="baseline",
+                        candidate_label=ev.label, fixed_work=fixed_work,
+                    )
+                record(ev, DiffTestVerdict(
+                    ok=True, parity_passed=parity,
+                    bug_category="NONE" if parity else "CORRECTNESS_UNVERIFIED",
+                    diagnostic_summary=f"Project tests passed (`{test_cmd}`)." if parity else "No correctness test command was supplied.",
+                ), abba)
+        finally:
+            target_file.write_text(backup_txt, encoding="utf-8")
+
+    # Filter acceptance BEFORE maximizing speed; a noisy apparent winner cannot
+    # displace a slower candidate with valid evidence.
+    accepted = [ev for ev in ordered_compiling
+                if accepts_optimization(measurements.get(ev.label), parity_passed=ev.parity_passed is True)]
+    chosen_winner = (max(accepted, key=lambda ev: measurements[ev.label].cycle_reduction_ratio)
+                     if accepted else ordered_compiling[0])
+    best_diff = diffs.get(chosen_winner.label)
+    best_abba = measurements.get(chosen_winner.label)
+    with tempfile.TemporaryDirectory() as tmpd:
+        ext = ".rs" if lang == "rust" else (".cpp" if lang == "cpp" else ".c")
+        if chunk and not baseline_standalone_file:
+            original_path = Path(chunk.file_path)
+            work_dir = Path(tmpd) / "source"
+            shutil.copytree(original_path.parent, work_dir)
+            wf = work_dir / original_path.name
+            original = original_path.read_text(encoding="utf-8")
+            winner_text = splice_candidate_into_file_text(original, chunk.start_line, chunk.end_line, variant_codes[chosen_winner.label])
+        else:
+            wf = Path(tmpd) / f"winner{ext}"
+            winner_text = variant_codes[chosen_winner.label]
+        wf.write_text(winner_text, encoding="utf-8")
+        t2 = render_compact_turn2_digest(
+            wf, target_fn, primary_cpu, working_set_kb=ws_kb,
+            forbid_unsafe=forbid_unsafe, family=family, abba_result=best_abba, diff_verdict=best_diff,
+        )
 
     cfg_snippet = _render_rust_cfg_dispatch(best_eval_by_cpu) if lang == "rust" else ""
     return AutotuneSweepReport(
@@ -674,7 +623,7 @@ def evaluate_and_sweep_llm_response(
         static_best_by_cpu=static_best_by_cpu,
         winning_label=chosen_winner.label,
         winning_code=variant_codes[chosen_winner.label],
-        parity_passed=any_parity_pass,
+        parity_passed=chosen_winner.parity_passed is True,
         abba_result=best_abba,
         diff_verdict=best_diff,
         variants=evals,

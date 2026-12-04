@@ -384,6 +384,7 @@ def run_c_api_harness(
             [str(base_bin), "iters", corpus_str, str(reps)],
             [str(cand_bin), "iters", corpus_str, str(reps)],
             rounds=abba_rounds,
+            fixed_work=True,
             baseline_label="baseline",
             candidate_label="candidate",
         )

@@ -48,6 +48,7 @@ static void promote_qos(void) {
 
 typedef struct {
     int ok;
+    int residency_known;
     uint64_t cycles;
     uint64_t instructions;
     uint64_t p_cycles;
@@ -75,7 +76,8 @@ static hw_counters_t read_pid_counters(pid_t pid) {
     struct rusage_info_v6 ri6;
     memset(&ri6, 0, sizeof(ri6));
     if (proc_pid_rusage(pid, RUSAGE_INFO_V6, (rusage_info_t *)&ri6) == 0) {
-        out.ok = 1;
+        out.ok = ri6.ri_cycles > 0 && ri6.ri_instructions > 0;
+        out.residency_known = out.ok && ri6.ri_pcycles <= ri6.ri_cycles;
         out.cycles = ri6.ri_cycles;
         out.instructions = ri6.ri_instructions;
         out.p_cycles = ri6.ri_pcycles;
@@ -91,11 +93,9 @@ static hw_counters_t read_pid_counters(pid_t pid) {
     struct rusage_info_v4 ri4;
     memset(&ri4, 0, sizeof(ri4));
     if (proc_pid_rusage(pid, RUSAGE_INFO_V4, (rusage_info_t *)&ri4) == 0) {
-        out.ok = 1;
+        out.ok = ri4.ri_cycles > 0 && ri4.ri_instructions > 0;
         out.cycles = ri4.ri_cycles;
         out.instructions = ri4.ri_instructions;
-        out.p_cycles = ri4.ri_cycles;
-        out.p_instructions = ri4.ri_instructions;
         out.user_ns = (ri4.ri_user_time * tb.numer) / tb.denom;
         out.sys_ns = (ri4.ri_system_time * tb.numer) / tb.denom;
         out.phys_footprint = ri4.ri_lifetime_max_phys_footprint;
@@ -127,7 +127,7 @@ static int64_t sysctl_i64(const char *name) {
 static int cmd_host_info(void) {
     promote_qos();
     hw_counters_t self_c = read_pid_counters(getpid());
-    double loadavg[3] = {0.0, 0.0, 0.0};
+    double loadavg[3] = {-1.0, -1.0, -1.0};
     (void)getloadavg(loadavg, 3);
 
 #if defined(__APPLE__)
@@ -385,38 +385,50 @@ static int cmd_exec(const char *cwd, char **child_argv, const char *stdout_path)
         } else {
             out_fd = open("/dev/null", O_WRONLY);
         }
-        if (out_fd >= 0) {
-            (void)dup2(out_fd, STDOUT_FILENO);
-            close(out_fd);
+        if (out_fd < 0 || dup2(out_fd, STDOUT_FILENO) < 0) {
+            _exit(126);
         }
+        if (out_fd != STDOUT_FILENO) close(out_fd);
         int devnull_err = open("/dev/null", O_WRONLY);
-        if (devnull_err >= 0) {
-            (void)dup2(devnull_err, STDERR_FILENO);
-            close(devnull_err);
+        if (devnull_err < 0 || dup2(devnull_err, STDERR_FILENO) < 0) {
+            _exit(126);
         }
+        if (devnull_err != STDERR_FILENO) close(devnull_err);
         execvp(child_argv[0], child_argv);
         _exit(127);
     }
 
     siginfo_t inf;
     memset(&inf, 0, sizeof(inf));
-    int wrc = waitid(P_PID, (id_t)pid, &inf, WEXITED | WNOWAIT);
+    int wrc;
+    do {
+        wrc = waitid(P_PID, (id_t)pid, &inf, WEXITED | WNOWAIT);
+    } while (wrc < 0 && errno == EINTR);
     uint64_t t1 = now_ns();
-    hw_counters_t hc = read_pid_counters(pid);
+    hw_counters_t hc = {0};
+    if (wrc == 0) hc = read_pid_counters(pid);
 
     int status = 0;
-    (void)waitpid(pid, &status, 0);
-    int exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : (128 + WTERMSIG(status));
+    pid_t waited;
+    do {
+        waited = waitpid(pid, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    int exit_code = waited < 0 || wrc < 0 ? 125 :
+        WIFEXITED(status) ? WEXITSTATUS(status) :
+        WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 125;
 
     double ipc = (hc.cycles > 0) ? ((double)hc.instructions / (double)hc.cycles) : 0.0;
-    double pcore_share = (hc.cycles > 0) ? ((double)hc.p_cycles / (double)hc.cycles) : 1.0;
+    char pcore_share[32] = "null";
+    if (hc.residency_known) {
+        snprintf(pcore_share, sizeof(pcore_share), "%.17g", (double)hc.p_cycles / (double)hc.cycles);
+    }
 
     printf(
         "{\"ok\":%s,\"waitid_rc\":%d,\"exit_code\":%d,\"wall_ns\":%" PRIu64
         ",\"user_ns\":%" PRIu64 ",\"sys_ns\":%" PRIu64
         ",\"pmu_ok\":%s,\"cycles\":%" PRIu64 ",\"instructions\":%" PRIu64
         ",\"ipc\":%.4f,\"p_cycles\":%" PRIu64 ",\"p_instructions\":%" PRIu64
-        ",\"pcore_cycle_share\":%.4f,\"energy_nj\":%" PRIu64
+        ",\"residency_known\":%s,\"pcore_cycle_share\":%s,\"energy_nj\":%" PRIu64
         ",\"peak_phys_footprint_bytes\":%" PRIu64 ",\"pageins\":%" PRIu64 "}\n",
         (exit_code == 0) ? "true" : "false",
         wrc,
@@ -430,6 +442,7 @@ static int cmd_exec(const char *cwd, char **child_argv, const char *stdout_path)
         ipc,
         hc.p_cycles,
         hc.p_instructions,
+        hc.residency_known ? "true" : "false",
         pcore_share,
         hc.energy_nj,
         hc.phys_footprint,
