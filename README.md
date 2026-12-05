@@ -27,9 +27,13 @@ Unlike GPU kernels (which are already isolated `kernel void` shaders with explic
   - Compiles Rust crates/files (`rustc -C opt-level=3 -C remark=loop-vectorize --emit=llvm-ir,asm`) or C/C++ (`clang -O3 -Rpass=loop-vectorize -Rpass-missed=loop-vectorize`), or disassembles symbols from existing Mach-O/ELF binaries.
   - Dossier codegen is synthetic and reports compiler/target provenance; it is not automatically the workload's release/LTO binary. Unknown symbols and unsupported targets are unavailable evidence, not zero-cost winners.
   - Rust generic identities survive source extraction, dossiers, prompts, and autotuning. An ambiguous bare name reports the emitted choices; select the exact quoted specialization, e.g. `--function 'lz4r_core::block::decode_core::<false, true, true, true, true>'`. Cargo target metadata supplies the crate name, and v0 symbols preserve const/type arguments. Uninstantiated or fully inlined functions remain unavailable; synthetic evidence does not prove release equivalence.
+  - C/C++ compilation databases retain include paths, defines, and language settings, but requested `--cpu`/`--cpus` override target/architecture/CPU selectors for both preprocessing and codegen. Provenance records the original flags, removed selectors, and effective override; this is retargeted analysis, not release equivalence.
+    Source/ABI options are preserved; additional machine overrides such as `-mavx512f` are rejected rather than accepted as capabilities of the requested CPU. GNU compiler databases support extraction for their native ISA using `-march`/`-mcpu`; cross-ISA extraction requires a matching compiler. LLVM IR/MCA compiler analysis still requires Clang.
   - Rust cross-ISA analysis uses an explicit target triple and compiler-reported source dependencies. Install the requested Rust target libraries first; absent libraries remain unavailable rather than silently producing host code. Persistent caching is disabled when dependency search paths leave external crate binaries untracked.
   - Computes **exact CFG Dominators (`Dom(u)`)** for natural-loop detection, classifies SIMD (`128b NEON`, `256b AVX2`, `512b AVX-512`) vs. `64b` SWAR (`xor` + `ctz`) vs. scalar instructions, counts `panic_bounds_check` edges inside loops, detects `phi -> gep -> load -> phi` loop-carried pointer/cursor chains, and simulates extracted inner-loop assembly in **`llvm-mca -bottleneck-analysis`** (`dependency_stall_ratio = cycles_per_iter / block_rthroughput`).
   - `max_simd_bits` describes the whole function; `loop_max_simd_bits` describes only IR natural loops. Prologue vectors do not establish loop vectorization. MCA reports the selected region: `cfg_cycle`, `cfg_cycle_with_calls`, `straight_line_function`, `loop_cluster_fallback`, or `straight_line_fallback`. Only call-free CFG cycles qualify as loop-cost evidence; complete straight-line functions qualify only as nonloop block costs. Fallbacks and cycles with removed calls remain diagnostic.
+  - `analyze` and `dossier --phase turn2/full` accept `--sampled-profile profile.json` from `discover --instructions --json`. This selects a sample-weighted CFG cycle from the verified retained release binary, without recompiling or transplanting addresses onto synthetic assembly. SHA-256/UUID/ISA, exact PCs, function bounds, and debug identity are checked. JSON records cycle addresses, weight, and search limits. Sampled PCs do not establish branch-edge frequencies or an executed path; call-containing cycles remain unrankable. IR metrics are unavailable in this mode, and its MCA-only cycle cost is not whole-function throughput.
+    x86 `LOOP`-family cycles retain their counter-updating instructions and remain unrankable. Omitting these instructions would incorrectly remove architectural state changes, not just branch costs.
 - **`cost_model.py` — 5-Regime CPU Physics & Two-Phase LLM Prompting:**
   - Models working-set capacity tiers (`L1D_RESIDENT`, `L2_RESIDENT`, `L3_OR_SLC_RESIDENT`, `DRAM_SPILL`) and proposes five bottleneck hypotheses. Cache latencies and branch probabilities are assumptions, not observed miss rates.
   - Emits **Turn-1 Guardrails** (~115 tokens), **Turn-2 Surgical Forensics** (~230 tokens), and **Full Multi-CPU Dossiers**.
@@ -99,6 +103,8 @@ cpu-xray discover --source-dir ../lz4/lib --entry LZ4_compress_HC
 
 # 3. Outer Layer Step 2: Extract the requested source declaration and its helper context
 cpu-xray extract-chunk ../lz4r/crates/lz4r-core/src --function decode_mapped_input
+# Explicit ./ and ../ file:line paths are relative to the invocation directory.
+cpu-xray extract-chunk ../lz4/lib/lz4hc.c --function ../lz4/lib/lz4hc.c:789
 
 # 4. Compile to LLVM-IR + ASM, simulate inner loop in `llvm-mca`, and evaluate 5-regime CPU cost
 cpu-xray analyze ../lz4r/crates/lz4r-core/src/hc.rs --function compress_hc --cpu m2_max --family lz4
@@ -107,6 +113,15 @@ cpu-xray analyze ../lz4r/crates/lz4r-core/src/hc.rs --function compress_hc --cpu
 cpu-xray dossier --phase turn1 --source ../lz4r/crates/lz4r-core/src --function compress_hc --cpus m2_max
 cpu-xray dossier --phase turn2 --source ../lz4r/crates/lz4r-core/src --function compress_hc --cpus m2_max
 cpu-xray dossier --phase full --source ../lz4r/crates/lz4r-core/src --function compress_hc --cpus m2_max,intel_kabylake --family lz4
+
+# Optional: use exact release samples rather than heuristic synthetic region selection.
+# Keep the profiled executable and its matching debug artifact unchanged.
+cpu-xray discover --instructions --seconds 2 --warmup-seconds 0.5 --json -- ./bench spin corpus.bin 4 > profile.json
+cpu-xray analyze src/codec.c --function decode --sampled-profile profile.json --cpu local
+cpu-xray dossier --phase full --source src/codec.c --function decode --sampled-profile profile.json --cpus local
+# --sampled-profile excludes --compile-commands, --translation-unit and --cflag.
+# A sampled file:line selector must match a sampled, verified DWARF frame;
+# unsampled lines are unavailable, not guessed from current source.
 
 # 6. Canary-guarded 7-regime differential verification + palindromic ABBA hardware-counter timing
 cpu-xray diff-test --baseline ref.rs --candidate cand.rs --function xor_transform --abi byte_transform

@@ -272,16 +272,19 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     ws_kb = args.working_set_kb
     forbid_unsafe = False
     target_file = src
-    chunk_root = src.parent if src.is_file() and src.suffix == ".rs" else src
-    chunk = extract_optimization_chunk(chunk_root, args.function, cpu=args.cpu, **_c_build_options(args))
-    target_file = Path(chunk.preprocessing_provenance.get("entry", chunk.file_path))
-    forbid_unsafe = chunk.forbid_unsafe
-    if ws_kb is None and chunk.table_footprints:
-        ws_kb = sum(chunk.table_footprints.values()) / 1024.0
+    sampled_profile = getattr(args, "sampled_profile", None)
+    if sampled_profile is None:
+        chunk_root = src.parent if src.is_file() and src.suffix == ".rs" else src
+        chunk = extract_optimization_chunk(chunk_root, args.function, cpu=args.cpu, **_c_build_options(args))
+        target_file = Path(chunk.preprocessing_provenance.get("entry", chunk.file_path))
+        forbid_unsafe = chunk.forbid_unsafe
+        if ws_kb is None and chunk.table_footprints:
+            ws_kb = sum(chunk.table_footprints.values()) / 1024.0
 
     sprof = analyze_source_function(
         target_file, args.function,
         cpu=cpu, **_c_build_options(args),
+        **({"sampled_profile": sampled_profile} if sampled_profile is not None else {}),
     )
     est = evaluate_cpu_cost(
         sprof,
@@ -296,6 +299,9 @@ def cmd_analyze(args: argparse.Namespace) -> int:
 
 def cmd_dossier(args: argparse.Namespace) -> int:
     cpus = [c.strip() for c in args.cpus.split(",") if c.strip()]
+    sampled_profile = getattr(args, "sampled_profile", None)
+    if sampled_profile is not None and args.phase == "turn1":
+        raise ValueError("--sampled-profile requires a turn2 or full dossier")
     if args.phase == "turn1":
         forbid = args.forbid_unsafe
         ws_kb = args.working_set_kb
@@ -328,12 +334,13 @@ def cmd_dossier(args: argparse.Namespace) -> int:
         target_file = src
         forbid = args.forbid_unsafe
         ws_kb = args.working_set_kb
-        chunk_root = src.parent if src.is_file() and src.suffix == ".rs" else src
-        ch = extract_optimization_chunk(chunk_root, args.function, cpu=cpus[0], **_c_build_options(args))
-        target_file = Path(ch.preprocessing_provenance.get("entry", ch.file_path))
-        forbid = forbid or ch.forbid_unsafe
-        if ws_kb is None and ch.table_footprints:
-            ws_kb = sum(ch.table_footprints.values()) / 1024.0
+        if sampled_profile is None:
+            chunk_root = src.parent if src.is_file() and src.suffix == ".rs" else src
+            ch = extract_optimization_chunk(chunk_root, args.function, cpu=cpus[0], **_c_build_options(args))
+            target_file = Path(ch.preprocessing_provenance.get("entry", ch.file_path))
+            forbid = forbid or ch.forbid_unsafe
+            if ws_kb is None and ch.table_footprints:
+                ws_kb = sum(ch.table_footprints.values()) / 1024.0
         print(
             render_compact_turn2_digest(
                 target_file,
@@ -343,6 +350,7 @@ def cmd_dossier(args: argparse.Namespace) -> int:
                 forbid_unsafe=forbid,
                 family=args.family,
                 **_c_build_options(args),
+                **({"sampled_profile": sampled_profile} if sampled_profile is not None else {}),
             )
         )
         return 0
@@ -356,6 +364,7 @@ def cmd_dossier(args: argparse.Namespace) -> int:
             family=args.family,
             include_extracted_chunk=not args.no_chunk,
             **_c_build_options(args),
+            **({"sampled_profile": sampled_profile} if sampled_profile is not None else {}),
         )
     )
     return 0
@@ -568,6 +577,7 @@ def build_parser() -> argparse.ArgumentParser:
     pa.add_argument("--cpu", default="local", help=f"Target CPU profile (`local`, {', '.join(CPU_PROFILES)})")
     pa.add_argument("--working-set-kb", type=_positive_float, default=None, help="Override hot working-set size in KiB")
     pa.add_argument("--family", default="", help="Algorithmic family hint (e.g. `lz4`, `codec`, `simd`, `hash`)")
+    pa.add_argument("--sampled-profile", default=None, help="discover --instructions JSON: select a sample-weighted CFG cycle from its verified release artifact, without recompilation")
     _add_c_build_options(pa)
     pa.set_defaults(func=cmd_analyze)
 
@@ -581,6 +591,7 @@ def build_parser() -> argparse.ArgumentParser:
     pd.add_argument("--forbid-unsafe", action="store_true", help="Force `#![forbid(unsafe_code)]` Safe-Rust rules")
     pd.add_argument("--family", default="", help="Algorithmic family hint")
     pd.add_argument("--no-chunk", action="store_true", help="Omit extracted source chunk from `full` dossier")
+    pd.add_argument("--sampled-profile", default=None, help="discover --instructions JSON for release CFG/MCA analysis (turn2/full); excludes compilation options")
     _add_c_build_options(pd)
     pd.set_defaults(func=cmd_dossier)
 

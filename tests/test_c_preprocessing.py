@@ -1,4 +1,5 @@
 """Consumer regressions for compiler-selected definitions and original provenance."""
+from dataclasses import replace
 import json
 from pathlib import Path
 import shutil
@@ -6,8 +7,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from cpu_xray.c_context import CPreprocessingError
+from cpu_xray.c_context import CPreprocessingError, preprocess, resolve_c_context
 from cpu_xray.cost_model import render_synthesis_dossier
+from cpu_xray.cpu_profiles import resolve_cpu_profile
 from cpu_xray.hotspot import extract_optimization_chunk
 from cpu_xray.ir_asm_analyzer import MCALoopSimulation, analyze_source_function
 
@@ -228,14 +230,67 @@ int work(void) {
                 with self.assertRaises(CPreprocessingError):
                     extract_optimization_chunk(source, "work", compile_commands=database)
 
-    def test_database_target_mismatch_is_not_verified(self):
+    def test_database_target_is_overridden_for_preprocessing_and_compilation(self):
+        source = self.source("#if defined(__aarch64__)\nint work(int n) { return n + 64; }\n#else\nint work(int n) { return n + 86; }\n#endif\n")
+        database = self.root / "compile_commands.json"
+        original_flags = ["-O3", "-target", "x86_64-apple-darwin", "-march=skylake",
+                          "-Xclang", "-target-cpu", "-Xclang", "skylake", "-c", str(source)]
+        database.write_text(json.dumps([{"directory": str(self.root), "file": str(source), "arguments": ["clang", *original_flags]}]))
+        chunk = extract_optimization_chunk(source, "work", compile_commands=database, cpu="m2_max")
+        with patch("cpu_xray.ir_asm_analyzer.run_llvm_mca_on_loop", return_value=MCALoopSimulation(available=False)):
+            profile = analyze_source_function(source, "work", compile_commands=database, cpu="m2_max")
+        self.assertTrue(profile.available, profile.unavailable_reason)
+        self.assertIn("return n + 64", chunk.function_source)
+        self.assertEqual(profile.compile_provenance["flags"], chunk.preprocessing_provenance["flags"])
+        self.assertEqual(profile.compile_provenance["original_flags"], original_flags)
+        self.assertEqual(profile.compile_provenance["requested_target_overrides"], chunk.preprocessing_provenance["requested_target_overrides"])
+        self.assertFalse(profile.compile_provenance["production_equivalent"])
+
+    def test_database_without_target_uses_requested_local_cpu_not_driver_default(self):
         source = self.source("int work(int n) { return n + 1; }\n")
         database = self.root / "compile_commands.json"
-        database.write_text(json.dumps([{"directory": str(self.root), "file": str(source), "arguments": ["clang", "-O3", "-target", "x86_64-apple-darwin", "-march=skylake", "-c", str(source)]}]))
-        profile = analyze_source_function(source, "work", compile_commands=database, cpu="m2_max")
+        database.write_text(json.dumps([{
+            "directory": str(self.root), "file": str(source),
+            "arguments": ["clang", "-O3", "-c", str(source)],
+        }]))
+        with patch("cpu_xray.cpu_profiles.detect_local_cpu_id", return_value="m2_max"), patch(
+            "cpu_xray.ir_asm_analyzer.run_llvm_mca_on_loop", return_value=MCALoopSimulation(available=False),
+        ):
+            profile = analyze_source_function(source, "work", compile_commands=database, cpu="local")
+        self.assertTrue(profile.available, profile.unavailable_reason)
+        self.assertEqual(profile.compile_provenance["requested_target_overrides"]["mcpu"], "apple-m2")
+        self.assertIn("-mcpu=apple-m2", profile.compile_provenance["flags"])
+
+    def test_mixed_forwarded_define_is_active_in_extraction_and_codegen(self):
+        source = self.source("int work(void) { return MODE; }\n")
+        flags = ["-Xpreprocessor", "-D", "-Wp,MODE=2"]
+        chunk = extract_optimization_chunk(source, "work", cpu="intel_kabylake", extra_cflags=flags)
+        self.assertIn("return 2", chunk.function_source)
+        profile = analyze_source_function(source, "work", cpu="intel_kabylake", extra_cflags=flags)
+        self.assertTrue(profile.available, profile.unavailable_reason)
+
+    def test_unsupported_isa_macro_cannot_select_wrong_requested_cpu_branch(self):
+        source = self.source("#ifdef __AVX512F__\nint work(void) { return 512; }\n#else\nint work(void) { return 256; }\n#endif\n")
+        flags = ["-march=skylake-avx512", "-mavx512f"]
+        with self.assertRaisesRegex(CPreprocessingError, "ISA feature"):
+            extract_optimization_chunk(source, "work", cpu="intel_kabylake", extra_cflags=flags)
+        profile = analyze_source_function(source, "work", cpu="intel_kabylake", extra_cflags=flags)
+        self.assertFalse(profile.available)
+        self.assertIn("ISA feature", profile.unavailable_reason)
+
+    def test_function_target_attribute_mismatch_remains_unavailable(self):
+        source = self.source('__attribute__((target("arch=haswell"))) int work(int n) { return n + 1; }\n')
+        profile = analyze_source_function(source, "work", cpu="intel_kabylake")
         self.assertFalse(profile.available)
         self.assertIn("does not match", profile.unavailable_reason)
         self.assertFalse(profile.mca.available)
+
+    def test_unsupported_requested_compiler_cpu_does_not_retry_host(self):
+        source = self.source("int work(void) { return 1; }\n")
+        cpu = replace(resolve_cpu_profile("m2_max"), llvm_mcpu="cpu-xray-nonexistent")
+        context = resolve_c_context(source, cpu=cpu)
+        with self.assertRaisesRegex(CPreprocessingError, "preprocessing failed"):
+            preprocess(context)
 
 
 if __name__ == "__main__":

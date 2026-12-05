@@ -1508,6 +1508,31 @@ def extract_optimization_chunk(
 ) -> ExtractedChunk:
     """Extract a self-contained LLM optimization chunk (`fn` + `#[inline]` helpers + structs + table footprints)."""
     root = Path(source_root).resolve()
+    location_file: str | None = None
+    location_line = 0
+    explicit_location = False
+    if ":" in target and "::" not in target:
+        file_part, line_part = target.rsplit(":", 1)
+        if line_part.isdigit():
+            location_line = int(line_part)
+            explicit_location = Path(file_part).is_absolute() or any(
+                part in (".", "..") for part in file_part.split("/")
+            )
+            # Explicit paths belong to the invocation cwd, not the source root.
+            # Bare path suffixes remain suffixes, even if they exist in cwd.
+            location_file = str(Path(file_part).resolve()) if explicit_location else file_part
+
+    def matches_location(item: SourceItem) -> bool:
+        return (
+            location_file is not None
+            and bool(location_file)
+            and (
+                item.file_path == location_file
+                or (not explicit_location and item.file_path.endswith("/" + location_file))
+            )
+            and item.start_line <= location_line <= item.end_line
+        )
+
     c_context = None
     preprocessing_provenance: dict[str, Any] = {}
     rust_items: list[SourceItem] | None = None
@@ -1519,14 +1544,10 @@ def extract_optimization_chunk(
             # Preserve Rust extraction in mixed crates, without guessing a C TU.
             rust_items = [item for item in index_source_tree(root) if Path(item.file_path).suffix == ".rs"]
             rust_target = short_symbol_leaf(target)
-            source_location = target.rsplit(":", 1) if ":" in target and "::" not in target else []
             matches_rust = any(
                 item.kind == "fn" and (
-                    rust_target.lower() in item.name.lower() or (
-                        len(source_location) == 2 and source_location[1].isdigit()
-                        and item.file_path.endswith(source_location[0])
-                        and item.start_line <= int(source_location[1]) <= item.end_line
-                    )
+                    matches_location(item) if location_file is not None
+                    else rust_target.lower() in item.name.lower()
                 ) for item in rust_items
             )
             if not matches_rust:
@@ -1547,25 +1568,16 @@ def extract_optimization_chunk(
 
     # Match `target` by `file.rs:line`, `module::fn_name`, or `fn_name`
     chosen: SourceItem | None = None
-    if ":" in target and not "::" in target:
-        f_part, l_part = target.rsplit(":", 1)
-        if l_part.isdigit():
-            ln = int(l_part)
-            if Path(f_part).is_absolute():
-                f_part = str(Path(f_part).resolve())
-            location_matches = [
-                fn for fn in fns
-                if (fn.file_path == f_part or fn.file_path.endswith("/" + f_part))
-                and fn.start_line <= ln <= fn.end_line
-            ]
-            if len(location_matches) > 1:
-                raise (CPreprocessingError if is_c else ValueError)(
-                    f"Ambiguous source location `{target}`; use an absolute path"
-                )
-            if location_matches:
-                chosen = location_matches[0]
+    if location_file is not None:
+        location_matches = [fn for fn in fns if matches_location(fn)]
+        if len(location_matches) > 1:
+            raise (CPreprocessingError if is_c else ValueError)(
+                f"Ambiguous source location `{target}`; use an absolute path"
+            )
+        if location_matches:
+            chosen = location_matches[0]
 
-    if chosen is None:
+    if chosen is None and location_file is None:
         mod_hint = ""
         bare = short_symbol_leaf(target)
         if "::" in target:

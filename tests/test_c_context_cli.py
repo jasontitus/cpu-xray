@@ -69,6 +69,33 @@ class TestCContextCLI(unittest.TestCase):
         self.assertRegex(result["assembled_prompt_chunk"], r"x\s*\+\s*17")
         self.assertFalse((self.root / "unused.o").exists())
 
+    def test_database_target_override_selects_requested_architecture(self):
+        self.source.write_text(
+            "#ifdef __aarch64__\nint kernel(int x) { return x + 64; }\n"
+            "#else\nint kernel(int x) { return x + 86; }\n#endif\n"
+        )
+        database = self.root / "compile_commands.json"
+        database.write_text(json.dumps([{
+            "directory": str(self.root), "file": "active.c",
+            "arguments": [self.compiler, "--target=x86_64-apple-darwin",
+                          "-march=skylake", "-c", "active.c"],
+        }]))
+        result = self.extract("--compile-commands", str(database), "--cpu", "m2_max")
+        self.assertIn("return x + 64", result["function_source"])
+        provenance = result["preprocessing_provenance"]
+        self.assertIn("--target=x86_64-apple-darwin", provenance["original_flags"])
+        self.assertEqual(provenance["requested_target_overrides"]["mcpu"], "apple-m2")
+        self.assertFalse(provenance["production_equivalent"])
+
+    def test_unknown_requested_target_never_uses_host(self):
+        status, text, error = self.invoke([
+            "extract-chunk", str(self.source), "--function", "kernel",
+            "--cpu", "not-a-real-cpu", "--json",
+        ])
+        self.assertEqual(status, 2)
+        self.assertEqual(text, "")
+        self.assertIn("Unknown CPU", error)
+
     def test_invalid_build_context_never_becomes_a_successful_dossier(self):
         missing = str(self.root / "missing-commands.json")
         commands = [

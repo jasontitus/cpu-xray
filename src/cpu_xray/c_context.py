@@ -1,7 +1,7 @@
 """Compiler-selected C/C++ source contexts; never infer active code from raw branches."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache, wraps
 import json
 from pathlib import Path
@@ -16,6 +16,32 @@ from .cpu_profiles import CPUProfile, resolve_cpu_profile
 
 C_SUFFIXES = {".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".hh"}
 TU_SUFFIXES = {".c", ".cc", ".cpp", ".cxx"}
+
+# Target selectors are replaced, not appended: forwarded cc1 options can take
+# precedence over driver options even when the requested driver flags come last.
+_TARGET_VALUE_FLAGS = {
+    "-target", "--target", "-arch", "-mcpu", "-march", "-mtune",
+    "-triple", "-target-cpu", "-tune-cpu", "-target-feature",
+}
+_TARGET_SWITCH_FLAGS = {"-m16", "-m32", "-m64", "-mx32", "-mbig-endian", "-mlittle-endian", "-EB", "-EL"}
+_VALUE_FLAGS = {
+    "-I", "-isystem", "-iquote", "-idirafter", "-include", "-imacros",
+    "-isysroot", "--sysroot", "-D", "-U", "-x", "-std", "-B", "-F",
+    "-iframework", "-resource-dir", "-mabi", "-mfloat-abi", "-mllvm",
+    *_TARGET_VALUE_FLAGS,
+}
+# Additional ISA switches must not survive a CPU retarget as hidden capabilities.
+# Keep source/ABI controls; reject other machine overrides rather than maintain
+# an incomplete architecture-extension catalogue or silently discard build flags.
+_ABI_MACHINE_OPTIONS = {
+    "-mabi", "-mfloat-abi", "-mcmodel", "-mred-zone", "-mno-red-zone",
+    "-mstackrealign", "-mstack-alignment", "-mstack-probe-size",
+    "-mstack-arg-probe", "-mno-stack-arg-probe", "-mllvm",
+}
+
+
+def _forwarder(arg: str) -> bool:
+    return arg in {"-Xclang", "-Xpreprocessor"} or arg.startswith("-Xarch_")
 
 
 class CPreprocessingError(ValueError):
@@ -42,6 +68,9 @@ class CContext:
     flags: list[str]
     kind: str
     cpu: CPUProfile
+    original_flags: list[str] = field(default_factory=list)
+    extra_cflags: list[str] = field(default_factory=list)
+    requested_target_overrides: dict[str, Any] = field(default_factory=dict)
 
     @property
     def language(self) -> str:
@@ -56,10 +85,7 @@ class CContext:
                 explicit = arg[2:]
             elif arg.startswith("--driver-mode="):
                 driver_cpp = arg.split("=", 1)[1] == "g++"
-            elif arg in {"-I", "-isystem", "-iquote", "-idirafter", "-include", "-imacros",
-                         "-isysroot", "--sysroot", "-D", "-U", "-target", "--target", "-arch",
-                         "-mcpu", "-march", "-std", "-B", "-F", "-iframework", "-resource-dir",
-                         "-Xclang", "-Xpreprocessor", "-mllvm"}:
+            elif arg in _VALUE_FLAGS or ("=" not in arg and _forwarder(arg)):
                 next(args)
         if explicit in ("c", "c-header", "cpp-output"):
             return "c"
@@ -74,6 +100,9 @@ class CContext:
             "kind": self.kind, "entry": str(self.entry), "cwd": str(self.cwd),
             "compiler": self.compiler, "flags": self.flags, "requested_cpu": self.cpu.cpu_id,
             "language": self.language,
+            "original_flags": self.original_flags,
+            "extra_cflags": self.extra_cflags,
+            "requested_target_overrides": self.requested_target_overrides,
             "production_equivalent": False,
             "limitations": "Active preprocessed source; standalone compiler evidence, not release/ThinLTO equivalence. Retention may add used/noinline.",
             "source_representation": "compiler-preprocessed text; locations are compiler-reported original source spans, not verbatim source",
@@ -85,7 +114,7 @@ def _clean_flags(args: list[str], entry: Path, cwd: Path, *, compile_command: bo
     language = input_language = None
     input_seen = False
     paired = {"-o", "-MF", "-MT", "-MQ", "-MJ", "--serialize-diagnostics"}
-    takes_value = {"-I", "-isystem", "-iquote", "-idirafter", "-include", "-imacros", "-isysroot", "--sysroot", "-D", "-U", "-x", "-target", "--target", "-arch", "-mcpu", "-march", "-std", "-B", "-F", "-iframework", "-resource-dir", "-Xclang", "-Xpreprocessor", "-mllvm"}
+    takes_value = _VALUE_FLAGS | {"-Xclang", "-Xpreprocessor"}
     it = iter(args)
     for arg in it:
         if arg.startswith("@"):
@@ -103,11 +132,18 @@ def _clean_flags(args: list[str], entry: Path, cwd: Path, *, compile_command: bo
                 raise ValueError("Missing argument for -x")
         elif arg.startswith("-x"):
             language = arg[2:]
-        elif arg in takes_value:
+        elif arg in takes_value or ("=" not in arg and _forwarder(arg)):
             value = next(it, None)
-            if value is None or value.startswith("@"):
+            if (value is None or value.startswith("@")
+                    or (arg in _TARGET_VALUE_FLAGS and (not value or
+                        (value.startswith("-") and arg != "-target-feature")))):
                 raise ValueError(f"Missing or unsupported argument for {arg}")
             flags.extend((arg, value))
+        elif arg.startswith("-Wp,"):
+            for payload in arg[4:].split(","):
+                if not payload:
+                    raise ValueError("Empty argument in -Wp preprocessing options")
+                flags.extend(("-Xpreprocessor", payload))
         elif not arg.startswith("-"):
             if (cwd / arg).resolve() != entry:
                 raise ValueError(f"Unexpected input in compile context: {arg}")
@@ -128,6 +164,82 @@ def _clean_flags(args: list[str], entry: Path, cwd: Path, *, compile_command: bo
     return flags
 
 
+def _retarget_flags(flags: list[str]) -> tuple[list[str], list[str]]:
+    """Remove target selectors in driver and forwarded option streams."""
+    # Keep original token positions so removing forwarded selectors does not
+    # reorder unrelated options (notably defines, includes and language flags).
+    streams: dict[str, list[tuple[str, tuple[int, ...]]]] = {"": []}
+    i = 0
+    while i < len(flags):
+        arg = flags[i]
+        option, equals, value = arg.partition("=")
+        if _forwarder(option):
+            if equals:
+                payload, positions = value, (i,)
+            else:
+                if i + 1 == len(flags):
+                    raise ValueError(f"Missing argument for {arg}")
+                payload, positions = flags[i + 1], (i, i + 1)
+                i += 1
+            streams.setdefault(option, []).append((payload, positions))
+        else:
+            streams[""].append((arg, (i,)))
+            # A define/include value may itself look like a target option.
+            if arg in _VALUE_FLAGS and arg not in _TARGET_VALUE_FLAGS:
+                streams[""].append((flags[i + 1], (i + 1,)))
+                i += 1
+        i += 1
+    removed: set[int] = set()
+    for stream in streams.values():
+        i = 0
+        while i < len(stream):
+            arg, positions = stream[i]
+            option, equals, value = arg.partition("=")
+            if option in _TARGET_VALUE_FLAGS:
+                removed.update(positions)
+                if equals:
+                    if not value:
+                        raise ValueError(f"Missing argument for {option}")
+                else:
+                    i += 1
+                    if (i == len(stream) or not stream[i][0]
+                            or (stream[i][0].startswith("-") and option != "-target-feature")):
+                        raise ValueError(f"Missing argument for {option}")
+                    removed.update(stream[i][1])
+            elif arg in _TARGET_SWITCH_FLAGS:
+                removed.update(positions)
+            elif option.startswith("-m") and option not in _ABI_MACHINE_OPTIONS and not re.fullmatch(r"-m[\w-]+-version-min", option):
+                raise ValueError(
+                    f"Unsupported machine override {arg}: remove it for requested-CPU analysis; "
+                    "explicit ISA feature switches can conflict with the requested CPU"
+                )
+            elif arg in _VALUE_FLAGS:
+                i += 1
+                if i == len(stream):
+                    raise ValueError(f"Missing argument for {arg}")
+            i += 1
+    return ([arg for i, arg in enumerate(flags) if i not in removed],
+            [arg for i, arg in enumerate(flags) if i in removed])
+
+
+def _requested_target_flags(compiler: str, prof: CPUProfile) -> tuple[list[str], str]:
+    option = f"-march={prof.llvm_mcpu}" if prof.isa == "x86_64" else f"-mcpu={prof.llvm_mcpu}"
+    # Clang is also commonly installed as gcc/cc; do not infer GNU semantics
+    # from those aliases. GNU cross compilers cannot change target via -target.
+    if "clang" not in Path(compiler).name:
+        version = subprocess.run([compiler, "--version"], capture_output=True, text=True, timeout=10)
+        if version.returncode:
+            raise ValueError("Cannot identify build compiler")
+        if "clang" not in version.stdout.lower():
+            native = subprocess.run([compiler, "-dumpmachine"], capture_output=True, text=True, timeout=10)
+            triple = native.stdout.strip()
+            isa = triple.split("-", 1)[0]
+            if native.returncode or isa not in {prof.isa, "arm64" if prof.isa == "aarch64" else "amd64"}:
+                raise ValueError(f"Build compiler target {triple or 'unknown'} cannot select requested ISA {prof.isa}; use a matching cross compiler")
+            return [option], triple
+    return ["-target", prof.llvm_mtriple, option], prof.llvm_mtriple
+
+
 @_context_errors
 def resolve_c_context(source: str | Path, *, cpu=None, compile_commands=None,
                       translation_unit=None, extra_cflags=None) -> CContext:
@@ -135,6 +247,8 @@ def resolve_c_context(source: str | Path, *, cpu=None, compile_commands=None,
 
     root = Path(source).resolve()
     prof = cpu if isinstance(cpu, CPUProfile) else resolve_cpu_profile(cpu)
+    if not prof.llvm_mtriple or not prof.llvm_mcpu or prof.isa not in {"aarch64", "x86_64"}:
+        raise ValueError(f"Missing or unsupported requested CPU target: {prof.cpu_id}")
     entry = Path(translation_unit).resolve() if translation_unit else None
     if compile_commands is not None:
         database = Path(compile_commands).resolve()
@@ -176,6 +290,7 @@ def resolve_c_context(source: str | Path, *, cpu=None, compile_commands=None,
         if not compiler:
             raise ValueError(f"Build compiler unavailable: {argv[0]}")
         flags = _clean_flags(argv[1:], entry, cwd, compile_command=True)
+        original_flags = argv[1:]
         kind = "compile_commands"
     else:
         if entry is None:
@@ -195,13 +310,21 @@ def resolve_c_context(source: str | Path, *, cpu=None, compile_commands=None,
             raise ValueError("C/C++ compiler unavailable")
         flags = ["-O3", "-gline-tables-only", "-I", str(entry.parent),
                  "-Rpass=loop-vectorize", "-Rpass-missed=loop-vectorize", "-Rpass-analysis=loop-vectorize"]
-        flags.extend(["-target", prof.llvm_mtriple,
-                      f"-march={prof.llvm_mcpu}" if prof.isa == "x86_64" else f"-mcpu={prof.llvm_mcpu}"])
         kind = "synthetic_standalone"
+        original_flags = flags.copy()
     if not entry.is_file() or not cwd.is_dir():
         raise ValueError("Missing translation unit or build working directory")
-    flags.extend(_clean_flags(list(extra_cflags or []), entry, cwd))
-    context = CContext(entry, cwd, compiler, flags, kind, prof)
+    extra_flags = list(extra_cflags or [])
+    flags.extend(_clean_flags(extra_flags, entry, cwd))
+    flags, removed_flags = _retarget_flags(flags)
+    target_flags, effective_triple = _requested_target_flags(compiler, prof)
+    flags.extend(target_flags)
+    context = CContext(entry, cwd, compiler, flags, kind, prof,
+                       original_flags=original_flags, extra_cflags=extra_flags,
+                       requested_target_overrides={
+                           "triple": effective_triple, "mcpu": prof.llvm_mcpu, "isa": prof.isa,
+                           "flags": target_flags, "removed_flags": removed_flags,
+                       })
     if context.language == "cpp" and kind == "synthetic_standalone" and not any(arg == "-std" or arg.startswith("-std=") for arg in flags):
         flags.append("-std=c++17")
     return context

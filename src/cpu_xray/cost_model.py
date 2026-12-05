@@ -97,6 +97,36 @@ def evaluate_cpu_cost(
         and static_prof.mca.mtriple == prof.llvm_mtriple
         and static_prof.mca.mca_cycles_per_iter > 0
     )
+    sampled_release = static_prof.compile_provenance.get("kind") == "sampled_release"
+    if sampled_release:
+        region_matches = static_prof.mca.selection_method == "sampled_cfg_cycle"
+        eligible = codegen_available and mca_matches and region_matches
+        reason = "" if eligible else (
+            static_prof.unavailable_reason or static_prof.mca.unavailable_reason
+            or "Verified sampled call-free CFG cycle and matching ISA/MCA model required"
+        )
+        return CPUCostEstimate(
+            cpu_id=prof.cpu_id, cpu_display_name=prof.display_name,
+            function_name=static_prof.function_name, working_set_kb=round(ws_kb, 1),
+            cache_residency_tier=cache_tier, modeled_random_load_cycles=load_lat_cyc,
+            est_cycles_per_iter=round(static_prof.mca.mca_cycles_per_iter, 2) if eligible else None,
+            est_effective_ipc=round(static_prof.mca.mca_ipc, 2) if eligible else None,
+            simd_utilization_ratio=0.0,
+            primary_regime="SAMPLED_RELEASE_CYCLE" if eligible else "SAMPLED_RELEASE_COST_UNAVAILABLE",
+            bottleneck_flags=["SAMPLE_WEIGHTED_CFG_CYCLE"] if eligible else ["STATIC_CYCLE_ESTIMATE_UNAVAILABLE"],
+            prescriptions=["Use fixed-work correctness and ABBA checks to test changes; sample weights are not branch-edge frequencies."],
+            static_profile=static_prof, evidence_available=codegen_available,
+            ranking_eligible=eligible, unavailable_reason=reason,
+            assumptions=[
+                "Cycle selected by exact release-PC sample weights within the verified artifact CFG.",
+                "Periodic PC samples do not establish the executed branch path or iteration counts.",
+                "MCA models the selected instruction body on the requested CPU, not measured runtime or causal stalls.",
+                "Ordinary control transfers are excluded from MCA; cycles with calls or counter-updating branches are not costed.",
+                "No IR analysis or compiler-target equivalence; zero IR counters mean unavailable, not absent operations.",
+                "Working-set/cache tiers are assumptions and do not add penalties to this MCA-only cycle cost.",
+                "Different selected cycles are not comparable whole-function work units.",
+            ],
+        )
     loop_region_matches = (
         static_prof.mca.selection_method == "cfg_cycle" if static_prof.num_loops > 0
         else static_prof.mca.selection_method == "straight_line_function"
@@ -352,11 +382,13 @@ def render_compact_turn2_digest(
     compile_commands: str | Path | None = None,
     translation_unit: str | Path | None = None,
     extra_cflags: list[str] | None = None,
+    sampled_profile: str | Path | None = None,
 ) -> str:
     """Phase 2 (Turn-2+) surgical forensics block (~240 tokens): diff-test root cause + ABBA PMU counters + IR/MCA."""
     ch = resolve_cpu_profile(cpu) if isinstance(cpu, str) else cpu
     context_kwargs = {k: v for k, v in {
         "compile_commands": compile_commands, "translation_unit": translation_unit, "extra_cflags": extra_cflags,
+        "sampled_profile": sampled_profile,
     }.items() if v is not None}
     sprof = analyze_source_function(source_path, function_name, cpu=ch, **context_kwargs)
     est = evaluate_cpu_cost(sprof, ch, working_set_kb=working_set_kb, forbid_unsafe=forbid_unsafe, family=family)
@@ -391,12 +423,15 @@ def render_compact_turn2_digest(
         if sprof.mca.available
         else "mca=unavailable"
     )
-    lines.append(
-        f"Static regime hypothesis: {est.primary_regime} | capacity hypothesis={est.cache_residency_tier} ({est.working_set_kb:.0f}KiB -> modeled ~{est.modeled_random_load_cycles:.0f}c/load) | "
-        f"loops={sprof.num_loops} (depth={sprof.max_loop_depth}), loop_max_simd={sprof.loop_max_simd_bits}b, function_max_simd={sprof.max_simd_bits}b, "
-        f"vec_ld/st={sprof.loop_vec_loads}/{sprof.loop_vec_stores}, scalar_ld={sprof.loop_scalar_loads}, "
-        f"swar_ctz={sprof.swar_ctz_xor_ops}, cond_br={sprof.loop_cond_branches}, bounds_panics={sprof.loop_bounds_check_edges} | {mca_s}"
-    )
+    if sprof.compile_provenance.get("kind") == "sampled_release":
+        lines.append(f"Sample-guided release model: {est.primary_regime} | {mca_s}; IR-derived metrics unavailable")
+    else:
+        lines.append(
+            f"Static regime hypothesis: {est.primary_regime} | capacity hypothesis={est.cache_residency_tier} ({est.working_set_kb:.0f}KiB -> modeled ~{est.modeled_random_load_cycles:.0f}c/load) | "
+            f"loops={sprof.num_loops} (depth={sprof.max_loop_depth}), loop_max_simd={sprof.loop_max_simd_bits}b, function_max_simd={sprof.max_simd_bits}b, "
+            f"vec_ld/st={sprof.loop_vec_loads}/{sprof.loop_vec_stores}, scalar_ld={sprof.loop_scalar_loads}, "
+            f"swar_ctz={sprof.swar_ctz_xor_ops}, cond_br={sprof.loop_cond_branches}, bounds_panics={sprof.loop_bounds_check_edges} | {mca_s}"
+        )
     if est.unavailable_reason:
         lines.append("Unavailable cycle evidence: " + est.unavailable_reason)
     if est.bottleneck_flags:
@@ -408,6 +443,7 @@ def render_compact_turn2_digest(
 
 def _render_static_evidence(sprof: StaticCodeProfile) -> list[str]:
     provenance = sprof.compile_provenance
+    sampled_release = provenance.get("kind") == "sampled_release"
     lines = [
         f"Compiler evidence [{sprof.target_cpu_id or 'unknown target'}]: available={sprof.available}, "
         f"matched_symbol={sprof.matched_symbol or 'unavailable'}, ISA={sprof.isa}, backend={sprof.compile_backend}",
@@ -415,11 +451,22 @@ def _render_static_evidence(sprof: StaticCodeProfile) -> list[str]:
         f"compiler={provenance.get('compiler', 'unknown')} {provenance.get('compiler_version', '')}; "
         f"flags={provenance.get('flags', [])}; source={provenance.get('entry', provenance.get('artifact', 'unknown'))}",
         "Evidence limitations: " + provenance.get("limitations", "Build provenance unavailable; production equivalence not established."),
-        f"Static IR/ASM: bbs={sprof.num_basic_blocks}, loops={sprof.num_loops} (depth={sprof.max_loop_depth}), "
-        f"loop_max_simd={sprof.loop_max_simd_bits}b, function_max_simd={sprof.max_simd_bits}b, function_asm_simd_insns={sprof.asm_simd_insns}/{sprof.asm_total_insns}, "
-        f"bounds_panics_in_loop={sprof.loop_bounds_check_edges}, sp_ops={sprof.asm_stack_spill_ops}, "
-        f"load_chain={sprof.has_loop_carried_load_chain}, cursor_chain={sprof.has_loop_carried_cursor_chain}",
+        (
+            f"Release ASM: instructions={sprof.asm_total_insns}, SIMD instructions={sprof.asm_simd_insns}, "
+            f"stack operations={sprof.asm_stack_spill_ops}; IR metrics unavailable"
+            if sampled_release else
+            f"Static IR/ASM: bbs={sprof.num_basic_blocks}, loops={sprof.num_loops} (depth={sprof.max_loop_depth}), "
+            f"loop_max_simd={sprof.loop_max_simd_bits}b, function_max_simd={sprof.max_simd_bits}b, function_asm_simd_insns={sprof.asm_simd_insns}/{sprof.asm_total_insns}, "
+            f"bounds_panics_in_loop={sprof.loop_bounds_check_edges}, sp_ops={sprof.asm_stack_spill_ops}, "
+            f"load_chain={sprof.has_loop_carried_load_chain}, cursor_chain={sprof.has_loop_carried_cursor_chain}"
+        ),
     ]
+    if sampled_release:
+        lines.append(
+            f"Sampled selection: {provenance.get('selection_basis', 'unavailable')}; "
+            f"cycle weight={provenance.get('selected_sample_weight', 0)}/{provenance.get('total_sample_weight', 0)}; "
+            f"addresses={', '.join(provenance.get('selected_addresses', [])[:8])}"
+        )
     selection = provenance.get("function_selection")
     if selection and selection["selected_symbol"]:
         selected = next(item for item in selection["candidates"] if item["symbol"] == selection["selected_symbol"])
@@ -427,14 +474,16 @@ def _render_static_evidence(sprof: StaticCodeProfile) -> list[str]:
     if sprof.unavailable_reason:
         lines.append("Unavailable codegen: " + sprof.unavailable_reason)
     if sprof.mca.available:
+        label = "Sample-guided release" if sampled_release else "Heuristic-region"
+        limit = "sample-weighted candidate cycle, not a measured path" if sampled_release else "not measured hotness"
         lines.append(
-            f"Heuristic-region llvm-mca: requested={sprof.mca.mcpu}, effective={sprof.mca.effective_mcpu}, "
+            f"{label} llvm-mca: requested={sprof.mca.mcpu}, effective={sprof.mca.effective_mcpu}, "
             f"triple={sprof.mca.mtriple}, cycles/iter={sprof.mca.mca_cycles_per_iter:.2f}, "
             f"port_rthroughput={sprof.mca.mca_block_rthroughput:.2f}, "
-            f"dep_stall_ratio={sprof.mca.dependency_stall_ratio:.2f}x; selection={sprof.mca.selection_method}; not measured hotness"
+            f"dep_stall_ratio={sprof.mca.dependency_stall_ratio:.2f}x; selection={sprof.mca.selection_method}; {limit}"
         )
         if sprof.mca.loop_asm_preview:
-            lines.append("  Heuristic ASM Preview (not measured hotness): " + " ; ".join(sprof.mca.loop_asm_preview[:8]))
+            lines.append(f"  {label} ASM Preview ({limit}): " + " ; ".join(sprof.mca.loop_asm_preview[:8]))
     else:
         lines.append("llvm-mca unavailable: " + (sprof.mca.unavailable_reason or "No simulation evidence"))
     if sprof.vectorized_remarks:
@@ -456,6 +505,7 @@ def render_synthesis_dossier(
     compile_commands: str | Path | None = None,
     translation_unit: str | Path | None = None,
     extra_cflags: list[str] | None = None,
+    sampled_profile: str | Path | None = None,
 ) -> str:
     """Produce a comprehensive multi-CPU Synthesis Dossier combining chunk context, IR/ASM/MCA, and cache physics."""
     src = Path(source_path).resolve()
@@ -464,6 +514,15 @@ def render_synthesis_dossier(
     context_kwargs = {k: v for k, v in {
         "compile_commands": compile_commands, "translation_unit": translation_unit, "extra_cflags": extra_cflags,
     }.items() if v is not None}
+    if sampled_profile is not None:
+        return "\n\n".join([
+            f"=== CPU X-RAY SAMPLED RELEASE DOSSIER: `{function_name}` ===",
+            "The retained release artifact is analyzed without recompilation; current source contents and build flags are not verified.",
+            *(render_compact_turn2_digest(
+                src, function_name, ch, working_set_kb=working_set_kb if working_set_kb is not None else 32.0,
+                family=family, sampled_profile=sampled_profile, **context_kwargs,
+            ) for ch in cpus),
+        ])
     chunk: ExtractedChunk | None = None
     chunk_error = ""
     try:

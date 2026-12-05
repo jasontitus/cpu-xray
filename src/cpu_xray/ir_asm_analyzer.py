@@ -1246,15 +1246,22 @@ def analyze_source_function(
     translation_unit: str | Path | None = None,
     extra_cflags: list[str] | None = None,
     source_span: tuple[int, int] | None = None,
+    sampled_profile: str | Path | None = None,
 ) -> StaticCodeProfile:
-    """Compile `source_path` and build a full `StaticCodeProfile` (IR CFG + remarks + ASM + `llvm-mca`)."""
+    """Build compiler evidence or model a verified sampled release CFG cycle."""
     src = Path(source_path).resolve()
     prof = resolve_cpu_profile(cpu) if not isinstance(cpu, CPUProfile) else cpu
     provenance: dict[str, Any] = {}
+    sampled_region = None
     try:
+        if sampled_profile is not None and (
+            release_artifact is not None or compile_commands is not None
+            or translation_unit is not None or extra_defines or extra_cflags
+        ):
+            raise ValueError("Sampled-release analysis cannot be combined with compilation options or release_artifact")
         target_fn = function_name
         span = (src, *source_span) if source_span is not None else None
-        if "::" not in function_name and re.search(r":\d+$", function_name):
+        if sampled_profile is None and "::" not in function_name and re.search(r":\d+$", function_name):
             chunk = extract_optimization_chunk(
                 src, function_name, cpu=prof, compile_commands=compile_commands,
                 translation_unit=translation_unit, extra_cflags=extra_cflags,
@@ -1262,7 +1269,26 @@ def analyze_source_function(
             target_fn = chunk.target_function
             if src.suffix == ".rs":
                 span = (Path(chunk.file_path), chunk.start_line, chunk.end_line)
-        if release_artifact is not None:
+        if sampled_profile is not None:
+            from .sampled_mca import select_sampled_region
+
+            sampled_region = select_sampled_region(
+                sampled_profile, target_fn, span[0] if span else src, prof.isa,
+                source_span=(span[1], span[2]) if span else None,
+            )
+            provenance = {
+                **sampled_region.provenance,
+                "kind": "sampled_release", "production_equivalent": None,
+                "source": str(src), "requested_cpu": prof.cpu_id,
+                "cpu_context": "Requested MCA execution model; original compiler target flags are not inferred.",
+            }
+            if not sampled_region.available:
+                raise RuntimeError(sampled_region.unavailable_reason)
+            if sampled_region.isa != prof.isa:
+                raise RuntimeError(f"Sampled artifact ISA {sampled_region.isa} does not match requested {prof.isa}")
+            matched_asm_sym, asm_lines = sampled_region.matched_symbol, sampled_region.asm_lines
+            ir_info, remarks, backend = {}, [], f"sampled_release_{sampled_region.isa}"
+        elif release_artifact is not None:
             if span is not None:
                 raise RuntimeError("Source-span selection requires compiler IR debug metadata")
             artifact = Path(release_artifact).resolve()
@@ -1311,7 +1337,7 @@ def analyze_source_function(
                 )
                 provenance["canonical_requested_cpu"] = requested_cpu
                 if effective_cpus != {requested_cpu}:
-                    raise RuntimeError(f"Emitted CPU context {sorted(effective_cpus)} does not match requested {prof.llvm_mcpu} ({requested_cpu}); build flags were not overridden")
+                    raise RuntimeError(f"Emitted CPU context {sorted(effective_cpus)} does not match requested {prof.llvm_mcpu} ({requested_cpu}); conflicting function attributes or compiler target context")
             asm_funcs = _extract_asm_functions(asm_txt)
             # Once IR identity is known, select that exact identity in assembly too.
             matched_asm_sym = _select_best_symbol(
@@ -1351,12 +1377,27 @@ def analyze_source_function(
     if not vec_ok and ir_info.get("loop_max_simd_bits", 0) >= 128:
         vec_ok = [r for r in remarks if "vectorized loop" in r][:2]
 
-    loop_body, selection_method = _extract_innermost_asm_loop(asm_lines)
+    if sampled_region is not None:
+        loop_body, selection_method = sampled_region.loop_insns, sampled_region.selection_method
+        mca_res = (
+            run_llvm_mca_on_loop(loop_body, prof) if selection_method == "sampled_cfg_cycle" else
+            MCALoopSimulation(
+                available=False,
+                unavailable_reason=(
+                    "Selected sampled release cycle contains calls; their costs are not modeled"
+                    if selection_method == "sampled_cfg_cycle_with_calls" else
+                    "Selected sampled release cycle contains counter-updating branches; their effects are not modeled"
+                ),
+                loop_asm_insns=len(loop_body), loop_asm_preview=[line.strip() for line in loop_body[:16]],
+            )
+        )
+    else:
+        loop_body, selection_method = _extract_innermost_asm_loop(asm_lines)
+        mca_res = (
+            run_llvm_mca_on_loop(loop_body, prof) if release_artifact is None else
+            MCALoopSimulation(available=False, unavailable_reason="Artifact lacks verified target CPU/build context and loop CFG")
+        )
     asm_isa = prof.isa
-    mca_res = (
-        run_llvm_mca_on_loop(loop_body, prof) if release_artifact is None else
-        MCALoopSimulation(available=False, unavailable_reason="Artifact lacks verified target CPU/build context and loop CFG")
-    )
     mca_res.selection_method = selection_method
     matched_sym = ir_info.get("matched_symbol") or matched_asm_sym or ""
     return StaticCodeProfile(
