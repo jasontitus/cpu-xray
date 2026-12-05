@@ -69,8 +69,8 @@ cpu-xray autotune ../lz4r/crates/lz4r-core/src --function compress_hc --response
   --fixed-work --rounds 3 --apply-winner
 ```
 1. **Strips `<think>...</think>`** and parses `default` + all `tuning` constant tuples.
-2. **Gate A (Static Compile & Cost Ranker):** Splices each specialization into a temporary copy, compiles it, and uses only available, matching-target evidence for provisional rankings. Static compilation never establishes correctness or measured performance.
-3. **Gate B (Parity + Palindromic ABBA Sweep):** Runs either 7-regime canary micro-fuzzing (`--baseline-file`) or guarded crate splicing (`--test-cmd` -> `--build-cmd` -> equal-work `abba`). Correctness belongs to the selected candidate, not any other variant. Source is restored unless `--apply-winner` passes the shared correctness/performance acceptance predicate; untested or failed-build candidates cannot be applied.
+2. **Gate A (Compile & Diagnostic Ranker):** Splices each specialization into an isolated workspace. Explicit project build/test commands are the compile authority for project code; standalone compilation applies to standalone inputs. Matching-target synthetic evidence may rank experiments but cannot veto a valid project build solely because dependencies are unavailable to synthetic compilation.
+3. **Gate B (Parity + Palindromic ABBA Sweep):** Runs either 7-regime canary micro-fuzzing (`--baseline-file`, optional `--output-capacity`) or isolated project testing/building and equal-work ABBA. Candidate evaluation never splices the original source. Only verified acceptance populates winner fields; other variants remain diagnostics. `--apply-winner` checks the original source snapshot and atomically applies the accepted code, preserving mode and refusing observed concurrent changes. This is not a sandbox for build commands or a filesystem compare-and-swap against arbitrary writers.
 4. **Emits `turn2_prompt`:** Ready-to-send surgical feedback if Turn 1 failed parity or did not beat baseline.
 
 Or run the entire 2-turn API conversation automatically with [`benchmarks/run_llm_optimize.py`](../benchmarks/run_llm_optimize.py):
@@ -79,3 +79,13 @@ DEEPINFRA_API_KEY=... python3 benchmarks/run_llm_optimize.py ../lz4r/crates/lz4r
   --function interleave8 --model deepseek-ai/DeepSeek-V4.1-Flash-1017 \
   --project-root ../lz4r --test-cmd "cargo test -p lz4r-core --quiet" --turns 2
 ```
+
+The reference API harness accepts `--working-set-kb` and `--output-capacity`.
+Its default three ABBA rounds intentionally trade more work for precision than
+the CLI autotuner's default two. Empty/unknown CPU lists fail before requesting
+a model response. Transient HTTP 429/5xx and transport failures receive bounded
+retries; malformed/null response content is an explicit error. Failure receipts
+retain completed reports rather than inventing an accepted winner.
+
+Live hardware acceptance currently requires macOS PMU/residency support. Linux
+wall-time results can inform experiments but cannot pass `--apply-winner`.

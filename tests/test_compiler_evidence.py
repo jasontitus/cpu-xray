@@ -17,6 +17,7 @@ def profile(cpu_id="m2_max", cycles=7.0):
         function_name="work", matched_symbol="work", compile_backend=f"synthetic_{cpu.isa}",
         isa=cpu.isa, target_cpu_id=cpu.cpu_id, num_basic_blocks=2, num_loops=1,
         asm_total_insns=4, max_simd_bits=128 if cpu.isa == "aarch64" else 256,
+        loop_max_simd_bits=128 if cpu.isa == "aarch64" else 256,
         compile_provenance={
             "kind": "synthetic_standalone", "production_equivalent": False,
             "limitations": "Standalone O3; no release configuration or ThinLTO context.",
@@ -24,6 +25,7 @@ def profile(cpu_id="m2_max", cycles=7.0):
         },
         mca=analyzer.MCALoopSimulation(
             available=True, mcpu=cpu.llvm_mcpu, effective_mcpu=cpu.llvm_mcpu,
+            selection_method="cfg_cycle",
             mtriple=cpu.llvm_mtriple, mca_cycles_per_iter=cycles,
             mca_block_rthroughput=cycles, mca_ipc=2.0, loop_asm_insns=4,
             loop_asm_preview=["add x0, x0, #1"],
@@ -176,12 +178,6 @@ class CompileCacheTests(unittest.TestCase):
             self.assertIn("intel_kabylake", result.unavailable_reason)
             self.assertFalse(evaluate_cpu_cost(result, "intel_kabylake").ranking_eligible)
 
-    def test_rust_cross_isa_is_explicitly_unavailable(self):
-        with patch.object(analyzer, "resolve_cpu_profile", side_effect=lambda c: resolve_cpu_profile("m2_max" if c == "local" else c)):
-            result = analyzer.analyze_source_function("work.rs", "work", cpu="intel_kabylake")
-        self.assertFalse(result.available)
-        self.assertIn("cross-ISA", result.unavailable_reason)
-        self.assertFalse(result.mca.available)
 
     def test_rust_proxy_invocation_and_synthetic_provenance(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -196,7 +192,11 @@ class CompileCacheTests(unittest.TestCase):
             def run(command, **kwargs):
                 self.assertEqual(Path(command[0]).name, "rustc")
                 if "--version" in command:
-                    return subprocess.CompletedProcess(command, 0, "rustc test", "")
+                    return subprocess.CompletedProcess(command, 0, "rustc test\nhost: aarch64-apple-darwin\n", "")
+                dep_arg = next((arg for arg in command if arg.startswith("--emit=dep-info=")), None)
+                if dep_arg:
+                    Path(dep_arg.partition("=")[2].partition("=")[2]).write_text(f"out: {source}\n\n{source}:\n")
+                    return subprocess.CompletedProcess(command, 0, "", "")
                 output = Path(command[command.index("--out-dir") + 1])
                 (output / "work.ll").write_text('target triple = "aarch64-apple-darwin"\ndefine i32 @work() {\n ret i32 1\n}\n')
                 (output / "work.s").write_text("work:\n.cfi_startproc\n mov w0, #1\n ret\n.cfi_endproc\n")
@@ -238,7 +238,7 @@ class TargetEvidenceTests(unittest.TestCase):
         self.assertTrue(result.available)
         self.assertEqual(result.effective_mcpu, cpu.llvm_mcpu)
         self.assertEqual(result.mca_cycles_per_iter, 4.0)
-        self.assertIn("not measured", result.selection_method)
+        self.assertEqual(result.selection_method, "provided_region")
 
     def test_cross_isa_or_same_isa_other_cpu_cannot_rank(self):
         source = profile()

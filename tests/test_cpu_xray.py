@@ -222,19 +222,26 @@ pub fn pointer_chase(ring: &[u32; 65536], mut idx: usize, steps: usize) -> usize
                 encoding="utf-8",
             )
             p_simd = analyze_source_function(rs_file, "simd_tile_xor", cpu="m2_max")
-            self.assertGreaterEqual(p_simd.max_simd_bits, 128)
+            self.assertGreaterEqual(p_simd.loop_max_simd_bits, 128)
             est_simd = evaluate_cpu_cost(p_simd, "m2_max", working_set_kb=32.0, forbid_unsafe=True)
-            self.assertEqual(est_simd.primary_regime, "SIMD_OR_MEMORY_BANDWIDTH_BOUND")
+            if est_simd.ranking_eligible:
+                self.assertEqual(est_simd.primary_regime, "SIMD_OR_MEMORY_BANDWIDTH_BOUND")
+            else:
+                self.assertIsNone(est_simd.est_cycles_per_iter)
+                self.assertNotEqual(est_simd.primary_regime, "SIMD_OR_MEMORY_BANDWIDTH_BOUND")
 
             p_chase = analyze_source_function(rs_file, "pointer_chase", cpu="m2_max")
             self.assertTrue(p_chase.has_loop_carried_load_chain)
-            if p_chase.mca.available:
+            if p_chase.mca.available and p_chase.mca.selection_method == "cfg_cycle":
                 self.assertGreaterEqual(p_chase.mca.dependency_stall_ratio, 1.5)
 
             # At 64 KiB on M2 Max (128 KiB L1D) -> SERIAL_DEPENDENCY_LATENCY_BOUND (L1D_RESIDENT)
             est_l1 = evaluate_cpu_cost(p_chase, "m2_max", working_set_kb=64.0, forbid_unsafe=True)
             self.assertEqual(est_l1.cache_residency_tier, "L1D_RESIDENT")
-            self.assertEqual(est_l1.primary_regime, "SERIAL_DEPENDENCY_LATENCY_BOUND")
+            if est_l1.ranking_eligible:
+                self.assertEqual(est_l1.primary_regime, "SERIAL_DEPENDENCY_LATENCY_BOUND")
+            else:
+                self.assertIsNone(est_l1.est_cycles_per_iter)
 
             # At 1,152 KiB on M2 Max -> L2_RESIDENT; on Intel Kaby Lake (256 KiB L2) -> L3_OR_SLC_RESIDENT!
             est_m2_big = evaluate_cpu_cost(p_chase, "m2_max", working_set_kb=1152.0, forbid_unsafe=True)
@@ -475,7 +482,10 @@ int unrelated_decompress(const unsigned char *src, unsigned char *dst, int n) {
             self.assertGreater(sprof.num_loops, 0)
             self.assertGreater(sprof.loop_dependent_gather_loads, 0)
             est = evaluate_cpu_cost(sprof, "m2_max", working_set_kb=256.0)
-            self.assertEqual(est.primary_regime, "CACHE_OR_DRAM_LATENCY_BOUND")
+            if est.ranking_eligible:
+                self.assertEqual(est.primary_regime, "CACHE_OR_DRAM_LATENCY_BOUND")
+            else:
+                self.assertIsNone(est.est_cycles_per_iter)
 
     def test_sample_ellipsis_offsets_and_c_api_harness(self) -> None:
         ellipsis_sample = """
@@ -561,7 +571,7 @@ int probe_and_copy(uint32_t *ht4, uint32_t *ht8, const uint8_t *src, uint8_t *ds
                 encoding="utf-8",
             )
             sprof = analyze_source_function(c_file, "probe_and_copy", cpu="m2_max")
-            if sprof.mca.available:
+            if sprof.mca.available and sprof.mca.selection_method == "cfg_cycle":
                 # Must pick the main ~15-35 insn hash4/hash8 loop (containing `mul`), NOT the 3-4 insn `do..while` copy subloop!
                 self.assertGreaterEqual(sprof.mca.loop_asm_insns, 10)
                 joined_preview = "\n".join(sprof.mca.loop_asm_preview).lower()

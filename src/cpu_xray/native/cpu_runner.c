@@ -49,6 +49,7 @@ static void promote_qos(void) {
 typedef struct {
     int ok;
     int residency_known;
+    int energy_valid;
     uint64_t cycles;
     uint64_t instructions;
     uint64_t p_cycles;
@@ -85,6 +86,15 @@ static hw_counters_t read_pid_counters(pid_t pid) {
         out.user_ns = (ri6.ri_user_time * tb.numer) / tb.denom;
         out.sys_ns = (ri6.ri_system_time * tb.numer) / tb.denom;
         out.energy_nj = ri6.ri_energy_nj;
+        /* V6 exists even on kernels without per-process energy accounting. */
+        static int energy_supported = -1;
+        if (energy_supported < 0) {
+            int capability = 0;
+            size_t size = sizeof(capability);
+            energy_supported = sysctlbyname("kern.pervasive_energy", &capability,
+                                            &size, NULL, 0) == 0 && capability == 1;
+        }
+        out.energy_valid = energy_supported;
         out.phys_footprint = ri6.ri_lifetime_max_phys_footprint;
         out.pageins = ri6.ri_pageins;
         return out;
@@ -309,13 +319,17 @@ static int cmd_mem_ladder(int max_kb) {
         sink ^= end_idx;
 
         double ns_per_load = (double)(t1 - t0) / (double)steps;
-        double cyc_per_load = (c0.ok && c1.ok && c1.cycles > c0.cycles)
-                                  ? ((double)(c1.cycles - c0.cycles) / (double)steps)
-                                  : 0.0;
+        int pmu_ok = c0.ok && c1.ok && c1.cycles > c0.cycles;
+        char cycles_per_load[32] = "null";
+        if (pmu_ok) {
+            snprintf(cycles_per_load, sizeof(cycles_per_load), "%.2f",
+                     (double)(c1.cycles - c0.cycles) / (double)steps);
+        }
         if (printed > 0) {
             printf(",");
         }
-        printf("{\"size_kb\":%d,\"ns_per_load\":%.3f,\"cycles_per_load\":%.2f}", kb, ns_per_load, cyc_per_load);
+        printf("{\"size_kb\":%d,\"ns_per_load\":%.3f,\"pmu_ok\":%s,\"cycles_per_load\":%s}",
+               kb, ns_per_load, pmu_ok ? "true" : "false", cycles_per_load);
         printed++;
     }
     printf("],");
@@ -422,13 +436,17 @@ static int cmd_exec(const char *cwd, char **child_argv, const char *stdout_path)
     if (hc.residency_known) {
         snprintf(pcore_share, sizeof(pcore_share), "%.17g", (double)hc.p_cycles / (double)hc.cycles);
     }
+    char energy_nj[32] = "null";
+    if (hc.energy_valid) {
+        snprintf(energy_nj, sizeof(energy_nj), "%" PRIu64, hc.energy_nj);
+    }
 
     printf(
         "{\"ok\":%s,\"waitid_rc\":%d,\"exit_code\":%d,\"wall_ns\":%" PRIu64
         ",\"user_ns\":%" PRIu64 ",\"sys_ns\":%" PRIu64
         ",\"pmu_ok\":%s,\"cycles\":%" PRIu64 ",\"instructions\":%" PRIu64
         ",\"ipc\":%.4f,\"p_cycles\":%" PRIu64 ",\"p_instructions\":%" PRIu64
-        ",\"residency_known\":%s,\"pcore_cycle_share\":%s,\"energy_nj\":%" PRIu64
+        ",\"residency_known\":%s,\"pcore_cycle_share\":%s,\"energy_valid\":%s,\"energy_nj\":%s"
         ",\"peak_phys_footprint_bytes\":%" PRIu64 ",\"pageins\":%" PRIu64 "}\n",
         (exit_code == 0) ? "true" : "false",
         wrc,
@@ -444,7 +462,8 @@ static int cmd_exec(const char *cwd, char **child_argv, const char *stdout_path)
         hc.p_instructions,
         hc.residency_known ? "true" : "false",
         pcore_share,
-        hc.energy_nj,
+        hc.energy_valid ? "true" : "false",
+        energy_nj,
         hc.phys_footprint,
         hc.pageins
     );

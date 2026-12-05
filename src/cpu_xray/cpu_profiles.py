@@ -1,7 +1,7 @@
-"""Multi-architecture CPU microarchitectural profiles (Apple Silicon, x86-64, Server ARM64) and SIMD/Cache idiom sheets."""
+"""Static CPU models, with sourced product specifications separated from assumptions."""
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields, replace
 import platform
 import subprocess
 from typing import Any
@@ -12,7 +12,7 @@ class CPUProfile:
     cpu_id: str
     display_name: str
     isa: str                    # "aarch64" or "x86_64"
-    uarch_family: str           # "apple_firestorm", "apple_avalanche", "apple_m4", "intel_skylake", "amd_zen4", "amd_zen5", "arm_neoverse_v2"
+    uarch_family: str
     llvm_mtriple: str           # e.g. "aarch64-apple-darwin", "x86_64-unknown-linux-gnu"
     llvm_mcpu: str              # `-mcpu=` for `llvm-mca` / `rustc -C target-cpu=`
     p_cores: int
@@ -38,9 +38,23 @@ class CPUProfile:
     package_dram_bw_gbs: float  # Full-socket DRAM bandwidth (GB/s)
     branch_mispredict_cycles: float
     peak_ghz: float
+    specification_fields: tuple[str, ...] = ()
+    sources: tuple[str, ...] = ()
+    model_notes: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        identity = {"cpu_id", "display_name", "isa", "uarch_family", "llvm_mtriple",
+                    "llvm_mcpu", "specification_fields", "sources", "model_notes"}
+        data["provenance"] = {
+            "kind": "static_model_not_host_measurement",
+            "specification_fields": list(self.specification_fields),
+            "assumed_fields": [f.name for f in fields(self)
+                               if f.name not in identity and f.name not in self.specification_fields],
+            "sources": list(self.sources),
+            "limitations": list(self.model_notes),
+        }
+        return data
 
 
 CPU_PROFILES: dict[str, CPUProfile] = {
@@ -74,6 +88,7 @@ CPU_PROFILES: dict[str, CPUProfile] = {
         package_dram_bw_gbs=68.25,
         branch_mispredict_cycles=14.0,
         peak_ghz=3.20,
+        model_notes=("SLC capacity (8 MiB) is an unverified model assumption, not a hardware measurement.",),
     ),
     "m1_ultra": CPUProfile(
         cpu_id="m1_ultra",
@@ -136,6 +151,7 @@ CPU_PROFILES: dict[str, CPUProfile] = {
         package_dram_bw_gbs=400.0,
         branch_mispredict_cycles=14.0,
         peak_ghz=3.68,
+        model_notes=("SLC capacity (48 MiB) is an unverified model assumption, not a hardware measurement.",),
     ),
     "m4_pro": CPUProfile(
         cpu_id="m4_pro",
@@ -170,13 +186,13 @@ CPU_PROFILES: dict[str, CPUProfile] = {
     ),
     "m5_max": CPUProfile(
         cpu_id="m5_max",
-        display_name="Apple M5 Max (12P + 4E ARMv9.4)",
+        display_name="Apple M5 Max (6 super + 12 performance cores)",
         isa="aarch64",
-        uarch_family="apple_m4",
+        uarch_family="apple_m5",
         llvm_mtriple="aarch64-apple-darwin",
-        llvm_mcpu="apple-m4",
-        p_cores=12,
-        e_cores=4,
+        llvm_mcpu="apple-m5",
+        p_cores=18,
+        e_cores=0,
         decode_width=10,
         rob_entries=850,
         simd_width_bits=128,
@@ -198,6 +214,16 @@ CPU_PROFILES: dict[str, CPUProfile] = {
         package_dram_bw_gbs=614.0,
         branch_mispredict_cycles=13.0,
         peak_ghz=4.70,
+        specification_fields=("p_cores", "e_cores", "package_dram_bw_gbs"),
+        sources=(
+            "https://www.apple.com/newsroom/2026/03/apple-debuts-m5-pro-and-m5-max-to-supercharge-the-most-demanding-pro-workflows/",
+            "https://github.com/llvm/llvm-project/blob/main/llvm/lib/Target/AArch64/AArch64Processors.td",
+        ),
+        model_notes=(
+            "p_cores aggregates six super cores and twelve performance cores; this is not a homogeneous cluster.",
+            "Apple does not specify the retained clock/cache/latency assumptions here.",
+            "LLVM apple-m5 uses the shared Cyclone scheduling model, not measured M5 execution timings; older LLVM may reject it.",
+        ),
     ),
     "intel_kabylake": CPUProfile(
         cpu_id="intel_kabylake",
@@ -232,7 +258,7 @@ CPU_PROFILES: dict[str, CPUProfile] = {
     ),
     "amd_zen4": CPUProfile(
         cpu_id="amd_zen4",
-        display_name="AMD Zen 4 (Ryzen 7000 / EPYC Genoa)",
+        display_name="AMD Ryzen 7 7700X (Zen 4, 8C/16T)",
         isa="x86_64",
         uarch_family="amd_zen4",
         llvm_mtriple="x86_64-unknown-linux-gnu",
@@ -260,10 +286,13 @@ CPU_PROFILES: dict[str, CPUProfile] = {
         package_dram_bw_gbs=83.2,
         branch_mispredict_cycles=15.0,
         peak_ghz=5.40,
+        specification_fields=("p_cores", "e_cores", "l2_kb", "l3_or_slc_mb", "peak_ghz"),
+        sources=("https://www.amd.com/en/products/processors/desktops/ryzen/7000-series/amd-ryzen-7-7700x.html",),
+        model_notes=("peak_ghz is the advertised maximum boost, not a sustained measured clock.",),
     ),
     "amd_zen5": CPUProfile(
         cpu_id="amd_zen5",
-        display_name="AMD Zen 5 (Ryzen 9000 / EPYC Turin)",
+        display_name="AMD Ryzen 7 9700X (Zen 5, 8C/16T)",
         isa="x86_64",
         uarch_family="amd_zen5",
         llvm_mtriple="x86_64-unknown-linux-gnu",
@@ -290,16 +319,19 @@ CPU_PROFILES: dict[str, CPUProfile] = {
         single_core_bw_gbs=52.0,
         package_dram_bw_gbs=89.6,
         branch_mispredict_cycles=14.0,
-        peak_ghz=5.70,
+        peak_ghz=5.50,
+        specification_fields=("p_cores", "e_cores", "l2_kb", "l3_or_slc_mb", "peak_ghz"),
+        sources=("https://www.amd.com/en/products/processors/desktops/ryzen/9000-series/amd-ryzen-7-9700x.html",),
+        model_notes=("peak_ghz is the advertised maximum boost, not a sustained measured clock.",),
     ),
     "neoverse_v2": CPUProfile(
         cpu_id="neoverse_v2",
-        display_name="ARM Neoverse V2 (AWS Graviton4 / NVIDIA Grace)",
+        display_name="NVIDIA Grace CPU C1 (72 Neoverse V2 cores)",
         isa="aarch64",
         uarch_family="arm_neoverse_v2",
         llvm_mtriple="aarch64-unknown-linux-gnu",
         llvm_mcpu="neoverse-v2",
-        p_cores=64,
+        p_cores=72,
         e_cores=0,
         decode_width=8,
         rob_entries=320,
@@ -309,7 +341,7 @@ CPU_PROFILES: dict[str, CPUProfile] = {
         l1i_kb=64,
         l1d_kb=64,
         l2_kb=1024,
-        l3_or_slc_mb=32.0,
+        l3_or_slc_mb=114.0,
         cache_line_bytes=64,
         mshrs_per_core=24,
         loads_per_cycle=3.0,
@@ -322,8 +354,25 @@ CPU_PROFILES: dict[str, CPUProfile] = {
         package_dram_bw_gbs=512.0,
         branch_mispredict_cycles=13.0,
         peak_ghz=3.10,
+        specification_fields=("p_cores", "e_cores", "l1i_kb", "l1d_kb", "l2_kb",
+                              "l3_or_slc_mb", "package_dram_bw_gbs"),
+        sources=("https://www.nvidia.com/en-us/data-center/grace-cpu-superchip/",),
+        model_notes=("Models one Grace CPU C1 with 120/240 GB memory, not a dual-CPU Superchip.",),
     ),
 }
+
+# Graviton4 shares the core target, not Grace's socket topology or memory system.
+CPU_PROFILES["graviton4"] = replace(
+    CPU_PROFILES["neoverse_v2"],
+    cpu_id="graviton4",
+    display_name="AWS Graviton4 (96 Neoverse V2 cores)",
+    p_cores=96,
+    l2_kb=2048,
+    l3_or_slc_mb=32.0,
+    specification_fields=("p_cores", "e_cores", "l2_kb"),
+    sources=("https://aws.amazon.com/blogs/aws/join-the-preview-for-new-memory-optimized-aws-graviton4-powered-amazon-ec2-instances-r8g/",),
+    model_notes=("Only core count and per-core L2 are sourced here; other capacities and timings are inherited model assumptions, not Graviton4 measurements.",),
+)
 
 HOST_ALIASES: dict[str, str] = {
     "192.168.70.62": "m1",
@@ -346,85 +395,63 @@ HOST_ALIASES: dict[str, str] = {
     "x86_64": "intel_kabylake",
     "zen4": "amd_zen4",
     "zen5": "amd_zen5",
-    "graviton4": "neoverse_v2",
+    "graviton4": "graviton4",
     "grace": "neoverse_v2",
 }
 
 
 def detect_local_cpu_id() -> str:
-    """Auto-detect the host CPU profile ID using `sysctl` (macOS) or `/proc/cpuinfo` (Linux)."""
+    """Recognize supported host products only; never infer a SKU from its ISA."""
     sysname = platform.system().lower()
-    machine = platform.machine().lower()
     brand = ""
     if sysname == "darwin":
         try:
             brand = subprocess.check_output(
                 ["sysctl", "-n", "machdep.cpu.brand_string"],
-                text=True,
-                stderr=subprocess.DEVNULL,
-                timeout=3,
+                text=True, stderr=subprocess.DEVNULL, timeout=3,
             ).strip().lower()
-        except Exception:
-            brand = ""
-        if "m5" in brand:
-            return "m5_max"
-        if "m4" in brand or "m3" in brand:
-            return "m4_pro"
-        if "m2" in brand:
-            return "m2_max"
-        if "ultra" in brand:
-            return "m1_ultra"
-        if "m1" in brand or "arm64" in machine:
-            return "m1"
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise ValueError(f"Cannot detect local CPU profile: {exc}") from exc
+        apple_products = {
+            "apple m1": "m1", "apple m1 ultra": "m1_ultra",
+            "apple m2 max": "m2_max", "apple m4 pro": "m4_pro",
+            "apple m5 max": "m5_max",
+        }
+        if brand in apple_products:
+            return apple_products[brand]
     elif sysname == "linux":
         try:
-            with open("/proc/cpuinfo", encoding="utf-8", errors="ignore") as f:
-                txt = f.read().lower()
-            if "zen 5" in txt or "9950x" in txt or "9900x" in txt:
-                return "amd_zen5"
-            if "amd" in txt or "epyc" in txt or "ryzen" in txt:
-                return "amd_zen4"
-            if "aarch64" in machine or "arm64" in machine:
-                return "neoverse_v2"
-            return "intel_kabylake"
-        except Exception:
-            pass
-    return "m2_max" if "arm" in machine or "aarch64" in machine else "intel_kabylake"
+            with open("/proc/cpuinfo", encoding="utf-8") as f:
+                for line in f:
+                    key, sep, value = line.partition(":")
+                    if sep and key.strip().lower() in ("model name", "hardware"):
+                        brand = value.strip().lower()
+                        break
+        except OSError as exc:
+            raise ValueError(f"Cannot detect local CPU profile: {exc}") from exc
+    products = {
+        "amd ryzen 7 7700x 8-core processor": "amd_zen4",
+        "amd ryzen 7 9700x 8-core processor": "amd_zen5",
+        "intel(r) core(tm) i7-8809g cpu @ 3.10ghz": "intel_kabylake",
+        "nvidia grace": "neoverse_v2",
+        "aws graviton4": "graviton4",
+    }
+    if brand in products:
+        return products[brand]
+    raise ValueError(f"Unsupported local CPU {brand or 'unknown'!r}; select an explicit CPU model")
 
 
 def resolve_cpu_profile(name_or_host: str | None = None) -> CPUProfile:
-    if not name_or_host or name_or_host.strip().lower() in ("auto", "local", "host"):
+    if name_or_host is None:
         return CPU_PROFILES[detect_local_cpu_id()]
-    key = name_or_host.strip()
+    key = name_or_host.strip().lower()
+    if key in ("auto", "local", "host"):
+        return CPU_PROFILES[detect_local_cpu_id()]
     if key in CPU_PROFILES:
         return CPU_PROFILES[key]
-    low = key.lower()
-    if low in CPU_PROFILES:
-        return CPU_PROFILES[low]
-    if low in HOST_ALIASES:
-        return CPU_PROFILES[HOST_ALIASES[low]]
-    stem = low.split(".")[0]
-    if stem in HOST_ALIASES:
-        return CPU_PROFILES[HOST_ALIASES[stem]]
-    if "m5" in low:
-        return CPU_PROFILES["m5_max"]
-    if "m4" in low or "m3" in low:
-        return CPU_PROFILES["m4_pro"]
-    if "m2" in low:
-        return CPU_PROFILES["m2_max"]
-    if "ultra" in low:
-        return CPU_PROFILES["m1_ultra"]
-    if "m1" in low:
-        return CPU_PROFILES["m1"]
-    if "zen5" in low:
-        return CPU_PROFILES["amd_zen5"]
-    if "zen" in low or "amd" in low or "epyc" in low:
-        return CPU_PROFILES["amd_zen4"]
-    if "neoverse" in low or "graviton" in low or "grace" in low:
-        return CPU_PROFILES["neoverse_v2"]
-    if any(tok in low for tok in ("intel", "x86", "nuc", "kaby", "sky", "i7", "xeon")):
-        return CPU_PROFILES["intel_kabylake"]
-    return CPU_PROFILES[detect_local_cpu_id()]
+    if key in HOST_ALIASES:
+        return CPU_PROFILES[HOST_ALIASES[key]]
+    raise ValueError(f"Unknown CPU profile or alias {name_or_host!r}; choose from {', '.join(CPU_PROFILES)}")
 
 
 def render_cpu_idiom_sheet(
@@ -434,9 +461,11 @@ def render_cpu_idiom_sheet(
     forbid_unsafe: bool = False,
     family: str = "",
 ) -> str:
-    """Render concise, verified microarchitectural rules and SIMD/SWAR/cache idioms for `cpu`."""
+    """Render modeled microarchitectural hypotheses and SIMD/SWAR/cache idioms."""
     dram_cyc = round(cpu.dram_latency_ns * cpu.peak_ghz)
     lines: list[str] = [
+        "Static CPU model, not measured hardware: unspecified capacities, timings, widths and throughput are assumptions.",
+        *cpu.model_notes,
         (
             f"Target CPU: {cpu.display_name} ({cpu.isa}, {cpu.decode_width}-wide, "
             f"SIMD={cpu.simd_width_bits}b x {cpu.simd_pipes} pipes [{','.join(cpu.simd_extensions[:5])}], "

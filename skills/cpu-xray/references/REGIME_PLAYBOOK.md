@@ -2,6 +2,7 @@
 
 Reference sheet for translating `cpu-xray analyze` / `dossier` regimes into concrete Rust, C, and C++ transformations.
 These signatures generate hypotheses, not measured bottleneck diagnoses. Confirm exact build/symbol provenance and test each transform with equal-work timings. Static capacity tiers do not establish cache-miss rates; calibrated host latencies are separate evidence.
+Function-wide `max_simd_bits` is not loop evidence. Use `loop_max_simd_bits`; a vectorized prologue cannot make a scalar loop vectorized. MCA dependency ratios qualify as loop evidence only for `selection_method == "cfg_cycle"` with matching target identity. Fallbacks and `cfg_cycle_with_calls` remain diagnostics; `straight_line_function` is a complete nonloop block, not loop evidence. `UNCLASSIFIED` means none of these hypotheses is established, not bandwidth-bound by default.
 
 ---
 
@@ -27,7 +28,7 @@ These signatures generate hypotheses, not measured bottleneck diagnoses. Confirm
 ---
 
 ## 3. `BRANCH_MISPREDICT_OR_BOUNDS_BOUND`
-**Signature:** `loop_cond_branches >= 4` with low `csel`/`cmov`, or `loop_bounds_check_edges > 0` (`HOT_LOOP_BOUNDS_CHECKS`).
+**Signature:** `loop_cond_branches >= 4` with low `csel`/`cmov`, or `loop_bounds_check_edges > 0` (`STATIC_LOOP_BOUNDS_CHECKS`).
 - **High-leverage transforms:**
   - **Eliminate Rust `panic_bounds_check` in loops:**
     - Use `slice.chunks_exact(64)` / `chunks_exact_mut(64)` for fixed-stride loops.
@@ -38,7 +39,7 @@ These signatures generate hypotheses, not measured bottleneck diagnoses. Confirm
 ---
 
 ## 4. `SCALAR_PORT_OR_MISSED_SIMD_BOUND`
-**Signature:** `max_simd_bits == 0`, `swar_ctz_xor_ops == 0`, no carried pointer chase (`SCALAR_UNVECTORIZED_LOOP`).
+**Signature:** `loop_max_simd_bits == 0`, `swar_ctz_xor_ops == 0`, no carried pointer chase (`SCALAR_UNVECTORIZED_LOOP`).
 - **Under `#![forbid(unsafe_code)]` (Safe Rust):**
   - Stage fixed `[u8; 64]` tiles inside `chunks_exact(64)` / `chunks_exact_mut(64)` loops — LLVM auto-lowers fixed-size byte permutations and arithmetic to 128-bit NEON (`ld1`/`zip`/`tbl`) and 256-bit AVX2 without `unsafe`.
   - For byte-equality / prefix-match scanning with early exit (which LLVM `loop-vectorize` rejects due to early exit!), use **64-bit SWAR**:
@@ -56,7 +57,7 @@ These signatures generate hypotheses, not measured bottleneck diagnoses. Confirm
 ---
 
 ## 5. `SIMD_OR_MEMORY_BANDWIDTH_BOUND`
-**Signature:** `max_simd_bits >= 128`, `dep_stall_ratio <= 1.25x`, `bounds_panics_in_loop == 0`.
+**Signature:** `loop_max_simd_bits >= 128`, `dep_stall_ratio <= 1.25x`, `loop_bounds_check_edges == 0`.
 - **High-leverage transforms:**
   - **Fuse multi-pass traversals:** Never write an intermediate plane/tile buffer to DRAM/L2 only to re-read it in the next pass; fuse classify + shuffle or checksum + copy in `32–64 KiB` L1D-sized chunks.
   - **Eliminate stack spills (`STACK_FRAME_TRAFFIC_OR_SPILLS`):** Move large stack arrays (`[u16; 1024]`) or cold fallback setup across an `#[inline(never)]` call boundary so register allocation in the hot loop stays spill-free.

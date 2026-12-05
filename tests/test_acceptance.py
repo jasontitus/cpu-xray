@@ -107,7 +107,7 @@ class TestAcceptanceEvidence(unittest.TestCase):
             ({"ok": True, "exit_code": 0}, 2),
         ):
             with self.subTest(raw=raw, returncode=returncode), patch.object(profiler, "build_cpu_runner", return_value=Path("runner")), patch.object(
-                profiler.subprocess, "run", return_value=SimpleNamespace(stdout=json.dumps(raw), returncode=returncode)
+                profiler, "_exec_runner", return_value=SimpleNamespace(stdout=json.dumps(raw), returncode=returncode)
             ):
                 result = profiler.exec_with_counters(["target"])
                 self.assertIsNone(result.pcore_cycle_share)
@@ -135,21 +135,28 @@ class TestSelectedCandidate(unittest.TestCase):
         self.source = self.root / "lib.rs"
         self.original = "pub fn transform() {}\n"
         self.source.write_text(self.original)
+        (self.root / "cand").write_text("candidate benchmark")
+        (self.root / "base").write_text("baseline benchmark")
         self.chunk = SimpleNamespace(language="rust", forbid_unsafe=False, table_footprints={},
-                                     target_function="transform", outer_entry_symbol=None,
+                                     target_function="transform",
                                      file_path=str(self.source), start_line=1, end_line=1)
         self.stack.enter_context(patch.object(autotuner, "extract_optimization_chunk", return_value=self.chunk))
         self.analyzer = self.stack.enter_context(patch.object(autotuner, "analyze_source_function", side_effect=lambda path, fn, cpu: SimpleNamespace(
-            available=True, unavailable_reason=None, num_loops=1, max_simd_bits=128,
+            available=True, unavailable_reason=None, num_loops=1, max_simd_bits=128, loop_max_simd_bits=128,
             loop_bounds_check_edges=0, target_cpu_id=cpu)))
         self.cost = self.stack.enter_context(patch.object(autotuner, "evaluate_cpu_cost", side_effect=lambda profile, cpu, **kw: SimpleNamespace(
             ranking_eligible=True, est_cycles_per_iter=10, primary_regime="TEST", cache_residency_tier="L1",
             static_profile=profile)))
-        self.stack.enter_context(patch.object(autotuner, "render_compact_turn2_digest", return_value="diagnostic"))
 
     def sweep(self, **kwargs):
         return autotuner.evaluate_and_sweep_llm_response(
             self.response, source_path=self.source, function_name="transform", target_cpus=["m2_max", "intel_kabylake"], **kwargs)
+
+    @staticmethod
+    def build_candidate(argv, *, cwd, **kwargs):
+        if argv[0] == "build":
+            (Path(cwd) / "cand").write_text("rebuilt candidate benchmark")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     def test_static_only_is_not_correctness_evidence(self):
         result = self.sweep()
@@ -172,7 +179,7 @@ class TestSelectedCandidate(unittest.TestCase):
     def test_unavailable_target_does_not_inherit_primary_codegen(self):
         def analyze(path, fn, cpu):
             return SimpleNamespace(available=cpu == "m2_max", unavailable_reason="unsupported" if cpu != "m2_max" else None,
-                                   num_loops=1, max_simd_bits=128, loop_bounds_check_edges=0)
+                                   num_loops=1, max_simd_bits=128, loop_max_simd_bits=128, loop_bounds_check_edges=0)
         self.analyzer.side_effect = analyze
         self.cost.side_effect = lambda profile, cpu, **kw: SimpleNamespace(
             ranking_eligible=profile.available, est_cycles_per_iter=10 if profile.available else None,
@@ -206,15 +213,15 @@ class TestSelectedCandidate(unittest.TestCase):
                                            abba_result=evidence(verdict="NEAR_PARITY"))
         with patch.object(autotuner, "run_differential_micro_fuzz", side_effect=[failed, passing]):
             result = self.sweep(baseline_standalone_file=self.source)
-        self.assertEqual(result.winning_label, "default")
+        self.assertIsNone(result.winning_label)
+        self.assertEqual(result.winning_code, "")
         self.assertFalse(result.parity_passed)
         self.assertIs(result.diff_verdict, failed)
         self.assertIsNone(result.abba_result)
 
-    def test_project_build_failure_does_not_inherit_test_success(self):
-        ok = SimpleNamespace(returncode=0, stdout="", stderr="")
+    def test_project_build_failure_cannot_inherit_static_compilation(self):
         failed = SimpleNamespace(returncode=1, stdout="", stderr="build failed")
-        with patch.object(autotuner.subprocess, "run", side_effect=[ok, failed, failed]), patch.object(autotuner, "run_abba_comparison") as abba:
+        with patch.object(autotuner, "_run_project_command", side_effect=[failed, failed]), patch.object(autotuner, "run_abba_comparison") as abba:
             result = self.sweep(test_cmd="test", build_cmd="build", baseline_bench_cmd="base", candidate_bench_cmd="cand", fixed_work=True)
         self.assertFalse(result.parity_passed)
         self.assertEqual(result.diff_verdict.bug_category, "BUILD_FAILED")
@@ -222,7 +229,7 @@ class TestSelectedCandidate(unittest.TestCase):
         self.assertEqual(self.source.read_text(), self.original)
 
     def test_build_only_cannot_prove_correctness(self):
-        with patch.object(autotuner.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout="", stderr="")), patch.object(
+        with patch.object(autotuner, "_run_project_command", side_effect=self.build_candidate), patch.object(
             autotuner, "run_abba_comparison", return_value=evidence()
         ):
             result = self.sweep(build_cmd="build", baseline_bench_cmd="base", candidate_bench_cmd="cand", fixed_work=True)
@@ -230,8 +237,8 @@ class TestSelectedCandidate(unittest.TestCase):
         self.assertEqual(result.diff_verdict.bug_category, "CORRECTNESS_UNVERIFIED")
         self.assertFalse(profiler.accepts_optimization(result.abba_result, parity_passed=result.parity_passed))
 
-    def test_project_selection_filters_acceptance_and_restores_source(self):
-        with patch.object(autotuner.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout="", stderr="")), patch.object(
+    def test_project_selection_filters_acceptance_without_touching_source(self):
+        with patch.object(autotuner, "_run_project_command", side_effect=self.build_candidate), patch.object(
             autotuner, "run_abba_comparison", side_effect=[evidence(cycle_reduction_ratio=3, min_pcore_share=0.88), evidence()]
         ):
             result = self.sweep(test_cmd="test", build_cmd="build", baseline_bench_cmd="base", candidate_bench_cmd="cand", fixed_work=True)
@@ -321,18 +328,27 @@ class TestApplicationPaths(unittest.TestCase):
 
 class TestDifferentialExecution(unittest.TestCase):
     def test_signal_or_missing_failure_records_are_execution_failures(self):
-        for exit_code, expected in ((-11, "PANIC_OR_CRASH"), (139, "PANIC_OR_CRASH"), (2, "EXEC_FAILED"), (0, "EXEC_FAILED")):
-            with self.subTest(exit_code=exit_code), tempfile.TemporaryDirectory() as td:
-                path = Path(td) / "reduce.c"
-                path.write_text("source")
-                with patch.object(diff_tester.subprocess, "run", side_effect=[
-                    SimpleNamespace(returncode=0), SimpleNamespace(returncode=exit_code, stdout="", stderr="")
-                ]), patch.object(diff_tester, "run_abba_comparison") as abba:
-                    verdict = diff_tester.run_differential_micro_fuzz(path, path, function_name="reduce", abi="byte_reduce")
-                self.assertEqual(verdict.bug_category, expected)
-                self.assertFalse(verdict.parity_passed)
-                self.assertFalse(verdict.ok)
-                abba.assert_not_called()
+        baseline_rows = "\n".join(
+            f"CASE:{name}|in={len(data)}|ret=0|value=0|data="
+            for name, data in diff_tester._edge_corpora()
+        )
+        compiled = SimpleNamespace(returncode=0, stdout="", stderr="")
+        verified = SimpleNamespace(returncode=0, stdout=baseline_rows, stderr="")
+        for role in ("BASELINE", "CANDIDATE"):
+            for exit_code, category in ((-11, "PANIC_OR_CRASH"), (139, "EXEC_FAILED"), (2, "EXEC_FAILED"), (0, "EXEC_FAILED")):
+                with self.subTest(role=role, exit_code=exit_code), tempfile.TemporaryDirectory() as td:
+                    path = Path(td) / "reduce.c"
+                    path.write_text("source")
+                    failed = SimpleNamespace(returncode=exit_code, stdout="", stderr="")
+                    sequence = [compiled, failed] if role == "BASELINE" else [compiled, verified, compiled, failed]
+                    with patch.object(diff_tester, "_exec_runner", side_effect=sequence), patch.object(
+                        diff_tester, "run_abba_comparison"
+                    ) as abba:
+                        verdict = diff_tester.run_differential_micro_fuzz(path, path, function_name="reduce", abi="byte_reduce")
+                    self.assertEqual(verdict.bug_category, f"{role}_{category}")
+                    self.assertFalse(verdict.parity_passed)
+                    self.assertFalse(verdict.ok)
+                    abba.assert_not_called()
 
 
 @unittest.skipUnless(shutil.which("clang") or shutil.which("cc"), "native compiler unavailable")

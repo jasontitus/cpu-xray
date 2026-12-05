@@ -294,6 +294,7 @@ def original_span(item) -> tuple[int, int] | None:
     return candidate.start_line, candidate.end_line
 
 
+@_context_errors
 @lru_cache(maxsize=32)
 def canonical_cpu(compiler: str, version: str, triple: str, cpu: str, isa: str) -> str:
     """Ask the same driver to resolve CPU aliases without compiling user code."""

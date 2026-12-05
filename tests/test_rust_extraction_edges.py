@@ -11,6 +11,35 @@ from cpu_xray.autotuner import build_llm_optimization_prompt
 
 
 class TestRustExtractionEdges(unittest.TestCase):
+    def test_duplicate_names_require_unambiguous_source_location(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            for folder, value in (("a", 1), ("b", 2)):
+                path = root / folder / "kernel.rs"
+                path.parent.mkdir()
+                path.write_text(f"pub fn hot() -> u8 {{ {value} }}\n")
+            with self.assertRaisesRegex(ValueError, "Ambiguous Rust"):
+                extract_optimization_chunk(root, "hot")
+            with self.assertRaisesRegex(ValueError, "Ambiguous source location"):
+                extract_optimization_chunk(root, "kernel.rs:1")
+            chunk = extract_optimization_chunk(root, f"{root / 'b' / 'kernel.rs'}:1")
+            self.assertEqual(chunk.file_path, str((root / "b" / "kernel.rs").resolve()))
+            self.assertIn("{ 2 }", chunk.function_source)
+
+    def test_explicit_wrapper_is_not_retargeted_to_unresolved_callee(self):
+        chunk = self.chunk("""
+pub fn walk(input: &[u8]) -> u8 { remote::hot(input) }
+mod unrelated {
+    pub fn hot(input: &[u8]) -> u8 {
+        let mut result = 0;
+        for &value in input { result ^= value; }
+        result
+    }
+}
+""")
+        self.assertIn("remote::hot(input)", chunk.function_source)
+        self.assertNotIn("for &value", chunk.function_source)
+
     def test_rust_entry_file_keeps_sibling_module_functions_in_prompts(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)

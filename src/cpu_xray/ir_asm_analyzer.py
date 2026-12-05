@@ -8,8 +8,8 @@ Supports:
 
 Computes:
   - Exact CFG Dominators (`Dom(u)`) on LLVM IR basic blocks for natural-loop detection (`num_loops`, `max_loop_depth`).
-  - Vector vs. scalar instruction & memory classification (`max_simd_bits`, `loop_vec_loads`, `loop_scalar_loads`,
-    `loop_vec_alu_ops`, `swar_bitscan_ops`).
+  - Function-wide vector width (`max_simd_bits`) separately from IR natural-loop width (`loop_max_simd_bits`),
+    vector/scalar memory and ALU counts (`loop_vec_loads`, `loop_scalar_loads`, `loop_vec_alu_ops`, `swar_ctz_xor_ops`).
   - Static-loop `panic_bounds_check` / slice-trap edge detection and loop-carried `phi -> gep -> load -> phi`
     pointer/index-chasing dependency chains.
   - Heuristic assembly-region extraction and `llvm-mca` out-of-order simulation (`mca_ipc`,
@@ -52,7 +52,7 @@ def _find_llvm_tool(name: str) -> str | None:
         r = subprocess.run(["xcrun", "--find", name], capture_output=True, text=True, timeout=3)
         if r.returncode == 0 and r.stdout.strip():
             return r.stdout.strip()
-    except Exception:
+    except (OSError, subprocess.TimeoutExpired):
         pass
     return None
 
@@ -64,7 +64,7 @@ class MCALoopSimulation:
     mtriple: str = ""
     effective_mcpu: str = ""
     unavailable_reason: str = ""
-    selection_method: str = "heuristic CFG cycle or straight-line fallback; not measured hotness"
+    selection_method: str = "provided_region"
     loop_asm_insns: int = 0
     iterations: int = 0
     mca_ipc: float = 0.0
@@ -96,8 +96,10 @@ class StaticCodeProfile:
     num_loops: int = 0
     max_loop_depth: int = 0
 
-    # SIMD, SWAR & Scalar Mix inside natural loops
+    # Function-wide SIMD width includes native assembly, never proof about a loop.
     max_simd_bits: int = 0
+    # SIMD, SWAR & Scalar Mix inside IR natural loops
+    loop_max_simd_bits: int = 0
     loop_vec_loads: int = 0
     loop_vec_stores: int = 0
     loop_vec_alu_ops: int = 0
@@ -222,20 +224,28 @@ def compile_source_to_ir_and_asm(
                                       translation_unit=translation_unit,
                                       extra_cflags=[*(f"-D{k}={v}" for k, v in defs.items()), *(extra_cflags or [])])
         entry = c_context.entry
-    if is_rust and prof.isa != resolve_cpu_profile("local").isa:
-        raise RuntimeError(f"Rust cross-ISA codegen unavailable for {prof.cpu_id}; no matching target stdlib configured")
 
-    tool = (shutil.which("rustc") or "/opt/homebrew/bin/rustc") if is_rust else c_context.compiler
+    tool = shutil.which("rustc") if is_rust else c_context.compiler
+    if not tool:
+        raise RuntimeError("Rust compiler unavailable: rustc not found")
     # Preserve argv[0]: rustup's rustc proxy and clang++ select behavior by invocation name.
     tool = str(Path(tool).absolute())
-    version = subprocess.run([tool, "--version"], capture_output=True, text=True, timeout=10)
+    version = subprocess.run([tool, "--version", *(["--verbose"] if is_rust else [])],
+                             capture_output=True, text=True, timeout=10)
     if version.returncode:
         raise RuntimeError(f"Compiler version unavailable: {version.stderr[-600:]}")
     if is_rust:
+        host_match = re.search(r"^host:\s*(\S+)", version.stdout, re.MULTILINE)
+        if not host_match:
+            raise RuntimeError("Rust compiler did not report its host target")
+        # Preserve the compiler's OS/ABI while selecting the requested ISA.
+        # Missing target libraries are a compiler error, never a host-ISA retry.
+        rust_target = prof.isa + "-" + host_match.group(1).split("-", 1)[1]
         flags = ["--edition", "2021", "-C", "opt-level=3", "-C", "debuginfo=1",
                  "-C", "link-dead-code", "-C", "remark=loop-vectorize",
-                 "--crate-type", "lib", "-C", f"target-cpu={prof.llvm_mcpu}"]
-        for ddir in _find_cargo_deps_dirs(entry):
+                 "--crate-type", "lib", "--target", rust_target, "-C", f"target-cpu={prof.llvm_mcpu}"]
+        dependency_dirs = _find_cargo_deps_dirs(entry)
+        for ddir in dependency_dirs:
             flags.extend(["-L", f"dependency={ddir}"])
         for k, v in defs.items():
             flags.extend(["--cfg", f'{k}="{v}"' if not isinstance(v, bool) else k])
@@ -256,17 +266,43 @@ def compile_source_to_ir_and_asm(
             "MACOSX_DEPLOYMENT_TARGET", "LIBRARY_PATH", "RUSTUP_TOOLCHAIN",
         ) if k in os.environ},
     }
+    if is_rust:
+        context["requested_triple"] = rust_target
+        # Stable rustc dep-info excludes external crate binaries. Do not reuse
+        # source-only cache keys when the compiler can resolve those binaries.
+        context["cache_reusable"] = not dependency_dirs
+        context["dependency_tracking"] = (
+            "rustc source/include/environment dep-info; external crate binaries untracked, cache disabled"
+            if dependency_dirs else "rustc source/include/environment dep-info"
+        )
     if c_context is not None:
         context.update(c_context.provenance())
         context.pop("effective_mcpu")
         context.pop("effective_isa")
     if provenance is not None:
         provenance.update(context)
-    h = hashlib.sha256(b"cpu_xray_ir_v4\0")
+    h = hashlib.sha256(b"cpu_xray_ir_v6\0")
     h.update(repr(context).encode())
     h.update((retain_symbol or "").encode())
     if is_rust:
-        dependencies = sorted(p for p in entry.parent.rglob("*.rs") if "target" not in p.parts)
+        with tempfile.TemporaryDirectory() as dep_tmp:
+            depfile = Path(dep_tmp) / "source.d"
+            dep_proc = subprocess.run(
+                [tool, *flags, f"--emit=dep-info={depfile}", str(entry)],
+                capture_output=True, text=True, timeout=45,
+            )
+            if dep_proc.returncode or _unsupported_cpu_diagnostic(dep_proc.stderr):
+                raise RuntimeError(f"rustc dependency analysis failed for {prof.cpu_id} ({rust_target}): {dep_proc.stderr[-1200:]}")
+            if not depfile.is_file():
+                raise RuntimeError("rustc produced no dependency provenance")
+            dep_text = re.sub(r"\\\r?\n", "", depfile.read_text())
+            first_rule = next((line for line in dep_text.splitlines() if line and not line.startswith("#")), "")
+            if ":" not in first_rule:
+                raise RuntimeError("rustc dependency output is missing its target rule")
+            dependencies = sorted({entry, *(Path(p).resolve() for p in
+                _parse_make_dependencies("cpu_xray:" + first_rule.partition(":")[2]))})
+            # rustc records env!/option_env! inputs separately from file rules.
+            h.update("\n".join(line for line in dep_text.splitlines() if line.startswith("# env-dep:")).encode())
     else:
         pp_text, dependencies = preprocess(c_context)
         if src.is_file() and src not in dependencies:
@@ -283,7 +319,8 @@ def compile_source_to_ir_and_asm(
     cache_dir = _get_cache_root() / "ir_asm" / h.hexdigest()[:24]
     ir_cache, asm_cache = cache_dir / "out.ll", cache_dir / "out.s"
     rem_cache, meta_cache = cache_dir / "remarks.txt", cache_dir / "backend.txt"
-    if ir_cache.is_file() and asm_cache.is_file() and meta_cache.is_file():
+    cache_reusable = context.get("cache_reusable", True)
+    if cache_reusable and ir_cache.is_file() and asm_cache.is_file() and meta_cache.is_file():
         return (ir_cache.read_text(), asm_cache.read_text(),
                 rem_cache.read_text().splitlines() if rem_cache.is_file() else [], meta_cache.read_text().strip())
 
@@ -328,11 +365,12 @@ def compile_source_to_ir_and_asm(
             ir_txt, asm_txt = ll_out.read_text(), s_out.read_text()
             remarks = [ln.strip() for ln in p_ir.stderr.splitlines() if "loop-vectorize" in ln or "remark:" in ln]
             backend = f"clang_O3_{prof.isa}"
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    ir_cache.write_text(ir_txt)
-    asm_cache.write_text(asm_txt)
-    rem_cache.write_text("\n".join(remarks))
-    meta_cache.write_text(backend)
+    if cache_reusable:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        ir_cache.write_text(ir_txt)
+        asm_cache.write_text(asm_txt)
+        rem_cache.write_text("\n".join(remarks))
+        meta_cache.write_text(backend)
     return ir_txt, asm_txt, remarks, backend
 
 
@@ -528,8 +566,8 @@ def analyze_ir_function(ir_txt: str, target_fn: str, *, file_stem_hint: str = ""
     blocks.append(cur_bb)
     block_insns[cur_bb] = []
 
-    label_re = re.compile(r"^([A-Za-z0-9_$.]+):\s*(?:;.*)?$")
-    target_lbl_re = re.compile(r"label\s+%([A-Za-z0-9_$.]+)")
+    label_re = re.compile(r'^("(?:[^"\\]|\\.)*"|[A-Za-z0-9_$.]+):\s*(?:;.*)?$')
+    target_lbl_re = re.compile(r'label\s+%("(?:[^"\\]|\\.)*"|[A-Za-z0-9_$.]+)')
 
     for raw in body_lines:
         s = raw.strip()
@@ -556,15 +594,18 @@ def analyze_ir_function(ir_txt: str, target_fn: str, *, file_stem_hint: str = ""
         for ins in insns:
             if any(p in ins for p in ("panic_bounds_check", "slice_index_len_fail", "slice_end_index_len_fail", "panic_nounwind")):
                 panic_blocks.add(b)
-        if insns:
-            # Handle multi-line `switch` by scanning trailing instructions without `=`
-            term_chunk = " ".join(insns[-4:]) if any(x.startswith("switch ") for x in insns[-6:]) else insns[-1]
-            if any(insns[-1].startswith(t) for t in ("br ", "switch ", "invoke ", "callbr ")) or "label %" in term_chunk:
-                succs[b] = list(dict.fromkeys(target_lbl_re.findall(term_chunk)))
+        # A switch/invoke/callbr may span arbitrarily many lines. Read its
+        # entire terminator, not a suffix that can omit the actual backedge.
+        term_start = next((
+            i for i, ins in enumerate(insns)
+            if re.match(r"(?:%[^ ]+\s*=\s*)?(?:br|switch|indirectbr|invoke|callbr|catchswitch|catchret|cleanupret)\b", ins)
+        ), None)
+        if term_start is not None:
+            succs[b] = list(dict.fromkeys(target_lbl_re.findall(" ".join(insns[term_start:]))))
 
     num_loops, max_depth, b_depth, loops = _compute_natural_loops(blocks, succs)
 
-    max_simd = 0
+    max_simd = loop_max_simd = 0
     vec_loads = vec_stores = vec_alu = 0
     sc_loads = sc_stores = int_alu = mul_hash = div_rem = swar_ops = 0
     cond_br = select_ops = bounds_edges = loop_calls = 0
@@ -588,6 +629,7 @@ def analyze_ir_function(ir_txt: str, target_fn: str, *, file_stem_hint: str = ""
 
             if not in_loop:
                 continue
+            loop_max_simd = max(loop_max_simd, vb)
 
             if op_txt.startswith("load "):
                 if vb >= 64:
@@ -606,7 +648,7 @@ def analyze_ir_function(ir_txt: str, target_fn: str, *, file_stem_hint: str = ""
                     int_alu += 1
                 if op_txt.startswith("mul ") or "2654435761" in op_txt or "-1640531535" in op_txt:
                     mul_hash += 1
-                if any(op_txt.startswith(k) for k in ("udiv ", "sdiv ", "urem ", "srem ", "fdiv ")):
+                if any(op_txt.startswith(k) for k in ("udiv ", "sdiv ", "urem ", "srem ")):
                     div_rem += 1
 
             if "llvm.cttz" in op_txt or "llvm.ctlz" in op_txt:
@@ -686,6 +728,7 @@ def analyze_ir_function(ir_txt: str, target_fn: str, *, file_stem_hint: str = ""
         "num_loops": num_loops,
         "max_loop_depth": max_depth,
         "max_simd_bits": max_simd,
+        "loop_max_simd_bits": loop_max_simd,
         "loop_vec_loads": vec_loads,
         "loop_vec_stores": vec_stores,
         "loop_vec_alu_ops": vec_alu,
@@ -799,11 +842,26 @@ _ASM_LOOP_HDR_REF_RE = re.compile(r"Header=BB(\d+_\d+)")
 _ASM_THIS_HDR_RE = re.compile(r"=>This (?:Inner )?Loop Header:\s*Depth=(\d+)")
 
 
+def _asm_control_flow(op: str) -> str:
+    """Classify supported ISA transfers without confusing BMI blsi/blsr with bl."""
+    if op in ("bl", "blr", "blraa", "blrab", "blraaz", "blrabz", "call", "callq", "calll"):
+        return "call"
+    if op in ("b", "br", "braa", "brab", "braaz", "brabz", "jmp", "jmpq", "jmpl"):
+        return "jump"
+    if op.startswith("b.") or op in ("cbz", "cbnz", "tbz", "tbnz") or op.startswith("j") or op in ("loop", "loope", "loopne"):
+        return "conditional"
+    if op in ("ret", "retq", "retl", "retaa", "retab"):
+        return "return"
+    if op in ("ud2", "brk", "hlt"):
+        return "stop"
+    return ""
+
+
 def _sanitize_mca_insns(raw_insns: list[str]) -> list[str]:
     out: list[str] = []
     for ln in raw_insns:
         op = ln.split()[0].lower()
-        if op in ("b", "jmp", "ret", "retq") or op.startswith(("b.", "cbz", "cbnz", "tbz", "tbnz", "bl", "call", "j")):
+        if _asm_control_flow(op):
             continue
         out.append("\t" + ln)
     return out
@@ -827,13 +885,19 @@ def _score_asm_loop_cluster(insns: list[str]) -> float:
     return (float(n) + bonus) * scale
 
 
-def _extract_innermost_asm_loop(asm_lines: list[str]) -> list[str]:
-    """Select a heuristic CFG cycle (or straight-line fallback); no runtime hotness evidence."""
+def _extract_innermost_asm_loop(asm_lines: list[str]) -> tuple[list[str], str]:
+    """Select a region and identify its actual tier; none establishes runtime hotness."""
     bbs: list[dict[str, Any]] = []
     bb_map: dict[str, int] = {}
     cur_bb: dict[str, Any] | None = None
     synth_idx = 0
-    br_target_re = re.compile(r"\b(LBB\w+|\.LBB\w+)\b")
+    fallback: list[str] = []
+
+    def new_block(name: str, comment: str = "") -> dict[str, Any]:
+        block = {"name": name, "cmt": comment, "insns": [], "br_targets": [], "uncond": False}
+        bb_map[name] = len(bbs)
+        bbs.append(block)
+        return block
 
     for raw in asm_lines:
         s = raw.strip()
@@ -848,12 +912,14 @@ def _extract_innermost_asm_loop(asm_lines: list[str]) -> list[str]:
             else:
                 synth_idx += 1
                 bname, cmt = f"__ft_bb_{m_cmt.group(1)}_{synth_idx}", (m_cmt.group(2) or "")
-            cur_bb = {"name": bname, "cmt": cmt, "insns": [], "br_targets": [], "uncond": False}
-            bbs.append(cur_bb)
-            bb_map[bname] = len(bbs) - 1
+            cur_bb = new_block(bname, cmt)
             continue
 
-        if _ASM_LABEL_DEF_RE.match(s) or s.startswith((";", "//", "#")):
+        label = _ASM_LABEL_DEF_RE.match(s)
+        if label:
+            cur_bb = new_block(label.group(1))
+            continue
+        if s.startswith((";", "//", "#")):
             continue
 
         ins_clean = re.sub(r"(?:;.*|//.*|\s+#\s+.*)$", "", s).strip()
@@ -861,16 +927,20 @@ def _extract_innermost_asm_loop(asm_lines: list[str]) -> list[str]:
             continue
 
         if cur_bb is None:
-            cur_bb = {"name": "__entry", "cmt": "", "insns": [], "br_targets": [], "uncond": False}
-            bbs.append(cur_bb)
-            bb_map["__entry"] = 0
+            cur_bb = new_block("__entry" if not bbs else f"__ft_{len(bbs)}")
 
         cur_bb["insns"].append(ins_clean)
-        op = ins_clean.split()[0].lower()
-        for tgt in br_target_re.findall(ins_clean):
-            cur_bb["br_targets"].append(tgt)
-        if op in ("b", "jmp", "ret", "retq"):
+        flow = _asm_control_flow(ins_clean.split()[0].lower())
+        if flow in ("jump", "conditional"):
+            target = ins_clean.rsplit(",", 1)[-1].split()[-1]
+            if re.fullmatch(r"[A-Za-z0-9_$.]+", target):
+                cur_bb["br_targets"].append(target)
+        if flow in ("jump", "return", "stop"):
             cur_bb["uncond"] = True
+        if flow and flow != "call":
+            # Conditional fallthrough is a distinct block even without an
+            # assembler label/comment; otherwise exit-path work enters cycles.
+            cur_bb = None
 
     if bbs:
         succs: dict[str, list[str]] = {b["name"]: [] for b in bbs}
@@ -897,11 +967,11 @@ def _extract_innermost_asm_loop(asm_lines: list[str]) -> list[str]:
             elif _ASM_THIS_HDR_RE.search(b["cmt"]):
                 loop_clusters[bname].add(bname)
 
-        # Fallback to exact CFG Dominator natural loops on ASM blocks if MachineLoopInfo comments weren't emitted
-        if not loop_clusters:
-            _, _, _, dom_loops = _compute_natural_loops([b["name"] for b in bbs], succs)
-            for h_name, _, lset in dom_loops:
-                loop_clusters[h_name] |= lset
+        # Actual CFG loops remain candidates even when incomplete loop comments
+        # identify a different cluster.
+        _, _, _, dom_loops = _compute_natural_loops([b["name"] for b in bbs], succs)
+        for h_name, _, lset in dom_loops:
+            loop_clusters[h_name] |= lset
 
         if loop_clusters:
             ranked_headers = sorted(
@@ -926,10 +996,11 @@ def _extract_innermost_asm_loop(asm_lines: list[str]) -> list[str]:
 
                 best_cycle_insns: list[str] = []
                 best_cycle_score = -1.0
+                best_cycle_has_calls = False
                 for cyc in cycles:
                     raw_c = [ins for bn in cyc for ins in bbs[bb_map[bn]]["insns"]]
                     san_c = _sanitize_mca_insns(raw_c)
-                    if 2 <= len(san_c) <= 140:
+                    if 1 <= len(san_c) <= 140:
                         sc = _score_asm_loop_cluster([x.strip() for x in san_c])
                         # Prefer compact cycles (8..64 insns); this is not a measured hot path.
                         if 8 <= len(san_c) <= 64:
@@ -937,19 +1008,31 @@ def _extract_innermost_asm_loop(asm_lines: list[str]) -> list[str]:
                         if sc > best_cycle_score:
                             best_cycle_score = sc
                             best_cycle_insns = san_c
+                            best_cycle_has_calls = any(_asm_control_flow(ins.split()[0].lower()) == "call" for ins in raw_c)
                 if best_cycle_insns:
-                    return best_cycle_insns
+                    return best_cycle_insns, "cfg_cycle_with_calls" if best_cycle_has_calls else "cfg_cycle"
 
                 # Single-header / non-cyclic fallback over header + immediate cluster blocks
                 cluster_ordered = [b["name"] for b in bbs if b["name"] in cluster_nodes]
                 raw_all = [ins for bn in cluster_ordered for ins in bbs[bb_map[bn]]["insns"]]
                 san_all = _sanitize_mca_insns(raw_all)[:96]
-                if san_all:
-                    return san_all
+                if san_all and not fallback:
+                    fallback = san_all
 
-    # Fallback: straight-line instruction body (excluding prologue/epilogue calls/ret)
+    if fallback:
+        return fallback, "loop_cluster_fallback"
+
     all_raw = [ins for b in bbs for ins in b["insns"]]
-    return _sanitize_mca_insns(all_raw)[:80]
+    sanitized = _sanitize_mca_insns(all_raw)
+    # Only a complete single straight-line path establishes a function block
+    # cost. Concatenated branch arms, removed calls, and truncations do not.
+    if (
+        all_raw and sanitized and len(sanitized) <= 80
+        and _asm_control_flow(all_raw[-1].split()[0].lower()) == "return"
+        and not any(_asm_control_flow(ins.split()[0].lower()) for ins in all_raw[:-1])
+    ):
+        return sanitized, "straight_line_function"
+    return sanitized[:80], "straight_line_fallback"
 
 
 def run_llvm_mca_on_loop(loop_insns: list[str], cpu: CPUProfile, *, iterations: int = 50) -> MCALoopSimulation:
@@ -1130,15 +1213,16 @@ def analyze_source_function(
     fname_tag = src.name
     vec_ok = [r for r in remarks if fname_tag in r and ("vectorized loop" in r or "(success)" in r)]
     vec_miss = [r for r in remarks if fname_tag in r and ("not vectorized" in r or "missed" in r or "cannot" in r)]
-    if not vec_ok and ir_info.get("max_simd_bits", 0) >= 128:
+    if not vec_ok and ir_info.get("loop_max_simd_bits", 0) >= 128:
         vec_ok = [r for r in remarks if "vectorized loop" in r][:2]
 
-    loop_body = _extract_innermost_asm_loop(asm_lines)
+    loop_body, selection_method = _extract_innermost_asm_loop(asm_lines)
     asm_isa = prof.isa
     mca_res = (
         run_llvm_mca_on_loop(loop_body, prof) if release_artifact is None else
         MCALoopSimulation(available=False, unavailable_reason="Artifact lacks verified target CPU/build context and loop CFG")
     )
+    mca_res.selection_method = selection_method
     matched_sym = ir_info.get("matched_symbol") or matched_asm_sym or ""
     return StaticCodeProfile(
         function_name=function_name,
@@ -1151,6 +1235,7 @@ def analyze_source_function(
         num_loops=int(ir_info.get("num_loops", 0)),
         max_loop_depth=int(ir_info.get("max_loop_depth", 0)),
         max_simd_bits=max(int(ir_info.get("max_simd_bits", 0)), 128 if asm_simd > 0 and asm_isa == "aarch64" else 0),
+        loop_max_simd_bits=int(ir_info.get("loop_max_simd_bits", 0)),
         loop_vec_loads=int(ir_info.get("loop_vec_loads", 0)),
         loop_vec_stores=int(ir_info.get("loop_vec_stores", 0)),
         loop_vec_alu_ops=int(ir_info.get("loop_vec_alu_ops", 0)),

@@ -153,13 +153,13 @@ class TestInstructionCLI(unittest.TestCase):
         report = instruction_report()
         status, text, error, acquire = self.invoke([
             "--instructions", "--trace", "/tmp/input.trace", "--binary", "/release/bench",
-            "--warmup-seconds", "0.75", "--seconds", "2", "--table", "time-profile", "--top", "1", "--json",
+            "--warmup-seconds", "0.75", "--seconds", "2", "--top", "1", "--json",
             "--debug-file", "/symbols/bench.dwarf",
         ], report, backend="parse_xctrace_bundle")
         self.assertEqual((status, error), (0, ""))
         self.assertEqual(json.loads(text), asdict(report))
         acquire.assert_called_once_with(
-            "/tmp/input.trace", table="time-profile", top_k=1,
+            "/tmp/input.trace", table="auto", top_k=1,
             binary_path="/release/bench", warmup_seconds=0.75, sample_seconds=2,
             debug_file="/symbols/bench.dwarf",
         )
@@ -230,6 +230,12 @@ class TestInstructionCLI(unittest.TestCase):
             (["--instructions", "--trace", "in.trace", "--binary", "bench",
               "--", "bench"], "not both"),
             (["--instructions", "--include-system", "--", "bench"], "default live stack sampling"),
+            (["--include-system", "--source-dir", "src"], "default live stack sampling"),
+            (["--include-system", "--trace", "in.trace"], "default live stack sampling"),
+            (["--table", "auto", "--source-dir", "src"], "aggregate --trace"),
+            (["--table", "auto", "--", "bench"], "aggregate --trace"),
+            (["--instructions", "--table", "auto", "--trace", "in.trace",
+              "--binary", "bench"], "aggregate --trace"),
             (["--instructions"], "provide"),
         ]
         for arguments, message in cases:

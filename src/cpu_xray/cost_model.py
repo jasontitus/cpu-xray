@@ -97,10 +97,16 @@ def evaluate_cpu_cost(
         and static_prof.mca.mtriple == prof.llvm_mtriple
         and static_prof.mca.mca_cycles_per_iter > 0
     )
-    if not codegen_available or not mca_matches:
+    loop_region_matches = (
+        static_prof.mca.selection_method == "cfg_cycle" if static_prof.num_loops > 0
+        else static_prof.mca.selection_method == "straight_line_function"
+    )
+    if not codegen_available or not mca_matches or not loop_region_matches:
         reason = static_prof.unavailable_reason or (
             "Function identity absent or ambiguous" if missing_symbol else
             "Codegen target does not match requested CPU/ISA" if not target_matches else
+            f"MCA selection {static_prof.mca.selection_method} does not identify "
+            + ("a loop CFG cycle" if static_prof.num_loops > 0 else "a complete straight-line function") if not loop_region_matches else
             static_prof.mca.unavailable_reason or "Matching requested MCA model unavailable"
         )
         return CPUCostEstimate(
@@ -137,8 +143,8 @@ def evaluate_cpu_cost(
             ranking_eligible=True,
         )
 
-    simd_ratio = min(1.0, float(static_prof.max_simd_bits) / float(max(128, prof.simd_width_bits)))
-    if static_prof.max_simd_bits == 0 and static_prof.swar_ctz_xor_ops > 0:
+    simd_ratio = min(1.0, float(static_prof.loop_max_simd_bits) / float(max(128, prof.simd_width_bits)))
+    if static_prof.loop_max_simd_bits == 0 and static_prof.swar_ctz_xor_ops > 0:
         simd_ratio = 0.50  # 64-bit SWAR word-at-a-time
 
     # Flag microarchitectural hazards
@@ -157,7 +163,11 @@ def evaluate_cpu_cost(
 
     if static_prof.loop_div_rem_ops > 0:
         flags.append(f"INT_DIV_OR_REM_IN_LOOP({static_prof.loop_div_rem_ops})")
-        prescriptions.append("Replace integer `/` or `%` in hot loops with power-of-two bitmasks (`& ((1 << LOG) - 1)`) or `wrapping_mul` fixed-point reciprocals.")
+        prescriptions.append(
+            "Inspect compiler strength reduction before changing integer division/remainder. "
+            "For a proven nonzero power-of-two divisor, unsigned remainder can use a mask and unsigned division a shift; "
+            "other replacements must preserve signedness, rounding, overflow, and divide-by-zero behavior."
+        )
 
     if static_prof.loop_calls > 0:
         flags.append(f"NON_INLINED_CALLS_IN_LOOP({static_prof.loop_calls})")
@@ -195,9 +205,9 @@ def evaluate_cpu_cost(
     if high_branchiness:
         flags.append(f"HIGH_INNER_LOOP_BRANCH_DENSITY({static_prof.loop_cond_branches}_cond_br)")
 
-    if static_prof.num_loops > 0 and static_prof.max_simd_bits == 0 and static_prof.swar_ctz_xor_ops == 0 and not is_random_or_chained:
+    if static_prof.num_loops > 0 and static_prof.loop_max_simd_bits == 0 and static_prof.swar_ctz_xor_ops == 0 and not is_random_or_chained:
         flags.append("SCALAR_UNVECTORIZED_LOOP")
-    elif static_prof.max_simd_bits == 128 and prof.simd_width_bits >= 256:
+    elif static_prof.loop_max_simd_bits == 128 and prof.simd_width_bits >= 256:
         flags.append(f"NARROW_128B_SIMD_ON_{prof.simd_width_bits}B_CPU")
 
     # Same-target MCA simulation plus explicitly hypothetical cache/branch penalties.
@@ -206,10 +216,10 @@ def evaluate_cpu_cost(
     # `llvm-mca` assumes L1D hit latency (~4 cycles); add excess cache miss latency on random/chained loads!
     extra_mem_cyc = 0.0
     if is_random_or_chained and load_lat_cyc > prof.l1d_latency_cycles:
-        serial_miss_Penalty = load_lat_cyc - prof.l1d_latency_cycles
+        serial_miss_penalty = load_lat_cyc - prof.l1d_latency_cycles
         # Serial chains and 2-stage hash->window gathers pay full dependent load latency unless hoisted/overlapped
         mlp_factor = 1.0 if (static_prof.has_loop_carried_load_chain or has_dep_gather) else 0.35
-        extra_mem_cyc = serial_miss_Penalty * mlp_factor
+        extra_mem_cyc = serial_miss_penalty * mlp_factor
 
     extra_br_cyc = 0.0
     if high_branchiness:
@@ -243,7 +253,7 @@ def evaluate_cpu_cost(
             f"Eliminate unpredictable inner-loop branches (~{prof.branch_mispredict_cycles:.0f}c mispredict penalty): separate the common fast path "
             "(e.g. 16B fixed wildcopy when `lit_len < 15 && match_len < 15` with sufficient slack) from the rare continuation slow path, and use branchless `select`/SWAR.",
         )
-    elif static_prof.max_simd_bits == 0 and static_prof.num_loops > 0:
+    elif static_prof.loop_max_simd_bits == 0 and static_prof.num_loops > 0:
         regime = "SCALAR_PORT_OR_MISSED_SIMD_BOUND"
         if forbid_unsafe:
             prescriptions.insert(
@@ -257,13 +267,16 @@ def evaluate_cpu_cost(
                 f"Vectorize the scalar loop across {prof.simd_width_bits}-bit SIMD lanes (`chunks_exact` autovectorization or `{prof.simd_extensions[0]}` intrinsics) "
                 "and unroll 2-4 accumulators to saturate all vector pipes.",
             )
-    else:
+    elif static_prof.loop_max_simd_bits >= 128:
         regime = "SIMD_OR_MEMORY_BANDWIDTH_BOUND"
         prescriptions.insert(
             0,
-            f"Loop already uses {max(64, static_prof.max_simd_bits)}-bit wide operations (`est_ipc={est_ipc}`): focus on fusing multi-pass memory reads/writes "
+            f"IR natural loops contain operations up to {static_prof.loop_max_simd_bits} bits (not measured hot-loop attribution; `est_ipc={est_ipc}`): focus on fusing multi-pass memory reads/writes "
             f"to stay inside {prof.l1d_kb} KiB L1D, eliminating stack temporaries, and tuning tile size (`32B`/`64B`/`128B`).",
         )
+    else:
+        regime = "UNCLASSIFIED"
+        prescriptions.insert(0, "No supported loop regime identified; inspect the loop and workload before prescribing SIMD or bandwidth optimizations.")
 
     return CPUCostEstimate(
         cpu_id=prof.cpu_id,
@@ -380,7 +393,7 @@ def render_compact_turn2_digest(
     )
     lines.append(
         f"Static regime hypothesis: {est.primary_regime} | capacity hypothesis={est.cache_residency_tier} ({est.working_set_kb:.0f}KiB -> modeled ~{est.modeled_random_load_cycles:.0f}c/load) | "
-        f"loops={sprof.num_loops} (depth={sprof.max_loop_depth}), max_simd={sprof.max_simd_bits}b, "
+        f"loops={sprof.num_loops} (depth={sprof.max_loop_depth}), loop_max_simd={sprof.loop_max_simd_bits}b, function_max_simd={sprof.max_simd_bits}b, "
         f"vec_ld/st={sprof.loop_vec_loads}/{sprof.loop_vec_stores}, scalar_ld={sprof.loop_scalar_loads}, "
         f"swar_ctz={sprof.swar_ctz_xor_ops}, cond_br={sprof.loop_cond_branches}, bounds_panics={sprof.loop_bounds_check_edges} | {mca_s}"
     )
@@ -403,7 +416,7 @@ def _render_static_evidence(sprof: StaticCodeProfile) -> list[str]:
         f"flags={provenance.get('flags', [])}; source={provenance.get('entry', provenance.get('artifact', 'unknown'))}",
         "Evidence limitations: " + provenance.get("limitations", "Build provenance unavailable; production equivalence not established."),
         f"Static IR/ASM: bbs={sprof.num_basic_blocks}, loops={sprof.num_loops} (depth={sprof.max_loop_depth}), "
-        f"max_simd={sprof.max_simd_bits}b, asm_simd_insns={sprof.asm_simd_insns}/{sprof.asm_total_insns}, "
+        f"loop_max_simd={sprof.loop_max_simd_bits}b, function_max_simd={sprof.max_simd_bits}b, function_asm_simd_insns={sprof.asm_simd_insns}/{sprof.asm_total_insns}, "
         f"bounds_panics_in_loop={sprof.loop_bounds_check_edges}, sp_ops={sprof.asm_stack_spill_ops}, "
         f"load_chain={sprof.has_loop_carried_load_chain}, cursor_chain={sprof.has_loop_carried_cursor_chain}",
     ]
@@ -414,7 +427,7 @@ def _render_static_evidence(sprof: StaticCodeProfile) -> list[str]:
             f"Heuristic-region llvm-mca: requested={sprof.mca.mcpu}, effective={sprof.mca.effective_mcpu}, "
             f"triple={sprof.mca.mtriple}, cycles/iter={sprof.mca.mca_cycles_per_iter:.2f}, "
             f"port_rthroughput={sprof.mca.mca_block_rthroughput:.2f}, "
-            f"dep_stall_ratio={sprof.mca.dependency_stall_ratio:.2f}x; {sprof.mca.selection_method}"
+            f"dep_stall_ratio={sprof.mca.dependency_stall_ratio:.2f}x; selection={sprof.mca.selection_method}; not measured hotness"
         )
         if sprof.mca.loop_asm_preview:
             lines.append("  Heuristic ASM Preview (not measured hotness): " + " ; ".join(sprof.mca.loop_asm_preview[:8]))
@@ -475,7 +488,7 @@ def render_synthesis_dossier(
         f"({'caller supplied' if working_set_kb is not None else 'static table footprints' if chunk and chunk.table_footprints else 'default assumption'}); not measured cache residency.",
     ]
     if chunk_error:
-        lines.append(f"Source extraction unavailable [{cpus[0].cpu_id}]: {chunk_error}; no raw-source fallback.")
+        lines.append(f"Source extraction unavailable [{cpus[0].cpu_id}]: {chunk_error}; requested-symbol synthetic codegen only, without extracted source invariants.")
     if chunk and chunk.preprocessing_provenance:
         lines.append(f"Initial source/working-set context: {cpus[0].cpu_id}; C definitions are re-extracted independently for every target.")
     if amdahl_entry:
@@ -515,7 +528,7 @@ def render_synthesis_dossier(
                 raise
             except (ValueError, OSError) as exc:
                 target_chunk = None
-                lines.append(f"Source extraction unavailable [{ch.cpu_id}]: {exc}; no raw-source fallback.")
+                lines.append(f"Source extraction unavailable [{ch.cpu_id}]: {exc}; requested-symbol synthetic codegen only, without extracted source invariants; working-set assumption remains {ws_kb:.1f} KiB.")
         analysis_file = Path(target_chunk.preprocessing_provenance.get("entry", target_chunk.file_path)) if target_chunk else target_file
         analysis_fn = target_chunk.target_function if target_chunk else effective_fn
         sprof = analyze_source_function(analysis_file, analysis_fn, cpu=ch, **context_kwargs)

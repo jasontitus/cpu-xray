@@ -284,7 +284,7 @@ def parse_instruction_trace(trace_path, binary_path, *, warmup_seconds=0.0, samp
         return parse_instruction_tables(_export(trace_path, "time-sample"), _export(trace_path, "time-profile"),
                                         binary_path, warmup_seconds=warmup_seconds,
                                         sample_seconds=sample_seconds, top_k=top_k, debug_file=debug_file)
-    except (OSError, RuntimeError, subprocess.SubprocessError, ET.ParseError) as exc:
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, ET.ParseError) as exc:
         return _unavailable(f"INSTRUCTION_TRACE_UNAVAILABLE: {exc}")
 
 

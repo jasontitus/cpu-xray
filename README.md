@@ -6,7 +6,7 @@ Inspired by [`metal-xray`](https://github.com/jasontitus/metal-xray), `cpu-xray`
 
 - **[Architecture & Live `lz4r` Walkthrough](docs/ARCHITECTURE_AND_LZ4R_WALKTHROUGH.md)** — How the outer-to-inner funnel works and live measurements on `lz4r`.
 - **[LLM Harness Integration Guide](docs/LLM_HARNESS_GUIDE.md)** — End-to-end Python loop (`discover` -> `extract-chunk` -> `turn1` -> `diff-test`/`abba` -> `turn2`) and telemetry reference.
-- **[Live `lz4r` Telemetry Receipt](docs/receipts/lz4r_xray_live_receipt.json)** — Machine-readable hardware counters, memory-latency ladder, and static/MCA profiles.
+- **[Historical `lz4r` Telemetry Receipt](docs/receipts/lz4r_xray_live_receipt.json)** — Original hardware counters, memory-latency ladder, and static/MCA profiles. Field names and modeling conclusions reflect the capture version, not current output; the receipt is not rewritten after classifier changes.
 
 ---
 
@@ -26,20 +26,22 @@ Unlike GPU kernels (which are already isolated `kernel void` shaders with explic
 - **`ir_asm_analyzer.py` — Compiler IR, Vectorization Remarks & `llvm-mca` Simulator:**
   - Compiles Rust crates/files (`rustc -C opt-level=3 -C remark=loop-vectorize --emit=llvm-ir,asm`) or C/C++ (`clang -O3 -Rpass=loop-vectorize -Rpass-missed=loop-vectorize`), or disassembles symbols from existing Mach-O/ELF binaries.
   - Dossier codegen is synthetic and reports compiler/target provenance; it is not automatically the workload's release/LTO binary. Unknown symbols and unsupported targets are unavailable evidence, not zero-cost winners.
+  - Rust cross-ISA analysis uses an explicit target triple and compiler-reported source dependencies. Install the requested Rust target libraries first; absent libraries remain unavailable rather than silently producing host code. Persistent caching is disabled when dependency search paths leave external crate binaries untracked.
   - Computes **exact CFG Dominators (`Dom(u)`)** for natural-loop detection, classifies SIMD (`128b NEON`, `256b AVX2`, `512b AVX-512`) vs. `64b` SWAR (`xor` + `ctz`) vs. scalar instructions, counts `panic_bounds_check` edges inside loops, detects `phi -> gep -> load -> phi` loop-carried pointer/cursor chains, and simulates extracted inner-loop assembly in **`llvm-mca -bottleneck-analysis`** (`dependency_stall_ratio = cycles_per_iter / block_rthroughput`).
+  - `max_simd_bits` describes the whole function; `loop_max_simd_bits` describes only IR natural loops. Prologue vectors do not establish loop vectorization. MCA reports the selected region: `cfg_cycle`, `cfg_cycle_with_calls`, `straight_line_function`, `loop_cluster_fallback`, or `straight_line_fallback`. Only call-free CFG cycles qualify as loop-cost evidence; complete straight-line functions qualify only as nonloop block costs. Fallbacks and cycles with removed calls remain diagnostic.
 - **`cost_model.py` — 5-Regime CPU Physics & Two-Phase LLM Prompting:**
   - Models working-set capacity tiers (`L1D_RESIDENT`, `L2_RESIDENT`, `L3_OR_SLC_RESIDENT`, `DRAM_SPILL`) and proposes five bottleneck hypotheses. Cache latencies and branch probabilities are assumptions, not observed miss rates.
   - Emits **Turn-1 Guardrails** (~115 tokens), **Turn-2 Surgical Forensics** (~230 tokens), and **Full Multi-CPU Dossiers**.
 - **`cpu_profiles.py` — Multi-ISA Microarchitectural Database & Idiom Sheets:**
-  - Built-in profiles for `m1`, `m1_ultra`, `m2_max`, `m4_pro`, `m5_max`, `intel_kabylake` (`i7-8809G`), `amd_zen4`, `amd_zen5`, and `neoverse_v2`, plus Safe-Rust (`#![forbid(unsafe_code)]`) vs. `core::arch` / `<arm_neon.h>` / `<immintrin.h>` idiom sheets.
+  - Built-in profiles for `m1`, `m1_ultra`, `m2_max`, `m4_pro`, `m5_max`, `intel_kabylake` (`i7-8809G`), `amd_zen4` (7700X), `amd_zen5` (9700X), `neoverse_v2` (Grace), and `graviton4`, plus Safe-Rust (`#![forbid(unsafe_code)]`) vs. `core::arch` / `<arm_neon.h>` / `<immintrin.h>` idiom sheets.
 - **`native/cpu_runner.c` & `profiler.py` — Native C PMU Counter & Memory-Hierarchy Runner:**
   - Uses `waitid(P_PID, pid, &inf, WEXITED | WNOWAIT)` + `proc_pid_rusage(pid, RUSAGE_INFO_V6)` on macOS to capture exact child hardware `cycles`, `instructions`, `IPC`, `pcore_cycle_share` (detecting E-core migration), and `energy_mj` with zero root privileges.
   - Runs a prefetcher-defeating **Sattolo single-cycle pointer-chase ladder** (`16 KiB` -> `96 MiB`) measuring both `ns/load` and hardware `cycles/load`, an `MLP=1` vs. `MLP=8` parallel-chain MSHR probe, streaming read GB/s, and palindromic **ABBA** comparisons.
 - **`diff_tester.py` — Canary-Guarded 7-Regime Differential Micro-Fuzzer:**
-  - Verifies candidate Rust or C functions against a baseline on `empty_0b`, `tiny_1b`, `subvec_15b`, `aligned_64b`, `odd_prime_79b`, `rle_overlap_257b`, and `mixed_text_and_noise_521b` with `0xDE`/`0xEF` pre/post guard canaries and `0xA5` poison output buffers (`<250 ms`), pinpointing `CANARY_OOB_OVERWRITE`, `EMPTY_OR_SUB_VECTOR_BUG`, `ODD_TAIL_MASK_BUG`, and `OVERLAP_RLE_CORRUPTION`.
+  - Verifies candidate Rust or C functions against a baseline on `empty_0b`, `tiny_1b`, `subvec_15b`, `aligned_64b`, `odd_prime_79b`, `rle_overlap_257b`, and `mixed_text_and_noise_521b` with pre/post guard canaries and poison output buffers. Compiler and execution time depends on the host. Baseline failures are reported separately from candidate failures.
 - **`autotuner.py` & `benchmarks/run_llm_optimize.py` — Headless LLM Output Parser, Crate Splicer & Specialization Sweeper:**
   - Emits Turn-1 optimization prompts (`cpu-xray prompt`) instructing an LLM to return a `rust`/`c` replacement block + a ```` ```tuning [...] ``` ```` JSON array of compile-time `const`/`#define` tuples.
-  - Parses LLM replies (`<think>`-tolerant), statically compile-gates & ranks all specializations across target CPUs via `rustc`/`clang` + `llvm-mca`, runs canary parity or full-crate `--test-cmd` + palindromic ABBA (`cpu-xray autotune`), and generates Turn-2 surgical feedback.
+  - Parses LLM replies (`<think>`-tolerant), evaluates specializations in isolated workspace copies, and uses project build/test commands when provided. Synthetic target costs are provisional diagnostics, not substitutes for production builds. Only verified acceptance produces winner code; rejected candidates remain diagnostics. Application atomically replaces the source only if its expected contents still match.
 - **`skills/cpu-xray/SKILL.md` — Installable Coding-Agent Skill:**
   - Plug-and-play agent runbook + [5-Regime Playbook](skills/cpu-xray/references/REGIME_PLAYBOOK.md) + zero-install `./scripts/cpu-xray` wrapper for Antigravity, Claude Code, and Codex (`ln -sfn $(pwd)/skills/cpu-xray ~/.agents/skills/cpu-xray`).
 
@@ -49,13 +51,23 @@ Unlike GPU kernels (which are already isolated `kernel void` shaders with explic
 
 Requires macOS or Linux with Clang (`/usr/bin/clang`) and Python 3.9+. Optional `rustc` (for Rust crate/file compilation) and Homebrew `llvm` (`/opt/homebrew/opt/llvm/bin/llvm-mca` for inner-loop port/dependency simulation). Zero external Python dependencies.
 
+| Capability | macOS | Linux |
+|---|---|---|
+| Static Rust/C/C++ analysis, compiler diagnostics, differential parity | Supported with the required compiler/target libraries | Supported with the required compiler/target libraries |
+| ABBA wall timing; memory-ladder ns/load, MLP, streaming bandwidth | Supported | Supported |
+| Child PMU cycles/instructions and P-core residency | Available when the OS/hardware supplies them | Unavailable in the current backend |
+| Verified optimization acceptance / `--apply-winner` | Requires valid PMU/residency evidence and all acceptance gates | Cannot pass the PMU/residency acceptance gate |
+| Live stack sampling / exact-PC Time Profiler capture | Requires macOS sampling tools / Xcode | Unavailable in the current backend |
+
+Energy and unavailable memory-probe cycle latencies are nullable: unavailable telemetry is not a measured zero. Wall-time memory latency remains usable without PMU cycles. A CPU profile is a static model, not a promise that the host exposes counters. Unknown CPU names are errors; use a listed ID or explicit alias.
+
 ```bash
 pip install -e .
 
 # Optional: install the global coding-agent skill (works across any repo without pip install)
 ln -sfn "$(pwd)/skills/cpu-xray" ~/.agents/skills/cpu-xray
 
-# Run the self-contained unit + live integration test suite (<4s)
+# Run the unit + compiler/live integration tests (runtime depends on host/tools)
 PYTHONPATH=src python3 -m unittest discover -s tests -p "test_*.py" -v
 ```
 
@@ -140,6 +152,35 @@ file. Applying candidates requires a separately verified original function span.
 Ordinary conditional definitions remain editable; macro-generated or ambiguous
 definitions are rejected rather than overwriting unrelated source.
 
+### Verification and safe candidate application
+
+`diff-test`, `c-harness`, and standalone autotuning accept `--output-capacity BYTES`.
+Without it, verification and timing use the heuristic `2*input_length+4096`;
+this is not a universal expansion bound. Supply the API's documented bound for
+your largest input. Invalid baseline lengths, guards, or execution stop the
+comparison without blaming the candidate. C and Rust use the same seven input
+distributions. Exact-returned-capacity probes run only when the baseline supports
+that contract; unavailable probes are reported separately from full-capacity
+functional parity. Canary testing is not a general memory-safety proof.
+
+Project autotuning evaluates temporary workspace copies rather than writing
+candidates into the original source tree. Freeze the baseline executable outside
+the candidate build tree. `--apply-winner` requires verified acceptance and checks
+the evaluated source and dependency snapshots before an atomic replacement, preserving mode and unrelated line endings. Candidate timing requires a newly built executable, not a stale artifact surviving a no-op build.
+Recognized generated objects and cached CMake build directories are not copied.
+CMake build commands must configure a clean build; in-source CMake caches are rejected.
+Rust extraction rejects ambiguous names; select `file:line` to disambiguate.
+Explicit wrapper targets remain wrappers rather than being redirected to guessed callees.
+The final check is not an OS compare-and-swap against arbitrary concurrent writers;
+avoid simultaneous edits during application. Build/test commands execute with your
+permissions: workspace copying is not a security sandbox.
+
+Expected CLI input/environment errors return status 2 with a concise error.
+Unavailable `analyze` codegen retains its JSON evidence but also returns 2.
+Requested host/probe failures and failed benchmark execution also return 2, retaining JSON diagnostics; a successful but noisy or wall-only measurement is distinct from an execution failure.
+Discovery's `--include-system` applies only to default live stack sampling;
+`--table` applies only to aggregate saved-trace import.
+
 ### Sampled PCs → release instructions → inline source
 
 On macOS, use Xcode's `xcrun xctrace` Time Profiler plus LLVM `llvm-symbolizer` and `llvm-objdump`. Build with full optimized DWARF (for example C/C++ `-O3 -g`, or Rust release `debug = 2` without stripping), then preserve the exact release binary and matching dSYM/debug-map object files before cleaning or rebuilding. Generate a dSYM while those objects remain available. Do not substitute a synthetic dossier build or rebuilt binary: discarded or never-emitted debug information cannot be reconstructed from assembly.
@@ -178,6 +219,14 @@ Sampling identifies where execution was observed, **not causal cache-miss, branc
 
 ## Built-In CPU Microarchitectural Profiles
 
+These are **model parameters**, not measured host specifications. Profile JSON
+separates sourced SKU facts from assumptions (including widths, latencies, MSHRs,
+and unverified Apple SLC capacities). `amd_zen4` represents Ryzen 7 7700X
+(8 cores, 5.4 GHz boost), not 7950X; `amd_zen5` represents Ryzen 7 9700X
+(8 cores, 5.5 GHz boost). Grace and Graviton4 have separate platform profiles.
+M5 Max uses `apple-m5` compiler identity and 18 performance-class cores
+(6 super + 12 performance), not an M4 identity or invented efficiency cores.
+
 | Profile ID | Aliases | ISA | Width / SIMD | Cache Hierarchy (`L1D` / `L2` / `L3 or SLC`) | MSHRs |
 |---|---|---|---|---|---:|
 | `m1` | `m1_mini`, `192.168.70.62` | `aarch64` | 8-wide, `4x 128b` NEON | `128 KiB` / `12 MiB` / `8 MiB` SLC | 28 |
@@ -188,14 +237,18 @@ Sampling identifies where execution was observed, **not causal cache-miss, branc
 | `intel_kabylake` | `x86`, `nuc8i7hvk`, `skylake` | `x86_64` | 4-wide, `256b` AVX2+BMI2 | `32 KiB` / `256 KiB` / `8 MiB` L3 | 10 |
 | `amd_zen4` | `zen4` | `x86_64` | 6-wide, `512b` AVX-512+VBMI2 | `32 KiB` / `1 MiB` / `32 MiB` L3 | 32 |
 | `amd_zen5` | `zen5` | `x86_64` | 8-wide, `512b` AVX-512+VBMI2 | `48 KiB` / `1 MiB` / `32 MiB` L3 | 44 |
-| `neoverse_v2` | `graviton4`, `grace` | `aarch64` | 8-wide, `4x 128b` NEON+SVE2 | `64 KiB` / `1 MiB` / `32 MiB` SLC | 24 |
+| `neoverse_v2` | `grace` | `aarch64` | 8-wide, `4x 128b` NEON+SVE2 | `64 KiB` / `1 MiB` / `114 MiB` L3 | 24 |
+| `graviton4` | — | `aarch64` | 8-wide, `4x 128b` NEON+SVE2 | `64 KiB` / `2 MiB` / `32 MiB` modeled SLC | 24 |
 
 ---
 
-## Empirical Validation Highlights (`Apple M2 Max` & `lz4r`)
+## Historical Validation Highlights (`Apple M2 Max` & `lz4r`)
 
-- **Live M2 Max Memory-Latency Ladder (`cpu-xray host-status --mem-probe`):** Measured exact pointer-chase cliffs at **`128 KiB` L1D (`6.01 cycles` / `1.72 ns`)** -> **`16 MiB` L2 (`21.5 cycles` / `6.14 ns`, `3.58x` cliff)** -> **`48 MiB` SLC (`58.9–102.2 cycles`)** -> **DRAM (`298.1 cycles` / `87.4 ns`)**, a **`6.88x` speedup** from 8-lane MSHR parallelism at `32 MiB`, and **`65.7 GB/s`** single-core streaming read bandwidth.
-- **Zero-Hint Regime Separation on `lz4r`:**
+These observations and classifier outputs belong to the linked historical receipt.
+They have not been regenerated with the current loop-scoped classifier.
+
+- **M2 Max Memory-Latency Ladder (`cpu-xray host-status --mem-probe`):** Reported **`6.01 cycles` / `1.72 ns`** at the modeled `128 KiB` L1D boundary, **`21.5 cycles` / `6.14 ns`** near `16 MiB`, and **`58.9–102.2 cycles`** in the modeled SLC region, then **`298.1 cycles` / `87.4 ns`** at larger working sets. These timings do not independently establish an exact SLC capacity. The receipt also reports **`6.88x`** latency hiding from 8-lane parallelism at `32 MiB` and **`65.7 GB/s`** streaming read bandwidth.
+- **Historical Static Regime Hypotheses on `lz4r`:**
   - `hc::compress_hc` (`HcTables = 1,152 KiB`) -> **`CACHE_OR_DRAM_LATENCY_BOUND`** (`L2_RESIDENT` `~15c`/miss on M2 Max vs. **`L3_OR_SLC_RESIDENT` `~42c`/miss** spilling Intel Kaby Lake's `256 KiB` L2).
   - `block::decode_mapped_input` (unwrapped to `block::decode_core`) -> **`SERIAL_DEPENDENCY_LATENCY_BOUND`** on M2 Max (`SERIAL_CURSOR_DEPENDENCY_CHAIN`, `llvm-mca` `dep_stall = 1.66x`, live PMU `IPC = 4.794`) vs. **`CACHE_OR_DRAM_LATENCY_BOUND`** on Intel Kaby Lake (`32 KiB` L1D pressure).
   - `simd::interleave8` -> **`SIMD_OR_MEMORY_BANDWIDTH_BOUND`** (`24` NEON vector instructions, `0` loop bounds-check panics, `dep_stall = 1.07x`).

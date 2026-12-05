@@ -1440,7 +1440,6 @@ class ExtractedChunk:
     forbid_unsafe: bool
     no_std: bool
     msrv: str | None
-    outer_entry_symbol: str | None = None
     table_footprints: dict[str, int] = field(default_factory=dict)
     referenced_consts: list[str] = field(default_factory=list)
     referenced_structs: list[str] = field(default_factory=list)
@@ -1548,10 +1547,19 @@ def extract_optimization_chunk(
         f_part, l_part = target.rsplit(":", 1)
         if l_part.isdigit():
             ln = int(l_part)
-            for fn in fns:
-                if fn.file_path.endswith(f_part) and fn.start_line <= ln <= fn.end_line:
-                    chosen = fn
-                    break
+            if Path(f_part).is_absolute():
+                f_part = str(Path(f_part).resolve())
+            location_matches = [
+                fn for fn in fns
+                if (fn.file_path == f_part or fn.file_path.endswith("/" + f_part))
+                and fn.start_line <= ln <= fn.end_line
+            ]
+            if len(location_matches) > 1:
+                raise (CPreprocessingError if is_c else ValueError)(
+                    f"Ambiguous source location `{target}`; use an absolute path"
+                )
+            if location_matches:
+                chosen = location_matches[0]
 
     if chosen is None:
         mod_hint = ""
@@ -1567,39 +1575,18 @@ def extract_optimization_chunk(
             mod_cands = [fn for fn in candidates if Path(fn.file_path).stem == mod_hint]
             if mod_cands:
                 candidates = mod_cands
-        if is_c and len(candidates) > 1:
-            raise CPreprocessingError(f"Ambiguous active C/C++ definition for `{target}`")
+        if len(candidates) > 1:
+            raise (CPreprocessingError if is_c else ValueError)(
+                f"Ambiguous {'active C/C++' if is_c else 'Rust'} definition for `{target}`; use file:line"
+            )
         if candidates:
-            # Prefer largest / highest static_score implementation over tiny 1-line wrapper
-            candidates.sort(key=lambda x: (x.static_score, x.end_line - x.start_line), reverse=True)
             chosen = candidates[0]
 
     if chosen is None:
         raise (CPreprocessingError if is_c else ValueError)(f"Target function `{target}` not found under {root}")
 
-    # Unwrap thin 0-loop dispatcher/monomorphization wrappers (e.g. `decode_mapped_input` -> `decode` -> `decode_core`)
-    outer_entry_sym: str | None = None
-    cur_fn = chosen
-    for _hop in range(0 if is_c else 2):
-        has_loop = bool(re.search(r"\b(for|while|loop)\b", cur_fn.source))
-        line_span = cur_fn.end_line - cur_fn.start_line + 1
-        if has_loop or line_span > 40:
-            break
-        direct_calls = set(re.findall(r"\b([A-Za-z_]\w*)\s*(?:::<[^>]*>)?\s*\(", cur_fn.source)) - _RUST_KEYWORDS - _C_CONTROL_KEYWORDS - {cur_fn.name}
-        callees = [it for it in fns if it.name in direct_calls]
-        if not callees:
-            break
-        callees.sort(key=lambda x: (x.static_score, x.end_line - x.start_line), reverse=True)
-        best_callee = callees[0]
-        if best_callee.static_score <= cur_fn.static_score and (best_callee.end_line - best_callee.start_line) <= line_span:
-            break
-        if outer_entry_sym is None:
-            outer_entry_sym = cur_fn.name
-        # If intermediate wrapper has `#[inline(never)]` (like `fn decode` inside `decode_mapped_input`), prefer it as IR/ASM symbol!
-        if "#[inline(never)]" in cur_fn.source:
-            outer_entry_sym = cur_fn.name
-        cur_fn = best_callee
-    chosen = cur_fn
+    # A textual call graph cannot prove module/method identity. Keep the requested
+    # definition rather than silently retargeting a wrapper to a guessed callee.
     if is_c:
         span = original_span(chosen)
         preprocessing_provenance["spliceable"] = span is not None
@@ -1728,7 +1715,6 @@ def extract_optimization_chunk(
         forbid_unsafe=forbid_unsafe,
         no_std=no_std,
         msrv=msrv,
-        outer_entry_symbol=outer_entry_sym,
         table_footprints=table_footprints,
         referenced_consts=ref_consts,
         referenced_structs=ref_structs,

@@ -23,6 +23,7 @@ Verify `quiet_for_timing: true` and inspect actual L1D -> L2 -> SLC/L3 -> DRAM p
 ```
 Do not run acceptance timings while heavy builds, tests, or background jobs inflate `loadavg_1m`.
 The probe measures the current host; the static cost model does not ingest these measurements automatically.
+The current PMU/residency backend and live sampling require macOS. Linux supports static analysis, parity, wall-time ABBA and wall-time memory probes, but cannot pass the hardware-counter acceptance gate. Unknown CPU names must not silently become the local host.
 
 ### Step 2: Outer Layer — Discover Amdahl Hotspots (Match the Real Workload!)
 **CRITICAL:** A profile is only as truthful as the workload command you hand it (e.g. `lz4 -b1` runs multithreaded frame compression, NOT `LZ4_compress_HC(..., 1)`).
@@ -81,6 +82,7 @@ Edit the target function (or expose 1–3 compile-time `const` / `#ifndef` tunin
 ./scripts/cpu-xray dossier --phase turn2 --source <edited_file> --function <target_fn> --cpus local
 ```
 Treat the dossier as **synthetic codegen evidence**, not proof about the release binary: its standalone compiler invocation can differ from Cargo/LTO/features. Inspect the matching release artifact's instructions before claiming an actual codegen change. Confirm target/symbol identity and reported compiler/MCA provenance. Heuristic loop selection is not sampled hot-loop attribution. A decrease in synthetic bounds checks or spills suggests an experiment; it does not establish a speedup.
+Use `loop_max_simd_bits`, not function-wide `max_simd_bits`, when judging loop vectorization. MCA `selection_method` must be `cfg_cycle` before its result is treated as loop-cost evidence; cluster/straight-line fallbacks are diagnostic only.
 
 ### Step 5: Correctness, Canary Micro-Fuzzing & Const Sweeping
 1. Run the project's tests covering the changed code, its callers, and named edge cases after the final edit. Use the full native suite only when no narrower checks cover the change.
@@ -88,6 +90,7 @@ Treat the dossier as **synthetic codegen evidence**, not proof about the release
    ```bash
    ./scripts/cpu-xray diff-test --baseline <ref.rs> --candidate <cand.rs> --function <fn> --abi byte_transform
    ```
+   Supply `--output-capacity BYTES` when the API requires more than the default `2*input_length+4096` heuristic. Inspect baseline errors and exact-capacity availability; parity plus canaries does not prove general memory safety.
 3. To sweep multiple `const` / `#ifndef` specializations automatically from a response file (`rust`/`c` block + `tuning` JSON array):
    ```bash
    ./scripts/cpu-xray autotune <src_dir> --function <fn> --response <candidate.md> \
@@ -96,6 +99,7 @@ Treat the dossier as **synthetic codegen evidence**, not proof about the release
      --base-bench "/tmp/xray_frozen_baseline <args>" \
      --cand-bench "<release_bench_binary> <args>" --fixed-work --rounds 3
    ```
+   Project evaluation runs in isolated workspace copies. Final application checks the original source snapshot and replaces it atomically only after acceptance. Keep the frozen baseline outside candidate build outputs; build commands are trusted code, not sandboxed.
 
 ### Step 6: Palindromic ABBA Hardware-Counter Acceptance Gate
 Rebuild the release binary (never overlapping compilation with timing) and compare against `/tmp/xray_frozen_baseline`:

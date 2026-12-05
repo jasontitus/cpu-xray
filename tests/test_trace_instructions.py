@@ -197,6 +197,22 @@ class TestInstructionTrace(unittest.TestCase):
                 NativeCaller(unavailable_reason="Physical caller image metadata is incomplete"): 1}},
         )
 
+    def test_malformed_numeric_trace_fields_reject_import_without_partial_heat(self):
+        raw, profile = fixture([{'time': 0, 'pc': 0x104000080}, {'time': 1, 'pc': 0x104000084}])
+        cases = [
+            (raw.replace('<sample-time>1</sample-time>', '<sample-time>bad</sample-time>'), profile),
+            (raw, profile.replace('<sample-time>1</sample-time>', '<sample-time>bad</sample-time>')),
+            (raw.replace(f'<text-address>{0x104000084}</text-address>', '<text-address>bad</text-address>'), profile),
+        ]
+        for bad_raw, bad_profile in cases:
+            with self.subTest(raw=bad_raw), \
+                 patch('cpu_xray.trace_instructions._export', side_effect=[bad_raw, bad_profile]), \
+                 patch('cpu_xray.trace_instructions.read_artifact_identity', return_value=(UUID, 0x100000000)):
+                report = parse_xctrace_bundle('/saved.trace', binary_path='/release/bench')
+            self.assertEqual(report.total_weight, 0)
+            self.assertIsNone(report.sampled_code)
+            self.assertIn('INSTRUCTION_TRACE_UNAVAILABLE', report.warnings[0])
+
     def test_debug_selection_cannot_be_silently_ignored_by_stack_import(self):
         with self.assertRaisesRegex(ValueError, 'debug_file requires binary_path'):
             parse_xctrace_bundle('/saved.trace', debug_file='/symbols/bench.dSYM')

@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from pathlib import Path
 import shlex
+import subprocess
 import sys
 from typing import Any
 
@@ -16,7 +18,6 @@ from .autotuner import (
     splice_candidate_into_file_text,
 )
 from .c_harness import run_c_api_harness
-from .c_context import CPreprocessingError
 from .cost_model import (
     evaluate_cpu_cost,
     render_compact_turn2_digest,
@@ -34,17 +35,29 @@ from .hotspot import (
 from .trace_instructions import discover_hot_instructions_live
 from .ir_asm_analyzer import analyze_source_function
 from .profiler import accepts_optimization, query_host_status, run_abba_comparison, run_memory_hierarchy_probe
+from .source_edit import apply_source_replacement
 
 
 def cmd_host_status(args: argparse.Namespace) -> int:
+    try:
+        detected_profile = resolve_cpu_profile("local").to_dict()
+        profile_warning = None
+    except ValueError as error:
+        detected_profile = None
+        profile_warning = str(error)
     report: dict[str, Any] = {
-        "detected_profile": resolve_cpu_profile("local").to_dict(),
+        "detected_profile": detected_profile,
         "live_host": query_host_status(),
     }
+    if profile_warning:
+        report["profile_warning"] = profile_warning
     if args.mem_probe:
         report["memory_hierarchy_probe"] = run_memory_hierarchy_probe(max_kb=args.max_kb)
     print(json.dumps(report, indent=2))
-    return 0
+    failed = report["live_host"].get("ok") is False
+    if args.mem_probe:
+        failed = failed or report["memory_hierarchy_probe"].get("ok") is False
+    return 2 if failed else 0
 
 
 def cmd_discover(args: argparse.Namespace) -> int:
@@ -68,6 +81,10 @@ def cmd_discover(args: argparse.Namespace) -> int:
         error = "--debug-file requires --instructions."
     if args.trace_output and not (args.instructions and cmd_argv and not args.trace):
         error = "--trace-output requires --instructions with a live command."
+    if args.include_system and (args.instructions or args.trace or args.source_dir or not cmd_argv):
+        error = "--include-system is only supported by default live stack sampling."
+    if args.table is not None and (not args.trace or args.instructions):
+        error = "--table is only supported by aggregate --trace import."
     if error:
         print(f"Error: {error}", file=sys.stderr)
         return 2
@@ -75,13 +92,13 @@ def cmd_discover(args: argparse.Namespace) -> int:
     if args.trace:
         if args.instructions:
             rep = parse_xctrace_bundle(
-                args.trace, table=args.table, top_k=args.top,
+                args.trace, table="auto", top_k=args.top,
                 binary_path=args.binary, warmup_seconds=args.warmup_seconds,
                 sample_seconds=args.seconds,
                 debug_file=args.debug_file,
             )
         else:
-            rep = parse_xctrace_bundle(args.trace, table=args.table, top_k=args.top)
+            rep = parse_xctrace_bundle(args.trace, table=args.table or "auto", top_k=args.top)
     elif cmd_argv and args.instructions:
         rep = discover_hot_instructions_live(
             cmd_argv,
@@ -255,17 +272,12 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     ws_kb = args.working_set_kb
     forbid_unsafe = False
     target_file = src
-    try:
-        chunk_root = src.parent if src.is_file() and src.suffix == ".rs" else src
-        chunk = extract_optimization_chunk(chunk_root, args.function, cpu=args.cpu, **_c_build_options(args))
-        target_file = Path(chunk.preprocessing_provenance.get("entry", chunk.file_path))
-        forbid_unsafe = chunk.forbid_unsafe
-        if ws_kb is None and chunk.table_footprints:
-            ws_kb = sum(chunk.table_footprints.values()) / 1024.0
-    except CPreprocessingError:
-        raise
-    except Exception:
-        pass
+    chunk_root = src.parent if src.is_file() and src.suffix == ".rs" else src
+    chunk = extract_optimization_chunk(chunk_root, args.function, cpu=args.cpu, **_c_build_options(args))
+    target_file = Path(chunk.preprocessing_provenance.get("entry", chunk.file_path))
+    forbid_unsafe = chunk.forbid_unsafe
+    if ws_kb is None and chunk.table_footprints:
+        ws_kb = sum(chunk.table_footprints.values()) / 1024.0
 
     sprof = analyze_source_function(target_file, args.function, cpu=cpu, **_c_build_options(args))
     est = evaluate_cpu_cost(
@@ -276,7 +288,7 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         family=args.family,
     )
     print(json.dumps(est.to_dict(), indent=2))
-    return 0
+    return 0 if sprof.available and est.est_cycles_per_iter is not None else 2
 
 
 def cmd_dossier(args: argparse.Namespace) -> int:
@@ -286,18 +298,13 @@ def cmd_dossier(args: argparse.Namespace) -> int:
         ws_kb = args.working_set_kb
         lang = args.lang
         if args.source and args.function:
-            try:
-                src = Path(args.source).resolve()
-                chunk_root = src.parent if src.is_file() and src.suffix == ".rs" else src
-                ch = extract_optimization_chunk(chunk_root, args.function, cpu=cpus[0], **_c_build_options(args))
-                forbid = forbid or ch.forbid_unsafe
-                lang = ch.language
-                if ws_kb is None and ch.table_footprints:
-                    ws_kb = sum(ch.table_footprints.values()) / 1024.0
-            except CPreprocessingError:
-                raise
-            except Exception:
-                pass
+            src = Path(args.source).resolve()
+            chunk_root = src.parent if src.is_file() and src.suffix == ".rs" else src
+            ch = extract_optimization_chunk(chunk_root, args.function, cpu=cpus[0], **_c_build_options(args))
+            forbid = forbid or ch.forbid_unsafe
+            lang = ch.language
+            if ws_kb is None and ch.table_footprints:
+                ws_kb = sum(ch.table_footprints.values()) / 1024.0
         print(
             render_turn1_guardrails(
                 cpus[0],
@@ -318,17 +325,12 @@ def cmd_dossier(args: argparse.Namespace) -> int:
         target_file = src
         forbid = args.forbid_unsafe
         ws_kb = args.working_set_kb
-        try:
-            chunk_root = src.parent if src.is_file() and src.suffix == ".rs" else src
-            ch = extract_optimization_chunk(chunk_root, args.function, cpu=cpus[0], **_c_build_options(args))
-            target_file = Path(ch.preprocessing_provenance.get("entry", ch.file_path))
-            forbid = forbid or ch.forbid_unsafe
-            if ws_kb is None and ch.table_footprints:
-                ws_kb = sum(ch.table_footprints.values()) / 1024.0
-        except CPreprocessingError:
-            raise
-        except Exception:
-            pass
+        chunk_root = src.parent if src.is_file() and src.suffix == ".rs" else src
+        ch = extract_optimization_chunk(chunk_root, args.function, cpu=cpus[0], **_c_build_options(args))
+        target_file = Path(ch.preprocessing_provenance.get("entry", ch.file_path))
+        forbid = forbid or ch.forbid_unsafe
+        if ws_kb is None and ch.table_footprints:
+            ws_kb = sum(ch.table_footprints.values()) / 1024.0
         print(
             render_compact_turn2_digest(
                 target_file,
@@ -364,14 +366,17 @@ def cmd_diff_test(args: argparse.Namespace) -> int:
         abi=args.abi,
         run_abba_on_pass=not args.no_abba,
         abba_rounds=args.rounds,
+        output_capacity=args.output_capacity,
     )
     print(json.dumps(verdict.to_dict(), indent=2))
-    return 0 if verdict.parity_passed else 2
+    return 0 if verdict.ok and verdict.parity_passed else 2
 
 
 def cmd_abba(args: argparse.Namespace) -> int:
     base_argv = shlex.split(args.base)
     cand_argv = shlex.split(args.cand)
+    if not base_argv or not cand_argv:
+        raise ValueError("--base and --cand must each contain an executable command")
     res = run_abba_comparison(
         base_argv,
         cand_argv,
@@ -402,6 +407,14 @@ def cmd_prompt(args: argparse.Namespace) -> int:
 def cmd_autotune(args: argparse.Namespace) -> int:
     raw_resp = sys.stdin.read() if args.response == "-" else Path(args.response).read_text(encoding="utf-8")
     cpus = [c.strip() for c in args.cpus.split(",") if c.strip()]
+    apply_chunk = None
+    original = None
+    if args.apply_winner:
+        src = Path(args.source).resolve()
+        chunk_root = src.parent if src.is_file() and src.suffix == ".rs" else src
+        apply_chunk = extract_optimization_chunk(chunk_root, args.function, cpu=cpus[0])
+        require_spliceable_chunk(apply_chunk)
+        original = Path(apply_chunk.file_path).read_bytes()
     report = evaluate_and_sweep_llm_response(
         raw_resp,
         source_path=args.source,
@@ -418,21 +431,21 @@ def cmd_autotune(args: argparse.Namespace) -> int:
         candidate_bench_cmd=args.cand_bench or None,
         abba_rounds=args.rounds,
         fixed_work=args.fixed_work,
+        output_capacity=args.output_capacity,
+        expected_source=(Path(apply_chunk.file_path).resolve(), original) if apply_chunk else None,
     )
 
     applied_to: str | None = None
     accepted = accepts_optimization(report.abba_result, parity_passed=report.parity_passed)
     if args.apply_winner and accepted and report.winning_code:
-        src = Path(args.source).resolve()
-        chunk_root = src.parent if src.is_file() and src.suffix == ".rs" else src
-        chunk = extract_optimization_chunk(chunk_root, args.function, cpu=cpus[0])
-        require_spliceable_chunk(chunk)
-        orig_txt = Path(chunk.file_path).read_text(encoding="utf-8")
-        Path(chunk.file_path).write_text(
-            splice_candidate_into_file_text(orig_txt, chunk.start_line, chunk.end_line, report.winning_code),
-            encoding="utf-8",
+        replacement = splice_candidate_into_file_text(
+            original.decode("utf-8"), apply_chunk.start_line, apply_chunk.end_line, report.winning_code,
+        ).encode("utf-8")
+        apply_source_replacement(
+            apply_chunk.file_path, expected_original=original, replacement=replacement,
+            expected_files=report.application_snapshot,
         )
-        applied_to = chunk.file_path
+        applied_to = apply_chunk.file_path
 
     out = report.to_dict()
     out["applied_to_file"] = applied_to
@@ -454,6 +467,7 @@ def cmd_c_harness(args: argparse.Namespace) -> int:
         verify_call_expr=args.verify_call or None,
         sample_seconds=args.seconds,
         abba_rounds=args.rounds,
+        output_capacity=args.output_capacity,
     )
     print(json.dumps(res.to_dict(), indent=2))
     return 0 if res.ok and (res.parity_passed is not False) else 2
@@ -463,6 +477,46 @@ def _add_c_build_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--compile-commands", default=None, help="C/C++ compilation database file or directory; ambiguous entries are rejected")
     parser.add_argument("--translation-unit", default=None, help="C/C++ source translation unit for header or directory extraction")
     parser.add_argument("--cflag", action="append", default=None, help="Additional C/C++ compiler flag; repeat as --cflag=-DNAME=VALUE")
+
+
+def _cpu_list(value: str) -> str:
+    names = [name.strip() for name in value.split(",") if name.strip()]
+    if not names:
+        raise argparse.ArgumentTypeError("at least one CPU profile is required")
+    try:
+        for name in names:
+            resolve_cpu_profile(name)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from error
+    return ",".join(names)
+
+
+def _positive_int(value: str) -> int:
+    number = int(value)
+    if number <= 0:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return number
+
+
+def _nonnegative_int(value: str) -> int:
+    number = int(value)
+    if number < 0:
+        raise argparse.ArgumentTypeError("must be a nonnegative integer")
+    return number
+
+
+def _nonnegative_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number) or number < 0:
+        raise argparse.ArgumentTypeError("must be finite and nonnegative")
+    return number
+
+
+def _positive_float(value: str) -> float:
+    number = _nonnegative_float(value)
+    if number == 0:
+        raise argparse.ArgumentTypeError("must be finite and positive")
+    return number
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -475,22 +529,22 @@ def build_parser() -> argparse.ArgumentParser:
 
     ph = sub.add_parser("host-status", help="Inspect host CPU/cache topology, loadavg, PMU counters, and optional memory latency ladder")
     ph.add_argument("--mem-probe", action="store_true", help="Run live Sattolo L1D/L2/SLC/DRAM pointer-chase & MLP=8 probe")
-    ph.add_argument("--max-kb", type=int, default=65536, help="Maximum arena size in KiB for `--mem-probe`")
+    ph.add_argument("--max-kb", type=_positive_int, default=65536, help="Maximum arena size in KiB for `--mem-probe`")
     ph.set_defaults(func=cmd_host_status)
 
     pdisc = sub.add_parser("discover", help="Outer Layer Step 1: Discover hot functions & Amdahl leverage from live command, `.trace`, or source tree")
     pdisc.add_argument("--source-dir", default="", help="Source directory for static candidate scan")
     pdisc.add_argument("--entry", default="", help="Optional entry API function name to restrict `--source-dir` static scan to reachable call graph")
     pdisc.add_argument("--trace", default="", help="Path to Instruments `.trace` bundle")
-    pdisc.add_argument("--table", default="auto", help="Instruments schema (`auto`, `cpu-profile`, `time-profile`, `CountingModeSamples`)")
+    pdisc.add_argument("--table", default=None, help="Aggregate trace schema (`auto`, `cpu-profile`, `time-profile`, `CountingModeSamples`); requires --trace without --instructions")
     pdisc.add_argument("--instructions", action="store_true", help="Resolve raw Time Profiler sampled PCs to matching release instructions and DWARF inline chains")
     pdisc.add_argument("--binary", default=None, help="Matching release Mach-O artifact for --trace --instructions (UUID and architecture must match)")
     pdisc.add_argument("--debug-file", default=None, help="Matching DWARF file or .dSYM bundle for live/saved --instructions; UUID and architecture must match")
     pdisc.add_argument("--trace-output", default=None, help="Save the live --instructions Time Profiler capture to this .trace bundle")
     pdisc.add_argument("--cwd", default=None, help="Working directory for live target command")
-    pdisc.add_argument("--seconds", type=int, default=1, help="Sampling duration in seconds")
-    pdisc.add_argument("--warmup-seconds", type=float, default=0.0, help="Delay sampling until this many seconds after launching the target")
-    pdisc.add_argument("--top", type=int, default=10, help="Number of top hotspots to report")
+    pdisc.add_argument("--seconds", type=_positive_int, default=1, help="Sampling duration in seconds")
+    pdisc.add_argument("--warmup-seconds", type=_nonnegative_float, default=0.0, help="Delay sampling until this many seconds after launching the target")
+    pdisc.add_argument("--top", type=_positive_int, default=10, help="Number of top hotspots to report")
     pdisc.add_argument("--include-system", action="store_true", help="Include dyld/libsystem frames")
     pdisc.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     pdisc.add_argument("command", nargs=argparse.REMAINDER, help="Live command after `--` (e.g. `-- ./lz4r-bench spin ...`)")
@@ -499,7 +553,7 @@ def build_parser() -> argparse.ArgumentParser:
     pext = sub.add_parser("extract-chunk", help="Outer Layer Step 2: Extract self-contained function + helpers + structs + table footprints")
     pext.add_argument("source", help="Crate/source directory or source file")
     pext.add_argument("--function", required=True, help="Target function name (`compress_hash_chain`), path, or `file.rs:line`")
-    pext.add_argument("--max-helper-lines", type=int, default=90, help="Line budget for inlined helper context")
+    pext.add_argument("--max-helper-lines", type=_nonnegative_int, default=90, help="Line budget for inlined helper context")
     pext.add_argument("--json", action="store_true", help="Emit JSON metadata instead of prompt slice")
     pext.add_argument("--cpu", default="local", help="Target CPU for synthetic C/C++ preprocessing")
     _add_c_build_options(pext)
@@ -509,7 +563,7 @@ def build_parser() -> argparse.ArgumentParser:
     pa.add_argument("source", help="Source file or crate directory")
     pa.add_argument("--function", required=True, help="Target function name")
     pa.add_argument("--cpu", default="local", help=f"Target CPU profile (`local`, {', '.join(CPU_PROFILES)})")
-    pa.add_argument("--working-set-kb", type=float, default=None, help="Override hot working-set size in KiB")
+    pa.add_argument("--working-set-kb", type=_positive_float, default=None, help="Override hot working-set size in KiB")
     pa.add_argument("--family", default="", help="Algorithmic family hint (e.g. `lz4`, `codec`, `simd`, `hash`)")
     _add_c_build_options(pa)
     pa.set_defaults(func=cmd_analyze)
@@ -518,8 +572,8 @@ def build_parser() -> argparse.ArgumentParser:
     pd.add_argument("--source", default="", help="Source file or crate directory")
     pd.add_argument("--function", default="", help="Target function name")
     pd.add_argument("--phase", choices=["turn1", "turn2", "full"], default="full", help="Prompt phase")
-    pd.add_argument("--cpus", default="m2_max,intel_kabylake", help="Comma-separated CPU profile IDs")
-    pd.add_argument("--working-set-kb", type=float, default=None, help="Override hot working-set size in KiB")
+    pd.add_argument("--cpus", type=_cpu_list, default="m2_max,intel_kabylake", help="Comma-separated CPU profile IDs")
+    pd.add_argument("--working-set-kb", type=_positive_float, default=None, help="Override hot working-set size in KiB")
     pd.add_argument("--lang", default="rust", help="Language (`rust`, `c`, `cpp`) when `--source` is omitted in `turn1`")
     pd.add_argument("--forbid-unsafe", action="store_true", help="Force `#![forbid(unsafe_code)]` Safe-Rust rules")
     pd.add_argument("--family", default="", help="Algorithmic family hint")
@@ -532,7 +586,8 @@ def build_parser() -> argparse.ArgumentParser:
     pt.add_argument("--candidate", required=True, help="Path to candidate `.rs` or `.c` source")
     pt.add_argument("--function", required=True, help="Target function name")
     pt.add_argument("--abi", choices=["byte_transform", "byte_reduce"], default="byte_transform")
-    pt.add_argument("--rounds", type=int, default=2, help="ABBA benchmark rounds on parity pass")
+    pt.add_argument("--rounds", type=_positive_int, default=2, help="ABBA benchmark rounds on parity pass")
+    pt.add_argument("--output-capacity", type=_nonnegative_int, default=None, help="Output capacity in bytes; must satisfy the API bound (default: 2*input_length+4096)")
     pt.add_argument("--no-abba", action="store_true", help="Skip ABBA timing after parity pass")
     pt.set_defaults(func=cmd_diff_test)
 
@@ -541,7 +596,7 @@ def build_parser() -> argparse.ArgumentParser:
     pab.add_argument("--base", required=True, help="Direct baseline binary command performing fixed work")
     pab.add_argument("--cand", required=True, help="Direct candidate binary command performing the same fixed work")
     pab.add_argument("--fixed-work", action="store_true", help="Confirm both commands perform equal fixed work (required for verification)")
-    pab.add_argument("--rounds", type=int, default=3, help="Number of ABBA rounds (4 process runs per round)")
+    pab.add_argument("--rounds", type=_positive_int, default=3, help="Number of ABBA rounds (4 process runs per round)")
     pab.add_argument("--cwd", default=None, help="Working directory")
     pab.add_argument("--base-label", default="baseline")
     pab.add_argument("--cand-label", default="candidate")
@@ -550,8 +605,8 @@ def build_parser() -> argparse.ArgumentParser:
     ppr = sub.add_parser("prompt", help="Emit complete Turn-1 LLM optimization prompt (dossier + chunk + `tuning` output contract)")
     ppr.add_argument("source", help="Source file or crate directory")
     ppr.add_argument("--function", required=True, help="Target function name or `file.rs:line`")
-    ppr.add_argument("--cpus", default="m2_max,intel_kabylake", help="Comma-separated target CPU IDs")
-    ppr.add_argument("--working-set-kb", type=float, default=None, help="Override hot working-set size in KiB")
+    ppr.add_argument("--cpus", type=_cpu_list, default="m2_max,intel_kabylake", help="Comma-separated target CPU IDs")
+    ppr.add_argument("--working-set-kb", type=_positive_float, default=None, help="Override hot working-set size in KiB")
     ppr.add_argument("--family", default="", help="Algorithmic family hint")
     ppr.add_argument("--lean", action="store_true", help="Emit lean Turn-1 guardrails + chunk without full IR/MCA dossier")
     ppr.set_defaults(func=cmd_prompt)
@@ -560,8 +615,8 @@ def build_parser() -> argparse.ArgumentParser:
     pat.add_argument("source", help="Source file or crate directory")
     pat.add_argument("--function", required=True, help="Target function name")
     pat.add_argument("--response", required=True, help="Path to file containing LLM markdown response (or `-` for stdin)")
-    pat.add_argument("--cpus", default="m2_max,intel_kabylake", help="Comma-separated target CPU IDs")
-    pat.add_argument("--working-set-kb", type=float, default=None, help="Override hot working-set size in KiB")
+    pat.add_argument("--cpus", type=_cpu_list, default="m2_max,intel_kabylake", help="Comma-separated target CPU IDs")
+    pat.add_argument("--working-set-kb", type=_positive_float, default=None, help="Override hot working-set size in KiB")
     pat.add_argument("--family", default="")
     pat.add_argument("--baseline-file", default="", help="Optional standalone baseline `.rs`/`.c` file for 7-regime canary diff-fuzzing")
     pat.add_argument("--abi", choices=["byte_transform", "byte_reduce"], default="byte_transform")
@@ -571,7 +626,8 @@ def build_parser() -> argparse.ArgumentParser:
     pat.add_argument("--base-bench", default="", help="Direct frozen baseline binary command for equal fixed work; no shell-wrapper children")
     pat.add_argument("--cand-bench", default="", help="Direct rebuilt candidate binary command for the same fixed work")
     pat.add_argument("--fixed-work", action="store_true", help="Confirm benchmark commands perform equal fixed work")
-    pat.add_argument("--rounds", type=int, default=2, help="ABBA rounds per passing specialization")
+    pat.add_argument("--rounds", type=_positive_int, default=2, help="ABBA rounds per passing specialization")
+    pat.add_argument("--output-capacity", type=_nonnegative_int, default=None, help="Output capacity in bytes for --baseline-file verification")
     pat.add_argument("--apply-winner", action="store_true", help="Write winning specialization back to target source file if verified")
     pat.set_defaults(func=cmd_autotune)
 
@@ -586,8 +642,9 @@ def build_parser() -> argparse.ArgumentParser:
     pch.add_argument("--corpus", default="", help="Optional corpus file path (up to 16 MiB)")
     pch.add_argument("--candidate-sources", default="", help="Comma-separated candidate `.c`/`.cpp` files to compare against baseline")
     pch.add_argument("--verify-call", default="", help="Optional roundtrip verification expression over `(OUT, RET, VERIFY_BUF, IN_LEN)`")
-    pch.add_argument("--seconds", type=int, default=1, help="Live sampling duration in discover mode")
-    pch.add_argument("--rounds", type=int, default=3, help="Palindromic ABBA rounds in compare mode")
+    pch.add_argument("--seconds", type=_positive_int, default=1, help="Live sampling duration in discover mode")
+    pch.add_argument("--rounds", type=_positive_int, default=3, help="Palindromic ABBA rounds in compare mode")
+    pch.add_argument("--output-capacity", type=_nonnegative_int, default=None, help="Output capacity in bytes; must satisfy the API bound (default: 2*input_length+4096)")
     pch.set_defaults(func=cmd_c_harness)
 
     return p
@@ -598,7 +655,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return int(args.func(args))
-    except CPreprocessingError as error:
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         print(f"Error: {error}", file=sys.stderr)
         return 2
 

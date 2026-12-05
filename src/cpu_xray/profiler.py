@@ -7,6 +7,7 @@ import math
 import os
 from pathlib import Path
 import shutil
+import signal
 import statistics
 import subprocess
 from typing import Any
@@ -53,8 +54,12 @@ def build_cpu_runner(out_bin: Path | None = None) -> Path:
 
 def query_host_status() -> dict[str, Any]:
     """Query live host CPU topology, cache sizes, load average, and PMU counter support."""
-    runner = build_cpu_runner()
-    proc = subprocess.run([str(runner), "host-info"], capture_output=True, text=True, check=True, timeout=10)
+    try:
+        runner = build_cpu_runner()
+        proc = subprocess.run([str(runner), "host-info"], capture_output=True, text=True, check=True, timeout=10)
+    except subprocess.TimeoutExpired as exc:
+        return {"ok": False, "error_kind": "TIMEOUT", "error": str(exc),
+                "quiet_for_timing": False, "pmu_counters_available": False}
     info = json.loads(proc.stdout)
     p_cores = max(1, int(info.get("p_cores") or 1))
     load1 = info.get("loadavg_1m")
@@ -67,14 +72,14 @@ def query_host_status() -> dict[str, Any]:
 
 def run_memory_hierarchy_probe(max_kb: int = 65536) -> dict[str, Any]:
     """Measure live L1D -> L2 -> SLC/L3 -> DRAM pointer-chase latency, MLP=8 speedup, and streaming GB/s."""
-    runner = build_cpu_runner()
-    proc = subprocess.run(
-        [str(runner), "mem-ladder", str(max_kb)],
-        capture_output=True,
-        text=True,
-        check=True,
-        timeout=60,
-    )
+    try:
+        runner = build_cpu_runner()
+        proc = subprocess.run(
+            [str(runner), "mem-ladder", str(max_kb)],
+            capture_output=True, text=True, check=True, timeout=60,
+        )
+    except subprocess.TimeoutExpired as exc:
+        return {"ok": False, "error_kind": "TIMEOUT", "error": str(exc), "ladder": []}
     data = json.loads(proc.stdout)
     ladder = data.get("ladder") or []
     # Annotate inferred latency transitions (cliffs > 1.75x previous tier)
@@ -96,10 +101,12 @@ class ExecSample:
     instructions: int
     ipc: float
     pcore_cycle_share: float | None
-    energy_mj: float
+    energy_mj: float | None
     peak_rss_mb: float
     pmu_ok: bool = False
     residency_known: bool = False
+    timed_out: bool = False
+    error: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -120,7 +127,7 @@ class ABBAResult:
     candidate_ipc: float
     min_pcore_share: float | None
     noise_cv_pct: float
-    verdict: str               # "VERIFIED_FASTER", "NEAR_PARITY", "REGRESSION", "NOISY_OR_ECORE_DRIFT", "EXEC_FAILED"
+    verdict: str               # Includes EXEC_FAILED / EXEC_TIMEOUT; neither is acceptance evidence.
     warnings: list[str] = field(default_factory=list)
     samples: list[ExecSample] = field(default_factory=list)
     pmu_ok: bool = False
@@ -149,6 +156,24 @@ def accepts_optimization(result: ABBAResult | None, *, parity_passed: bool) -> b
     )
 
 
+def _exec_runner(cmd: list[str], timeout_s: float, *, cwd: str | Path | None = None,
+                 env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+    """Own and clean the workload group on completion, timeout, or interruption."""
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True, start_new_session=True, cwd=cwd, env=env) as proc:
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout_s)
+        finally:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass  # The owned process group has already exited.
+            # Do not drain pipes here: a detached descendant can retain them
+            # after leaving our group. Reap only the runner; __exit__ closes pipes.
+            proc.wait()
+        return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+
+
 def exec_with_counters(
     argv: list[str],
     *,
@@ -158,16 +183,22 @@ def exec_with_counters(
     timeout_s: float = 60.0,
 ) -> ExecSample:
     """Execute `argv` once under `cpu_runner exec` and return hardware PMU counters."""
-    runner = build_cpu_runner()
-    cmd = [str(runner), "exec"]
-    if cwd is not None:
-        cmd.extend(["--cwd", str(cwd)])
-    if stdout_path is not None:
-        cmd.extend(["--stdout", str(stdout_path)])
-    cmd.append("--")
-    cmd.extend(argv)
-
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s)
+    try:
+        runner = build_cpu_runner()
+        cmd = [str(runner), "exec"]
+        if cwd is not None:
+            cmd.extend(["--cwd", str(cwd)])
+        if stdout_path is not None:
+            cmd.extend(["--stdout", str(stdout_path)])
+        cmd.append("--")
+        cmd.extend(argv)
+        proc = _exec_runner(cmd, timeout_s)
+    except subprocess.TimeoutExpired as exc:
+        return ExecSample(
+            label=label, exit_code=124, wall_ms=0.0, cycles=0, instructions=0,
+            ipc=0.0, pcore_cycle_share=None, energy_mj=None, peak_rss_mb=0.0,
+            timed_out=True, error=str(exc),
+        )
     if not proc.stdout.strip():
         return ExecSample(
             label=label,
@@ -177,7 +208,7 @@ def exec_with_counters(
             instructions=0,
             ipc=0.0,
             pcore_cycle_share=None,
-            energy_mj=0.0,
+            energy_mj=None,
             peak_rss_mb=0.0,
         )
     raw = json.loads(proc.stdout.strip().splitlines()[-1])
@@ -192,7 +223,8 @@ def exec_with_counters(
         ipc=round(float(raw.get("ipc", 0.0)), 3),
         pcore_cycle_share=(float(raw["pcore_cycle_share"])
                            if raw.get("residency_known") is True and raw.get("pcore_cycle_share") is not None else None),
-        energy_mj=round(float(raw.get("energy_nj", 0)) / 1e6, 3),
+        energy_mj=(round(float(raw["energy_nj"]) / 1e6, 3)
+                   if raw.get("energy_valid") is True and raw.get("energy_nj") is not None else None),
         peak_rss_mb=round(float(raw.get("peak_phys_footprint_bytes", 0)) / (1024.0 * 1024.0), 2),
         pmu_ok=raw.get("pmu_ok") is True,
         residency_known=raw.get("residency_known") is True,
@@ -216,32 +248,31 @@ def run_abba_comparison(
     rounds = max(1, int(rounds))
     warnings: list[str] = []
 
+    def failed(samples: list[ExecSample], completed_rounds: int, warning: str,
+               verdict: str = "EXEC_FAILED") -> ABBAResult:
+        return ABBAResult(
+            ok=False, rounds=completed_rounds, baseline_label=baseline_label,
+            candidate_label=candidate_label, baseline_median_ms=0.0,
+            candidate_median_ms=0.0, wall_speedup=0.0, cycle_reduction_ratio=0.0,
+            instruction_ratio_cand_over_base=0.0, baseline_ipc=0.0, candidate_ipc=0.0,
+            min_pcore_share=None, noise_cv_pct=0.0,
+            verdict="EXEC_TIMEOUT" if any(s.timed_out for s in samples) else verdict,
+            warnings=warnings + [warning], samples=samples, fixed_work=fixed_work,
+        )
+
     host = query_host_status()
+    if host.get("ok") is False:
+        return failed([], 0, host.get("error", "Host status unavailable"), "HOST_STATUS_UNAVAILABLE")
     if host.get("quiet_for_timing") is not True:
         warnings.append(f"HIGH_HOST_LOAD(loadavg_1m={host.get('loadavg_1m')})")
 
     if warmup:
-        w_a = exec_with_counters(baseline_argv, label=f"{baseline_label}_warmup", cwd=cwd, timeout_s=timeout_s)
-        w_b = exec_with_counters(candidate_argv, label=f"{candidate_label}_warmup", cwd=cwd, timeout_s=timeout_s)
-        if w_a.exit_code != 0 or w_b.exit_code != 0:
-            return ABBAResult(
-                ok=False,
-                rounds=0,
-                baseline_label=baseline_label,
-                candidate_label=candidate_label,
-                baseline_median_ms=0.0,
-                candidate_median_ms=0.0,
-                wall_speedup=0.0,
-                cycle_reduction_ratio=0.0,
-                instruction_ratio_cand_over_base=0.0,
-                baseline_ipc=0.0,
-                candidate_ipc=0.0,
-                min_pcore_share=0.0,
-                noise_cv_pct=0.0,
-                verdict="EXEC_FAILED",
-                warnings=[f"Warmup failed: base_rc={w_a.exit_code}, cand_rc={w_b.exit_code}"],
-                samples=[w_a, w_b],
-            )
+        warmups: list[ExecSample] = []
+        for label, argv in ((baseline_label, baseline_argv), (candidate_label, candidate_argv)):
+            sample = exec_with_counters(argv, label=f"{label}_warmup", cwd=cwd, timeout_s=timeout_s)
+            warmups.append(sample)
+            if sample.exit_code != 0:
+                return failed(warmups, 0, f"{sample.label}: {sample.error or f'exited with code {sample.exit_code}'}")
 
     samples: list[ExecSample] = []
     base_samples: list[ExecSample] = []
@@ -264,24 +295,7 @@ def run_abba_comparison(
             s = exec_with_counters(argv, label=lbl, cwd=cwd, timeout_s=timeout_s)
             samples.append(s)
             if s.exit_code != 0:
-                return ABBAResult(
-                    ok=False,
-                    rounds=r + 1,
-                    baseline_label=baseline_label,
-                    candidate_label=candidate_label,
-                    baseline_median_ms=0.0,
-                    candidate_median_ms=0.0,
-                    wall_speedup=0.0,
-                    cycle_reduction_ratio=0.0,
-                    instruction_ratio_cand_over_base=0.0,
-                    baseline_ipc=0.0,
-                    candidate_ipc=0.0,
-                    min_pcore_share=0.0,
-                    noise_cv_pct=0.0,
-                    verdict="EXEC_FAILED",
-                    warnings=[f"{lbl} exited with code {s.exit_code}"],
-                    samples=samples,
-                )
+                return failed(samples, r + 1, f"{lbl}: {s.error or f'exited with code {s.exit_code}'}")
             bucket.append(s)
 
     b_ms = statistics.median(s.wall_ms for s in base_samples)
@@ -299,7 +313,10 @@ def run_abba_comparison(
     )
     min_pcore = min(s.pcore_cycle_share for s in samples) if residency_known else None
     # Check both ends of the timing window; a quiet startup alone is insufficient.
-    quiet = host.get("quiet_for_timing") is True and query_host_status().get("quiet_for_timing") is True
+    end_host = query_host_status()
+    quiet = host.get("quiet_for_timing") is True and end_host.get("quiet_for_timing") is True
+    if end_host.get("ok") is False:
+        warnings.append(f"HOST_STATUS_UNAVAILABLE: {end_host.get('error', 'unavailable')}")
 
     def _cv_pct(vals: list[float]) -> float:
         if len(vals) < 2:
