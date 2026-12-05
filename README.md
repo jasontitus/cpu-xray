@@ -122,6 +122,8 @@ cpu-xray dossier --phase full --source src/codec.c --function decode --sampled-p
 # --sampled-profile excludes --compile-commands, --translation-unit and --cflag.
 # A sampled file:line selector must match a sampled, verified DWARF frame;
 # unsampled lines are unavailable, not guessed from current source.
+# Unrankable sampled cycles report blocking call sites and exact known targets;
+# indirect targets remain unresolved. Complete call sites are retained in JSON.
 
 # 6. Canary-guarded 7-regime differential verification + palindromic ABBA hardware-counter timing
 cpu-xray diff-test --baseline ref.rs --candidate cand.rs --function xor_transform --abi byte_transform

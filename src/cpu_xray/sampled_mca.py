@@ -568,6 +568,7 @@ def select_sampled_region(profile_path: str | Path, function_name: str, source_p
         # Calls and counter-updating branches cannot be treated as free transfers.
         payload = []
         calls = []
+        call_sites = []
         counter_branches = []
         for item, instruction in zip(chosen, cleaned):
             flow = _flow(instruction)
@@ -575,6 +576,14 @@ def select_sampled_region(profile_path: str | Path, function_name: str, source_p
             if flow == "call" or op in _COUNTER_BRANCHES:
                 payload.append("\t" + instruction)
                 (calls if flow == "call" else counter_branches).append(hex(item.address))
+                if flow == "call":
+                    target = _target(instruction)
+                    call_sites.append({
+                        "object_address": hex(item.address),
+                        "instruction": item.text,
+                        "target_address": hex(target) if target is not None else None,
+                        "target_symbol": symbols.get(target) if target is not None and target in instructions else None,
+                    })
             elif not flow:
                 payload.extend(_sanitize_mca_insns([instruction]))
         if not payload:
@@ -599,6 +608,7 @@ def select_sampled_region(profile_path: str | Path, function_name: str, source_p
             "global_maximum_proven": False,
             "has_alternative_successors": any(len(successors[block]) > 1 for block in cycle),
             "call_addresses": calls,
+            "call_sites": call_sites,
             "counter_branch_addresses": counter_branches,
             "mca_control_flow_policy": "ordinary branches omitted; calls and counter-updating branches retained and unsupported; no branch-edge frequencies inferred",
             "rankable": not calls and not counter_branches,

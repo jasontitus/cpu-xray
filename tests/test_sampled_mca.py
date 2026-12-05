@@ -148,6 +148,10 @@ class SampledRegionTests(unittest.TestCase):
         self.assertEqual(region.provenance["selected_sample_weight"], 70)
         self.assertFalse(region.provenance["rankable"])
         self.assertEqual(region.provenance["call_addresses"], [hex(START + 12)])
+        self.assertEqual(region.provenance["call_sites"], [{
+            "object_address": hex(START + 12), "instruction": f"bl 0x{START + 64:x}",
+            "target_address": hex(START + 64), "target_symbol": "next_function",
+        }])
 
     def test_indirect_calls_remain_unsupported_cost(self):
         self.instructions = ["add x0, x0, #1", "blr x8", f"b.ne 0x{START:x}", "ret"]
@@ -156,6 +160,55 @@ class SampledRegionTests(unittest.TestCase):
         self.assertTrue(region.available, region.unavailable_reason)
         self.assertEqual(region.selection_method, "sampled_cfg_cycle_with_calls")
         self.assertIn("\tblr x8", region.loop_insns)
+        self.assertEqual(region.provenance["call_sites"], [{
+            "object_address": hex(START + 4), "instruction": "blr x8",
+            "target_address": None, "target_symbol": None,
+        }])
+
+    def test_call_target_without_exact_symbol_is_not_named_after_nearby_function(self):
+        self.next_instructions = ["nop", "ret"]
+        self.instructions = [f"bl 0x{START + 68:x}", f"b.ne 0x{START:x}", "ret"]
+        self.save_profile()
+        region = self.select()
+        self.assertTrue(region.available, region.unavailable_reason)
+        self.assertEqual(region.provenance["call_sites"], [{
+            "object_address": hex(START), "instruction": f"bl 0x{START + 68:x}",
+            "target_address": hex(START + 68), "target_symbol": None,
+        }])
+        self.assertFalse(region.provenance["rankable"])
+
+    def test_x86_call_evidence_distinguishes_direct_and_indirect_targets(self):
+        self.architecture = "x86_64"
+        self.binary.write_bytes(macho_bytes(self.architecture))
+        self.debug.write_bytes(macho_bytes(self.architecture, debug=True))
+        for instruction, target, symbol in (
+            (f"callq 0x{START + 64:x} <misleading_annotation>", hex(START + 64), "next_function"),
+            ("callq *%rax", None, None),
+            ("callq *0x100001040(%rip)", None, None),
+            ("notrack callq *%rax", None, None),
+        ):
+            with self.subTest(instruction=instruction):
+                self.instructions = [instruction, f"jne 0x{START:x}", "retq"]
+                self.save_profile()
+                region = sampled_mca.select_sampled_region(self.profile, "inner", self.source, "x86_64")
+                self.assertTrue(region.available, region.unavailable_reason)
+                self.assertFalse(region.provenance["rankable"])
+                self.assertEqual(region.provenance["call_sites"], [{
+                    "object_address": hex(START), "instruction": instruction,
+                    "target_address": target, "target_symbol": symbol,
+                }])
+
+    def test_symbol_without_decoded_target_instruction_remains_unresolved(self):
+        self.next_instructions = ["<unknown>"]
+        self.instructions = [f"bl 0x{START + 64:x}", f"b.ne 0x{START:x}", "ret"]
+        self.save_profile()
+        region = self.select()
+        self.assertTrue(region.available, region.unavailable_reason)
+        self.assertFalse(region.provenance["rankable"])
+        self.assertEqual(region.provenance["call_sites"], [{
+            "object_address": hex(START), "instruction": f"bl 0x{START + 64:x}",
+            "target_address": hex(START + 64), "target_symbol": None,
+        }])
 
     def test_unmatched_function_or_source_has_no_native_symbol_fallback(self):
         self.save_profile()

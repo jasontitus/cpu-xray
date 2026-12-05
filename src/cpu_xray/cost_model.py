@@ -467,6 +467,17 @@ def _render_static_evidence(sprof: StaticCodeProfile) -> list[str]:
             f"cycle weight={provenance.get('selected_sample_weight', 0)}/{provenance.get('total_sample_weight', 0)}; "
             f"addresses={', '.join(provenance.get('selected_addresses', [])[:8])}"
         )
+        call_sites = provenance.get("call_sites", [])
+        if call_sites:
+            lines.append(f"Selected-cycle calls ({len(call_sites)} total; not measured call frequencies):")
+            for site in call_sites[:4]:
+                target = site["target_symbol"] or (
+                    f"{site['target_address']} (symbol unavailable)"
+                    if site["target_address"] else "indirect target unresolved"
+                )
+                lines.append(f"  {site['object_address']}: {site['instruction']} -> {target}")
+            if len(call_sites) > 4:
+                lines.append("  Remaining call sites are retained in JSON compile_provenance.call_sites.")
     selection = provenance.get("function_selection")
     if selection and selection["selected_symbol"]:
         selected = next(item for item in selection["candidates"] if item["symbol"] == selection["selected_symbol"])

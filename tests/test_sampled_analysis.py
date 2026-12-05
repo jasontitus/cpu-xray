@@ -77,6 +77,54 @@ class SampledAnalysisTests(unittest.TestCase):
         self.assertIn("bl helper", result["static_profile"]["mca"]["loop_asm_preview"])
         self.simulate.assert_not_called()
 
+    def test_dossier_identifies_blocking_calls_without_inventing_indirect_targets(self):
+        self.region.selection_method = "sampled_cfg_cycle_with_calls"
+        self.region.loop_insns = ["bl 0x2000", "blr x8"]
+        self.region.provenance["call_sites"] = [
+            {"object_address": "0x1000", "instruction": "bl 0x2000",
+             "target_address": "0x2000", "target_symbol": "fill_input_successors"},
+            {"object_address": "0x1004", "instruction": "blr x8",
+             "target_address": None, "target_symbol": None},
+        ]
+        for phase in ("turn2", "full"):
+            with self.subTest(phase=phase):
+                status, text, error = self.invoke([
+                    "dossier", "--phase", phase, "--source", "/source-not-required/kernel.c",
+                    "--function", "kernel", "--cpus", "m2_max", "--sampled-profile", "profile.json",
+                ])
+                self.assertEqual((status, error), (0, ""))
+                self.assertIn("0x1000: bl 0x2000 -> fill_input_successors", text)
+                self.assertIn("0x1004: blr x8 -> indirect target unresolved", text)
+                self.assertIn("not measured call frequencies", text)
+                self.assertIn("contains calls", text)
+        self.simulate.assert_not_called()
+
+    def test_call_preview_truncation_preserves_complete_json_evidence(self):
+        self.region.selection_method = "sampled_cfg_cycle_with_calls"
+        self.region.loop_insns = ["bl 0x2000"] * 5
+        sites = [
+            {"object_address": hex(0x1000 + 4 * index), "instruction": "bl 0x2000",
+             "target_address": "0x2000", "target_symbol": None}
+            for index in range(5)
+        ]
+        self.region.provenance["call_sites"] = sites
+        status, result = self.analyze()
+        self.assertEqual(status, 2)
+        self.assertFalse(result["ranking_eligible"])
+        self.assertEqual(result["static_profile"]["compile_provenance"]["call_sites"], sites)
+        for phase in ("turn2", "full"):
+            with self.subTest(phase=phase):
+                status, text, error = self.invoke([
+                    "dossier", "--phase", phase, "--source", "/source-not-required/kernel.c",
+                    "--function", "kernel", "--cpus", "m2_max", "--sampled-profile", "profile.json",
+                ])
+                self.assertEqual((status, error), (0, ""))
+                self.assertIn("Selected-cycle calls (5 total; not measured call frequencies)", text)
+                self.assertIn("0x100c: bl 0x2000 -> 0x2000 (symbol unavailable)", text)
+                self.assertNotIn("0x1010: bl", text)
+                self.assertIn("Remaining call sites are retained in JSON", text)
+        self.simulate.assert_not_called()
+
     def test_counter_updating_branches_are_not_costed_as_free_transfers(self):
         self.cpu = resolve_cpu_profile("intel_kabylake")
         self.region.isa = self.cpu.isa
