@@ -279,7 +279,10 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     if ws_kb is None and chunk.table_footprints:
         ws_kb = sum(chunk.table_footprints.values()) / 1024.0
 
-    sprof = analyze_source_function(target_file, args.function, cpu=cpu, **_c_build_options(args))
+    sprof = analyze_source_function(
+        target_file, args.function,
+        cpu=cpu, **_c_build_options(args),
+    )
     est = evaluate_cpu_cost(
         sprof,
         cpu,

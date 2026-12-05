@@ -16,16 +16,17 @@ Unlike GPU kernels (which are already isolated `kernel void` shaders with explic
 
 `cpu-xray` solves this with six zero-dependency modules:
 
-- **`hotspot.py` — Outer-Layer Hotspot Discovery & Wrapper-Unwrapping Slicer:**
+- **`hotspot.py` — Outer-Layer Hotspot Discovery & Source Slicer:**
   - Profiles live commands via unprivileged PMU counters + `/usr/bin/sample` 1 ms DWARF stack sampling, imports Instruments `.trace` bundles (`cpu-profile`, `CountingModeSamples`, `MetricTable`), or scans source trees statically.
   - Ranks functions by **Amdahl's Law whole-program leverage** (`exclusive %`, whole-program speedup at `1.5x` and `2.0x`, theoretical ceiling).
-  - Slices a crate down to a self-contained ~80–220 line optimization chunk: automatically unwraps 0-loop `#[inline(never)]` wrappers (`decode_mapped_input` -> `decode` -> `decode_core`), resolves intra-crate `#[inline]` helpers, detects `#![forbid(unsafe_code)]` and `Cargo.toml` MSRV, and evaluates static table byte footprints (`1 << HASH_LOG` -> `1,152 KiB`).
+  - Extracts the requested source declaration, resolves intra-crate helpers, detects `#![forbid(unsafe_code)]` and `Cargo.toml` MSRV, and evaluates static table byte footprints. Wrapper targets remain wrappers; source extraction never guesses a replacement callee.
   - Counts Rust fixed-array parameters as well as struct-backed tables, including lengths such as `[u32; 1 << HASH_LOG]`. These are static size estimates, not measured hot working sets; use `--working-set-kb` when workload residency differs.
   - Live sampling accepts `--warmup-seconds` to exclude known startup; hardware counters still cover a separate whole-process execution. Amdahl estimates use exclusive work and retain system time in the denominator even when system rows are hidden.
   - Opt-in `discover --instructions` records raw Time Profiler PCs and resolves them to exact matching release-artifact instructions, object addresses after ASLR correction, and every available DWARF inline frame. Default discovery remains `/usr/bin/sample` stack sampling.
 - **`ir_asm_analyzer.py` — Compiler IR, Vectorization Remarks & `llvm-mca` Simulator:**
   - Compiles Rust crates/files (`rustc -C opt-level=3 -C remark=loop-vectorize --emit=llvm-ir,asm`) or C/C++ (`clang -O3 -Rpass=loop-vectorize -Rpass-missed=loop-vectorize`), or disassembles symbols from existing Mach-O/ELF binaries.
   - Dossier codegen is synthetic and reports compiler/target provenance; it is not automatically the workload's release/LTO binary. Unknown symbols and unsupported targets are unavailable evidence, not zero-cost winners.
+  - Rust generic identities survive source extraction, dossiers, prompts, and autotuning. An ambiguous bare name reports the emitted choices; select the exact quoted specialization, e.g. `--function 'lz4r_core::block::decode_core::<false, true, true, true, true>'`. Cargo target metadata supplies the crate name, and v0 symbols preserve const/type arguments. Uninstantiated or fully inlined functions remain unavailable; synthetic evidence does not prove release equivalence.
   - Rust cross-ISA analysis uses an explicit target triple and compiler-reported source dependencies. Install the requested Rust target libraries first; absent libraries remain unavailable rather than silently producing host code. Persistent caching is disabled when dependency search paths leave external crate binaries untracked.
   - Computes **exact CFG Dominators (`Dom(u)`)** for natural-loop detection, classifies SIMD (`128b NEON`, `256b AVX2`, `512b AVX-512`) vs. `64b` SWAR (`xor` + `ctz`) vs. scalar instructions, counts `panic_bounds_check` edges inside loops, detects `phi -> gep -> load -> phi` loop-carried pointer/cursor chains, and simulates extracted inner-loop assembly in **`llvm-mca -bottleneck-analysis`** (`dependency_stall_ratio = cycles_per_iter / block_rthroughput`).
   - `max_simd_bits` describes the whole function; `loop_max_simd_bits` describes only IR natural loops. Prologue vectors do not establish loop vectorization. MCA reports the selected region: `cfg_cycle`, `cfg_cycle_with_calls`, `straight_line_function`, `loop_cluster_fallback`, or `straight_line_fallback`. Only call-free CFG cycles qualify as loop-cost evidence; complete straight-line functions qualify only as nonloop block costs. Fallbacks and cycles with removed calls remain diagnostic.
@@ -49,7 +50,7 @@ Unlike GPU kernels (which are already isolated `kernel void` shaders with explic
 
 ## Installation & Tests
 
-Requires macOS or Linux with Clang (`/usr/bin/clang`) and Python 3.9+. Optional `rustc` (for Rust crate/file compilation) and Homebrew `llvm` (`/opt/homebrew/opt/llvm/bin/llvm-mca` for inner-loop port/dependency simulation). Zero external Python dependencies.
+Requires macOS or Linux with Clang (`/usr/bin/clang`) and Python 3.9+. Rust analysis requires `rustc`, Cargo for package target identity, and a v0-capable demangler (`rustfilt` or LLVM `llvm-cxxfilt`). Homebrew `llvm` also supplies `llvm-mca` for inner-loop port/dependency simulation. Zero external Python dependencies.
 
 | Capability | macOS | Linux |
 |---|---|---|
@@ -96,7 +97,7 @@ cpu-xray c-harness ../lz4/lib/lz4.c ../lz4/lib/lz4hc.c \
 #    Or scan a source tree statically restricted to an entry API's reachable call graph (`--entry`):
 cpu-xray discover --source-dir ../lz4/lib --entry LZ4_compress_HC
 
-# 3. Outer Layer Step 2: Extract a self-contained optimization chunk (unwraps thin dispatchers automatically)
+# 3. Outer Layer Step 2: Extract the requested source declaration and its helper context
 cpu-xray extract-chunk ../lz4r/crates/lz4r-core/src --function decode_mapped_input
 
 # 4. Compile to LLVM-IR + ASM, simulate inner loop in `llvm-mca`, and evaluate 5-regime CPU cost

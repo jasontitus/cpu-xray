@@ -141,7 +141,7 @@ class TestSelectedCandidate(unittest.TestCase):
                                      target_function="transform",
                                      file_path=str(self.source), start_line=1, end_line=1)
         self.stack.enter_context(patch.object(autotuner, "extract_optimization_chunk", return_value=self.chunk))
-        self.analyzer = self.stack.enter_context(patch.object(autotuner, "analyze_source_function", side_effect=lambda path, fn, cpu: SimpleNamespace(
+        self.analyzer = self.stack.enter_context(patch.object(autotuner, "analyze_source_function", side_effect=lambda path, fn, cpu, source_span=None: SimpleNamespace(
             available=True, unavailable_reason=None, num_loops=1, max_simd_bits=128, loop_max_simd_bits=128,
             loop_bounds_check_edges=0, target_cpu_id=cpu)))
         self.cost = self.stack.enter_context(patch.object(autotuner, "evaluate_cpu_cost", side_effect=lambda profile, cpu, **kw: SimpleNamespace(
@@ -177,7 +177,7 @@ class TestSelectedCandidate(unittest.TestCase):
                 self.assertFalse(result.parity_passed)
 
     def test_unavailable_target_does_not_inherit_primary_codegen(self):
-        def analyze(path, fn, cpu):
+        def analyze(path, fn, cpu, source_span=None):
             return SimpleNamespace(available=cpu == "m2_max", unavailable_reason="unsupported" if cpu != "m2_max" else None,
                                    num_loops=1, max_simd_bits=128, loop_max_simd_bits=128, loop_bounds_check_edges=0)
         self.analyzer.side_effect = analyze

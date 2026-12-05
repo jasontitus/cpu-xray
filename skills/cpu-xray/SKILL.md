@@ -69,10 +69,12 @@ The current PMU/residency backend and live sampling require macOS. Linux support
    ```bash
    cp <release_bench_binary> /tmp/xray_frozen_baseline
    ```
-2. **Generate the cross-CPU forensic dossier** (automatically unwraps 0-loop `#[inline(never)]` wrappers like `decode_mapped_input` -> `decode_core`, computes `1 << HASH_LOG` static table KiB, and checks `#![forbid(unsafe_code)]` / MSRV):
+2. **Generate the cross-CPU forensic dossier** (preserves the requested function/specialization, computes static table KiB, and checks `#![forbid(unsafe_code)]` / MSRV):
    ```bash
    ./scripts/cpu-xray dossier --phase full --source <src_dir_or_file> --function <hotspot_fn_or_file:line> --cpus local,intel_kabylake --family <hint>
    ```
+   For Rust generics, a bare name with multiple emitted instantiations reports the available choices. Pass the exact quoted demangled identity from that list or the matching release profile, e.g. `--function 'lz4r_core::block::decode_core::<false, true, true, true, true>'`. The selector survives source extraction and all dossier phases. Cargo metadata supplies the crate name, but compilation is still synthetic; absent/uninstantiated/fully inlined specializations remain unavailable. A wrapper is never silently retargeted to a guessed callee.
+   Rust symbol selection requires a v0-capable demangler (`rustfilt` or LLVM `llvm-cxxfilt`); install it if analysis reports that prerequisite unavailable. Rust `file:line` selectors are constrained by emitted function debug metadata, not just the declaration's bare name. Missing metadata remains unavailable rather than selecting a neighboring function.
    For C/C++, pass the source translation unit and, when available, `--compile-commands <build/compile_commands.json>`. For header targets or ambiguous directories also pass `--translation-unit <source.c>`. `extract-chunk`, `analyze`, and `dossier` accept repeated `--cflag=-DNAME=VALUE` / `--cflag=-UNAME` overrides. Inspect preprocessing provenance: active compiler-selected definitions are required; failed/ambiguous preprocessing must not fall back to raw inactive branches. Without a database, the reported context is synthetic for the requested target. Preprocessed text is not verbatim source; candidate application requires independently verified original function bounds and rejects ambiguous macro-generated definitions.
 3. **State a falsifiable hypothesis** using the modeled `primary_regime` and workload evidence before editing code. Static table sizes, assumed cache latencies and branch probabilities are not measured bottlenecks. Unsupported CPU/symbol analysis must remain unavailable, not a tuning winner. Consult [references/REGIME_PLAYBOOK.md](./references/REGIME_PLAYBOOK.md) for candidate transforms.
 

@@ -420,6 +420,10 @@ def _render_static_evidence(sprof: StaticCodeProfile) -> list[str]:
         f"bounds_panics_in_loop={sprof.loop_bounds_check_edges}, sp_ops={sprof.asm_stack_spill_ops}, "
         f"load_chain={sprof.has_loop_carried_load_chain}, cursor_chain={sprof.has_loop_carried_cursor_chain}",
     ]
+    selection = provenance.get("function_selection")
+    if selection and selection["selected_symbol"]:
+        selected = next(item for item in selection["candidates"] if item["symbol"] == selection["selected_symbol"])
+        lines.append("Selected compiler identity: " + selected["demangled"])
     if sprof.unavailable_reason:
         lines.append("Unavailable codegen: " + sprof.unavailable_reason)
     if sprof.mca.available:
@@ -480,7 +484,6 @@ def render_synthesis_dossier(
     forbid_unsafe = chunk.forbid_unsafe if chunk else False
     lang = chunk.language if chunk else ("rust" if src.suffix == ".rs" else "c")
     target_file = Path(chunk.preprocessing_provenance.get("entry", chunk.file_path)) if chunk else src
-    effective_fn = chunk.target_function if chunk else function_name
 
     lines: list[str] = [
         f"=== CPU X-RAY SYNTHESIS DOSSIER: `{function_name}` ===",
@@ -530,8 +533,7 @@ def render_synthesis_dossier(
                 target_chunk = None
                 lines.append(f"Source extraction unavailable [{ch.cpu_id}]: {exc}; requested-symbol synthetic codegen only, without extracted source invariants; working-set assumption remains {ws_kb:.1f} KiB.")
         analysis_file = Path(target_chunk.preprocessing_provenance.get("entry", target_chunk.file_path)) if target_chunk else target_file
-        analysis_fn = target_chunk.target_function if target_chunk else effective_fn
-        sprof = analyze_source_function(analysis_file, analysis_fn, cpu=ch, **context_kwargs)
+        sprof = analyze_source_function(analysis_file, function_name, cpu=ch, **context_kwargs)
         lines.extend(_render_static_evidence(sprof))
         target_ws = (
             sum(target_chunk.table_footprints.values()) / 1024.0

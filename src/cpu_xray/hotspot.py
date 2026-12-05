@@ -146,16 +146,20 @@ def demangle_symbols(symbols: list[str]) -> dict[str, str]:
     return out
 
 
-def short_symbol_leaf(demangled: str) -> str:
-    """Extract clean bare function identifier from a demangled path like `lz4r_core::hc::compress_hash_chain`."""
-    # Remove generic `<...>` arguments for matching source `fn name`
+def _source_function_path(demangled: str) -> str:
+    """Strip type arguments/signatures only for locating a source declaration."""
     no_gen = re.sub(r"<[^<>]*>", "", demangled)
     while "<" in no_gen and ">" in no_gen:
         nxt = re.sub(r"<[^<>]*>", "", no_gen)
         if nxt == no_gen:
             break
         no_gen = nxt
-    no_sig = no_gen.split("(", 1)[0].strip()
+    return no_gen.split("(", 1)[0].strip().rstrip(":")
+
+
+def short_symbol_leaf(demangled: str) -> str:
+    """Return the declaration name, not a particular compiled specialization."""
+    no_sig = _source_function_path(demangled)
     parts = [p for p in no_sig.split("::") if p and not p.startswith("{")]
     return parts[-1] if parts else no_sig
 
@@ -1565,7 +1569,7 @@ def extract_optimization_chunk(
         mod_hint = ""
         bare = short_symbol_leaf(target)
         if "::" in target:
-            parts = [p for p in target.split("::") if p]
+            parts = [p for p in _source_function_path(target).split("::") if p]
             if len(parts) >= 2:
                 mod_hint = parts[-2]
         candidates = [fn for fn in fns if fn.name == bare]

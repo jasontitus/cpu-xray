@@ -20,6 +20,7 @@ from __future__ import annotations
 import collections
 from dataclasses import asdict, dataclass, field
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -30,7 +31,7 @@ from typing import Any
 
 from .cpu_profiles import CPUProfile, resolve_cpu_profile
 from .c_context import canonical_cpu, preprocess, resolve_c_context
-from .hotspot import demangle_symbols, short_symbol_leaf
+from .hotspot import demangle_symbols, extract_optimization_chunk, short_symbol_leaf
 from .profiler import _get_cache_root
 
 
@@ -171,6 +172,34 @@ def _find_cargo_deps_dirs(entry_rs: Path) -> list[Path]:
     return out
 
 
+def _cargo_crate_identity(entry: Path) -> tuple[str, Path] | None:
+    """Ask Cargo for the target name; never guess a release crate's name from lib.rs."""
+    manifest = next((parent / "Cargo.toml" for parent in entry.parents
+                     if (parent / "Cargo.toml").is_file()), None)
+    if manifest is None:
+        return None
+    cargo = shutil.which("cargo")
+    if cargo is None:
+        raise RuntimeError("Cargo target identity unavailable: cargo not found")
+    proc = subprocess.run(
+        [cargo, "metadata", "--offline", "--locked", "--no-deps", "--format-version", "1",
+         "--manifest-path", str(manifest)],
+        capture_output=True, text=True, timeout=15,
+    )
+    if proc.returncode:
+        raise RuntimeError(f"Cargo target identity unavailable: {proc.stderr[-1200:]}")
+    metadata = json.loads(proc.stdout)
+    targets = [
+        target for package in metadata["packages"] for target in package["targets"]
+        if Path(target["src_path"]).resolve() == entry.resolve()
+    ]
+    if not targets:
+        return None  # A standalone source can live beside an unrelated Cargo target.
+    if len(targets) != 1:
+        raise RuntimeError(f"Cargo target identity ambiguous for {entry}")
+    return targets[0]["name"].replace("-", "_"), manifest
+
+
 def _instrument_c_target_for_retention(src_text: str, target_fn: str) -> str:
     """Ensure a `static` or `FORCE_INLINE` C/C++ target function is emitted intact at `-O3` without preventing its callees from inlining."""
     if not target_fn or not re.match(r"^[A-Za-z_]\w*$", target_fn):
@@ -219,6 +248,7 @@ def compile_source_to_ir_and_asm(
     is_rust = src.suffix == ".rs"
     entry = _resolve_rust_entry_root(src) if is_rust else src
     c_context = None
+    cargo_identity = _cargo_crate_identity(entry) if is_rust else None
     if not is_rust:
         c_context = resolve_c_context(src, cpu=prof, compile_commands=compile_commands,
                                       translation_unit=translation_unit,
@@ -243,7 +273,10 @@ def compile_source_to_ir_and_asm(
         rust_target = prof.isa + "-" + host_match.group(1).split("-", 1)[1]
         flags = ["--edition", "2021", "-C", "opt-level=3", "-C", "debuginfo=1",
                  "-C", "link-dead-code", "-C", "remark=loop-vectorize",
+                 "-C", "symbol-mangling-version=v0",
                  "--crate-type", "lib", "--target", rust_target, "-C", f"target-cpu={prof.llvm_mcpu}"]
+        if cargo_identity is not None:
+            flags.extend(["--crate-name", cargo_identity[0]])
         dependency_dirs = _find_cargo_deps_dirs(entry)
         for ddir in dependency_dirs:
             flags.extend(["-L", f"dependency={ddir}"])
@@ -268,6 +301,9 @@ def compile_source_to_ir_and_asm(
     }
     if is_rust:
         context["requested_triple"] = rust_target
+        if cargo_identity is not None:
+            context["crate_name"] = cargo_identity[0]
+            context["cargo_manifest"] = str(cargo_identity[1])
         # Stable rustc dep-info excludes external crate binaries. Do not reuse
         # source-only cache keys when the compiler can resolve those binaries.
         context["cache_reusable"] = not dependency_dirs
@@ -303,6 +339,8 @@ def compile_source_to_ir_and_asm(
                 _parse_make_dependencies("cpu_xray:" + first_rule.partition(":")[2]))})
             # rustc records env!/option_env! inputs separately from file rules.
             h.update("\n".join(line for line in dep_text.splitlines() if line.startswith("# env-dep:")).encode())
+            if cargo_identity is not None:
+                dependencies = sorted({*dependencies, cargo_identity[1]})
     else:
         pp_text, dependencies = preprocess(c_context)
         if src.is_file() and src not in dependencies:
@@ -433,17 +471,17 @@ def _source_symbol_path(symbol: str, *, erase_generics: bool, erase_signature: b
     return symbol.strip().rstrip(":")
 
 
-def _select_best_symbol(
+def _matching_symbols(
     candidates: list[str],
     target_fn: str,
     file_stem_hint: str = "",
-) -> str | None:
+) -> list[str]:
     if not candidates:
-        return None
+        return []
     dem_map = demangle_symbols(candidates)
     exact = [raw for raw in candidates if raw == target_fn or raw == f"_{target_fn}" or dem_map.get(raw) == target_fn]
     if exact:
-        return exact[0] if len(exact) == 1 else None
+        return exact
     erase_generics = "<" not in target_fn and "(" not in target_fn
     erase_signature = "(" not in target_fn
     target_path = _source_symbol_path(target_fn, erase_generics=erase_generics, erase_signature=erase_signature)
@@ -452,6 +490,9 @@ def _select_best_symbol(
     for raw in candidates:
         dem = dem_map.get(raw, raw)
         path = _source_symbol_path(dem, erase_generics=erase_generics, erase_signature=erase_signature)
+        # Source attribution folds closures into their parent; compiler identity must not.
+        if path.endswith("}") and not target_path.endswith("}"):
+            continue
         if short_symbol_leaf(path) != bare_target:
             continue
         # Qualified paths and explicit specializations/signatures must match too.
@@ -463,6 +504,15 @@ def _select_best_symbol(
         scoped = [raw for raw in matches if f"::{file_stem_hint}::" in dem_map.get(raw, raw)]
         if scoped:
             matches = scoped
+    return matches
+
+
+def _select_best_symbol(
+    candidates: list[str],
+    target_fn: str,
+    file_stem_hint: str = "",
+) -> str | None:
+    matches = _matching_symbols(candidates, target_fn, file_stem_hint)
     return matches[0] if len(matches) == 1 else None
 
 
@@ -551,12 +601,73 @@ def _vec_bits(line: str) -> int:
     return best
 
 
-def analyze_ir_function(ir_txt: str, target_fn: str, *, file_stem_hint: str = "") -> dict[str, Any]:
+def _ir_symbols_in_source_span(ir_txt: str, source: Path, start: int, end: int) -> set[str]:
+    """Constrain source selectors with emitted debug metadata, never module-name guesses."""
+    metadata = dict(re.findall(r"^!(\d+) = (.+)$", ir_txt, re.MULTILINE))
+
+    def field_string(record: str, key: str) -> str | None:
+        match = re.search(rf'\b{key}: "((?:\\.|[^"\\])*)"', record)
+        if match is None:
+            return None
+        encoded = re.sub(
+            rb"\\([0-9a-fA-F]{2})", lambda m: bytes([int(m[1], 16)]),
+            match[1].encode("utf-8"),
+        )
+        return encoded.decode("utf-8", errors="surrogateescape")
+
+    selected = set()
+    for header in ir_txt.splitlines():
+        symbol = _IR_DEF_HEADER_RE.match(header)
+        if symbol is None:
+            continue
+        debug = re.search(r"!dbg !(\d+)", header)
+        if debug is None:
+            continue
+        subprogram = metadata.get(debug[1], "")
+        file_ref = re.search(r"\bfile: !(\d+)", subprogram)
+        line = re.search(r"\bline: (\d+)", subprogram)
+        if "!DISubprogram(" not in subprogram or file_ref is None or line is None:
+            continue
+        if not start <= int(line[1]) <= end:
+            continue
+        file_record = metadata.get(file_ref[1], "")
+        filename = field_string(file_record, "filename")
+        directory = field_string(file_record, "directory")
+        if "!DIFile(" not in file_record or filename is None or directory is None:
+            continue
+        if (Path(directory) / filename).resolve() == source.resolve():
+            selected.add(symbol["qname"].strip('"'))
+    return selected
+
+
+def analyze_ir_function(
+    ir_txt: str, target_fn: str, *, file_stem_hint: str = "",
+    source_span: tuple[Path, int, int] | None = None,
+) -> dict[str, Any]:
     """Analyze the matching LLVM IR function for loops, SIMD width, bounds-checks, and load-to-addr chains."""
     funcs = _extract_ir_functions(ir_txt)
-    matched = _select_best_symbol([f[0] for f in funcs], target_fn, file_stem_hint=file_stem_hint)
-    if not matched:
-        return {"found": False}
+    if source_span is not None:
+        allowed = _ir_symbols_in_source_span(ir_txt, *source_span)
+        funcs = [(symbol, body) for symbol, body in funcs if symbol in allowed]
+    matches = _matching_symbols([f[0] for f in funcs], target_fn, file_stem_hint=file_stem_hint)
+    names = demangle_symbols(matches)
+    selection = {
+        "requested": target_fn,
+        "candidates": [{"symbol": raw, "demangled": names.get(raw, raw)} for raw in matches],
+        "selected_symbol": matches[0] if len(matches) == 1 else None,
+    }
+    if source_span is not None:
+        selection["source_span"] = [str(source_span[0]), *source_span[1:]]
+    if not matches:
+        mangled = [symbol for symbol, _ in funcs if symbol.startswith(("_R", "__R"))]
+        demangled = demangle_symbols(mangled)
+        selection["demangling_incomplete"] = any(
+            demangled.get(symbol, symbol) in (symbol, symbol.lstrip("_"))
+            for symbol in mangled
+        )
+    if len(matches) != 1:
+        return {"found": False, "function_selection": selection}
+    matched = matches[0]
     body_lines = next(b for s, b in funcs if s == matched)
 
     # Parse basic blocks and terminator edges
@@ -724,6 +835,7 @@ def analyze_ir_function(ir_txt: str, target_fn: str, *, file_stem_hint: str = ""
     return {
         "found": True,
         "matched_symbol": matched,
+        "function_selection": selection,
         "num_basic_blocks": len(blocks),
         "num_loops": num_loops,
         "max_loop_depth": max_depth,
@@ -1133,13 +1245,26 @@ def analyze_source_function(
     compile_commands: str | Path | None = None,
     translation_unit: str | Path | None = None,
     extra_cflags: list[str] | None = None,
+    source_span: tuple[int, int] | None = None,
 ) -> StaticCodeProfile:
     """Compile `source_path` and build a full `StaticCodeProfile` (IR CFG + remarks + ASM + `llvm-mca`)."""
     src = Path(source_path).resolve()
     prof = resolve_cpu_profile(cpu) if not isinstance(cpu, CPUProfile) else cpu
     provenance: dict[str, Any] = {}
     try:
+        target_fn = function_name
+        span = (src, *source_span) if source_span is not None else None
+        if "::" not in function_name and re.search(r":\d+$", function_name):
+            chunk = extract_optimization_chunk(
+                src, function_name, cpu=prof, compile_commands=compile_commands,
+                translation_unit=translation_unit, extra_cflags=extra_cflags,
+            )
+            target_fn = chunk.target_function
+            if src.suffix == ".rs":
+                span = (Path(chunk.file_path), chunk.start_line, chunk.end_line)
         if release_artifact is not None:
+            if span is not None:
+                raise RuntimeError("Source-span selection requires compiler IR debug metadata")
             artifact = Path(release_artifact).resolve()
             provenance = {
                 "kind": "provided_artifact_disassembly", "artifact": str(artifact),
@@ -1153,7 +1278,7 @@ def analyze_source_function(
             ir_info, remarks, backend = {}, [], f"artifact_{artifact_isa}"
         else:
             ir_txt, asm_txt, remarks, backend = compile_source_to_ir_and_asm(
-                src, cpu=prof, extra_defines=extra_defines, retain_symbol=function_name, provenance=provenance,
+                src, cpu=prof, extra_defines=extra_defines, retain_symbol=target_fn, provenance=provenance,
                 compile_commands=compile_commands, translation_unit=translation_unit, extra_cflags=extra_cflags,
             )
             triple_match = re.search(r'^target triple = "([^"]+)"', ir_txt, re.MULTILINE)
@@ -1164,9 +1289,19 @@ def analyze_source_function(
             provenance["effective_triple"] = triple
             if actual_isa != prof.isa:
                 raise RuntimeError(f"Emitted IR target {triple or 'unknown'} does not match requested ISA {prof.isa}")
-            ir_info = analyze_ir_function(ir_txt, function_name, file_stem_hint=src.stem)
+            ir_info = analyze_ir_function(ir_txt, target_fn, file_stem_hint=src.stem, source_span=span)
+            provenance["function_selection"] = ir_info["function_selection"]
             if not ir_info.get("found"):
-                raise RuntimeError("Requested function identity absent or ambiguous in emitted IR")
+                if ir_info["function_selection"].get("demangling_incomplete"):
+                    raise RuntimeError("Rust v0 symbols could not be demangled; install rustfilt or LLVM llvm-cxxfilt")
+                candidates = ir_info["function_selection"]["candidates"]
+                choices = "; ".join(item["demangled"] for item in candidates)
+                raise RuntimeError(
+                    "Requested function identity is ambiguous in emitted IR; "
+                    f"select an exact --function specialization: {choices}"
+                    if candidates else
+                    "Requested function identity absent in emitted IR; it may be uninstantiated or fully inlined"
+                )
             if src.suffix != ".rs" and provenance:
                 effective_cpus = set(re.findall(r'"target-cpu"="([^"]+)"', ir_txt))
                 provenance["effective_mcpu"] = sorted(effective_cpus)

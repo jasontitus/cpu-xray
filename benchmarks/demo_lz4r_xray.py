@@ -76,7 +76,7 @@ def main() -> int:
             )
         for h in comp_rep.hotspots:
             if "lz4r_core" in h.demangled:
-                targets.append(("hc_hotspot", h.source_location or h.bare_name, "lz4", h.to_dict()))
+                targets.append(("hc_hotspot", h.demangled if "<" in h.demangled else h.source_location or h.bare_name, "lz4", h.to_dict()))
                 break
         else:
             receipt["warnings"].append("No lz4r_core compression hotspot was observed; no compression target selected.")
@@ -105,7 +105,7 @@ def main() -> int:
             )
         for h in dec_rep.hotspots:
             if "lz4r_core" in h.demangled:
-                targets.append(("decode_hotspot", h.source_location or h.bare_name, "lz4", h.to_dict()))
+                targets.append(("decode_hotspot", h.demangled if "<" in h.demangled else h.source_location or h.bare_name, "lz4", h.to_dict()))
                 break
         else:
             receipt["warnings"].append("No lz4r_core decode hotspot was observed; no decode target selected.")
@@ -121,14 +121,14 @@ def main() -> int:
             chunk = extract_optimization_chunk(core_src, fn_name)
             stage = "Compiler analysis"
             ws_kb = (sum(chunk.table_footprints.values()) / 1024.0) if chunk.table_footprints else 32.0
-            sprof_m2 = analyze_source_function(chunk.file_path, chunk.target_function, cpu="m2_max")
-            sprof_x86 = analyze_source_function(chunk.file_path, chunk.target_function, cpu="intel_kabylake")
+            sprof_m2 = analyze_source_function(chunk.file_path, fn_name, cpu="m2_max")
+            sprof_x86 = analyze_source_function(chunk.file_path, fn_name, cpu="intel_kabylake")
             est_m2 = evaluate_cpu_cost(sprof_m2, "m2_max", working_set_kb=ws_kb, forbid_unsafe=chunk.forbid_unsafe, family=fam)
             est_x86 = evaluate_cpu_cost(sprof_x86, "intel_kabylake", working_set_kb=ws_kb, forbid_unsafe=chunk.forbid_unsafe, family=fam)
 
             dossier = render_synthesis_dossier(
                 core_src,
-                f"{chunk.file_path}:{chunk.start_line}",
+                fn_name if "<" in fn_name else f"{chunk.file_path}:{chunk.start_line}",
                 ["m2_max", "intel_kabylake"],
                 working_set_kb=ws_kb,
                 family=fam,

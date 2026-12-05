@@ -129,7 +129,7 @@ def build_llm_optimization_prompt(
     if include_full_dossier:
         dossier = render_synthesis_dossier(
             src,
-            chunk.target_function,
+            function_name,
             cpus,
             working_set_kb=ws_kb,
             family=family,
@@ -497,11 +497,43 @@ def evaluate_and_sweep_llm_response(
                 work_file = td / ("candidate" + Path(baseline_standalone_file).suffix)
                 work_file.write_text(code, encoding="utf-8")
 
+            analysis_fn = function_name
+            source_span = None
+            try:
+                if baseline_standalone_file is not None:
+                    # The isolated declaration has no original crate/module prefix.
+                    # Keep explicit type/const arguments, but verify its source span.
+                    candidate_chunk = extract_optimization_chunk(work_file, target_fn)
+                    if lang == "rust":
+                        source_span = (candidate_chunk.start_line, candidate_chunk.end_line)
+                    suffix = re.search(
+                        rf"(?:^|::)({re.escape(target_fn)}(?:(?:::)?<.*>)?(?:\(.*\))?)$",
+                        function_name,
+                    )
+                    if suffix:
+                        analysis_fn = suffix.group(1)
+                    elif "::" not in function_name and re.search(r":\d+$", function_name):
+                        analysis_fn = target_fn
+                    else:
+                        raise ValueError("Cannot relocate the requested compiler identity")
+                elif "::" not in function_name and re.search(r":\d+$", function_name):
+                    # A replacement can prepend constants/attributes and move the fn.
+                    snippet = td / ("replacement" + work_file.suffix)
+                    snippet.write_text(code, encoding="utf-8")
+                    candidate_chunk = extract_optimization_chunk(snippet, target_fn)
+                    line = chunk.start_line + candidate_chunk.start_line - 1
+                    analysis_fn = f"{work_file}:{line}"
+            except (OSError, ValueError) as exc:
+                ev.compile_error = str(exc)
+                continue
+
             errors = []
             for cid in cpus:
                 cpu_id = resolve_cpu_profile(cid).cpu_id
                 try:
-                    sprof = analyze_source_function(work_file, target_fn, cpu=cid)
+                    sprof = analyze_source_function(
+                        work_file, analysis_fn, cpu=cid, source_span=source_span,
+                    )
                     ev.compiled = ev.compiled or sprof.available
                     est = evaluate_cpu_cost(sprof, cid, working_set_kb=ws_kb, forbid_unsafe=forbid_unsafe, family=family)
                     eligible = (est.ranking_eligible and est.est_cycles_per_iter is not None
