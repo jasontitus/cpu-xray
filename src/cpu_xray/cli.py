@@ -397,6 +397,8 @@ def cmd_abba(args: argparse.Namespace) -> int:
         baseline_label=args.base_label,
         candidate_label=args.cand_label,
         fixed_work=args.fixed_work,
+        wait_quiet_s=args.wait_quiet_seconds,
+        control=args.control,
     )
     print(json.dumps(res.to_dict(), indent=2))
     return 0 if res.ok else 2
@@ -611,6 +613,10 @@ def build_parser() -> argparse.ArgumentParser:
     pab.add_argument("--cand", required=True, help="Direct candidate binary command performing the same fixed work")
     pab.add_argument("--fixed-work", action="store_true", help="Confirm both commands perform equal fixed work (required for verification)")
     pab.add_argument("--rounds", type=_positive_int, default=3, help="Number of ABBA rounds (4 process runs per round)")
+    pab.add_argument("--wait-quiet-seconds", type=float, default=0.0,
+                     help="Wait up to this many seconds for three consecutive quiet host observations; 0 disables waiting")
+    pab.add_argument("--control", action="store_true",
+                     help="Require baseline-vs-baseline A/A controls before and after comparison (needs --fixed-work)")
     pab.add_argument("--cwd", default=None, help="Working directory")
     pab.add_argument("--base-label", default="baseline")
     pab.add_argument("--cand-label", default="candidate")

@@ -129,6 +129,10 @@ cpu-xray diff-test --baseline ref.rs --candidate cand.rs --function xor_transfor
 # 7. Palindromic ABBA hardware-counter comparison between any two binaries/commands
 cpu-xray abba --fixed-work --rounds 3 --base "./bin_v1 bench" --cand "./bin_v2 bench"
 
+# Wait for a quiet window and reject comparisons with drifting A/A controls:
+cpu-xray abba --fixed-work --rounds 5 --wait-quiet-seconds 60 --control \
+  --base "./bin_v1 bench" --cand "./bin_v2 bench"
+
 # 8. Headless LLM Prompt + Autotune Sweep (`rust`/`c` block + `tuning` JSON specializations)
 cpu-xray prompt ../lz4r/crates/lz4r-core/src --function interleave8 --cpus m2_max,intel_kabylake > turn1_prompt.txt
 cpu-xray autotune ../lz4r/crates/lz4r-core/src --function interleave8 --response llm_reply.md \

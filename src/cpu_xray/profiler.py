@@ -10,6 +10,7 @@ import shutil
 import signal
 import statistics
 import subprocess
+import time
 from typing import Any
 
 HERE = Path(__file__).resolve().parent
@@ -34,7 +35,7 @@ def _get_cache_root() -> Path:
         return tmp_cache
 
 
-def build_cpu_runner(out_bin: Path | None = None) -> Path:
+def build_cpu_runner(out_bin: Path | None = None, *, deadline: float | None = None) -> Path:
     """Compile `native/cpu_runner.c` with Clang/GCC on first use and cache the binary."""
     target = out_bin or (_get_cache_root() / "bin" / "cpu_runner")
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -42,21 +43,27 @@ def build_cpu_runner(out_bin: Path | None = None) -> Path:
         return target
 
     cc = shutil.which("clang") or shutil.which("cc") or "/usr/bin/clang"
+    timeout = 30.0 if deadline is None else min(30.0, deadline - time.monotonic())
+    if timeout <= 0:
+        raise subprocess.TimeoutExpired([cc], 0)
     subprocess.run(
         [cc, "-O2", "-Wall", "-Wextra", str(RUNNER_SRC), "-o", str(target)],
         check=True,
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=timeout,
     )
     return target
 
 
-def query_host_status() -> dict[str, Any]:
-    """Query live host CPU topology, cache sizes, load average, and PMU counter support."""
+def query_host_status(*, deadline: float | None = None) -> dict[str, Any]:
+    """Query host topology and load, optionally sharing an absolute monotonic deadline with setup."""
     try:
-        runner = build_cpu_runner()
-        proc = subprocess.run([str(runner), "host-info"], capture_output=True, text=True, check=True, timeout=10)
+        runner = build_cpu_runner() if deadline is None else build_cpu_runner(deadline=deadline)
+        timeout = 10.0 if deadline is None else min(10.0, deadline - time.monotonic())
+        if timeout <= 0:
+            raise subprocess.TimeoutExpired([str(runner), "host-info"], 0)
+        proc = subprocess.run([str(runner), "host-info"], capture_output=True, text=True, check=True, timeout=timeout)
     except subprocess.TimeoutExpired as exc:
         return {"ok": False, "error_kind": "TIMEOUT", "error": str(exc),
                 "quiet_for_timing": False, "pmu_counters_available": False}
@@ -134,6 +141,7 @@ class ABBAResult:
     residency_known: bool = False
     quiet_for_timing: bool = False
     fixed_work: bool = False
+    controls: list[ABBAResult] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -243,10 +251,17 @@ def run_abba_comparison(
     min_meaningful_speedup: float = 1.02,
     timeout_s: float = 60.0,
     fixed_work: bool = False,
+    wait_quiet_s: float = 0.0,
+    control: bool = False,
 ) -> ABBAResult:
     """Compare directly executed binaries; fixed_work attests equal iteration/input work, not equal time."""
+    if not math.isfinite(wait_quiet_s) or wait_quiet_s < 0:
+        raise ValueError("wait_quiet_s must be finite and nonnegative")
+    if control and not fixed_work:
+        raise ValueError("A/A controls require --fixed-work")
     rounds = max(1, int(rounds))
     warnings: list[str] = []
+    controls: list[ABBAResult] = []
 
     def failed(samples: list[ExecSample], completed_rounds: int, warning: str,
                verdict: str = "EXEC_FAILED") -> ABBAResult:
@@ -258,13 +273,54 @@ def run_abba_comparison(
             min_pcore_share=None, noise_cv_pct=0.0,
             verdict="EXEC_TIMEOUT" if any(s.timed_out for s in samples) else verdict,
             warnings=warnings + [warning], samples=samples, fixed_work=fixed_work,
+            controls=controls,
         )
 
-    host = query_host_status()
+    deadline = time.monotonic() + wait_quiet_s
+    host = query_host_status(deadline=deadline) if wait_quiet_s else query_host_status()
+    if wait_quiet_s:
+        consecutive = 0
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return failed([], 0, "No three consecutive quiet host observations before the deadline "
+                              f"(last_loadavg_1m={host.get('loadavg_1m')}, "
+                              f"quiet_for_timing={host.get('quiet_for_timing')})", "QUIET_WAIT_TIMEOUT")
+            if host.get("ok") is False:
+                break
+            consecutive = consecutive + 1 if host.get("quiet_for_timing") is True else 0
+            if consecutive == 3:
+                break
+            time.sleep(min(1.0, remaining))
+            if time.monotonic() < deadline:
+                host = query_host_status(deadline=deadline)
     if host.get("ok") is False:
         return failed([], 0, host.get("error", "Host status unavailable"), "HOST_STATUS_UNAVAILABLE")
     if host.get("quiet_for_timing") is not True:
         warnings.append(f"HIGH_HOST_LOAD(loadavg_1m={host.get('loadavg_1m')})")
+
+    def run_control(phase: str) -> bool:
+        result = run_abba_comparison(
+            baseline_argv, baseline_argv, rounds=rounds, warmup=warmup, cwd=cwd,
+            baseline_label=f"{phase}_baseline_A", candidate_label=f"{phase}_baseline_B",
+            fixed_work=True, timeout_s=timeout_s,
+        )
+        controls.append(result)
+        passed = (
+            result.ok and result.pmu_ok and result.residency_known
+            and result.quiet_for_timing and result.min_pcore_share is not None
+            and result.min_pcore_share >= 0.90 and result.noise_cv_pct <= 5.0
+            and 0.98 <= result.wall_speedup <= 1.02
+            and 0.98 <= result.cycle_reduction_ratio <= 1.02
+        )
+        if not passed:
+            warnings.append(f"AA_CONTROL_FAILED({phase}, verdict={result.verdict}, "
+                            f"wall={result.wall_speedup}, cycles={result.cycle_reduction_ratio}, "
+                            f"cv={result.noise_cv_pct:.2f}%)")
+        return passed
+
+    if control and not run_control("before"):
+        return failed([], 0, "Candidate was not measured: baseline A/A control failed", "CONTROL_FAILED")
 
     if warmup:
         warmups: list[ExecSample] = []
@@ -356,15 +412,15 @@ def run_abba_comparison(
     else:
         verdict = "NEAR_PARITY"
 
-    return ABBAResult(
+    result = ABBAResult(
         ok=True,
         rounds=rounds,
         baseline_label=baseline_label,
         candidate_label=candidate_label,
         baseline_median_ms=round(b_ms, 3),
         candidate_median_ms=round(c_ms, 3),
-        wall_speedup=round(wall_speedup, 4),
-        cycle_reduction_ratio=round(cyc_speedup, 4),
+        wall_speedup=wall_speedup,
+        cycle_reduction_ratio=cyc_speedup,
         instruction_ratio_cand_over_base=round(ins_ratio, 4),
         baseline_ipc=round(b_ipc, 3),
         candidate_ipc=round(c_ipc, 3),
@@ -377,4 +433,9 @@ def run_abba_comparison(
         residency_known=residency_known,
         quiet_for_timing=quiet,
         fixed_work=fixed_work,
+        controls=controls,
     )
+    if control and not run_control("after"):
+        result.ok = False
+        result.verdict = "CONTROL_FAILED"
+    return result
