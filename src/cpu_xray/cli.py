@@ -434,6 +434,16 @@ def cmd_analyze_helpers(args: argparse.Namespace) -> int:
     return 0 if report["available"] else 2
 
 
+def cmd_analyze_simd(args: argparse.Namespace) -> int:
+    from .simd_report import analyze_simd_profile
+
+    report = analyze_simd_profile(
+        args.sampled_profile, args.function, args.source, resolve_cpu_profile(args.cpu),
+    )
+    print(json.dumps(report, indent=2))
+    return 0 if report["available"] else 2
+
+
 def cmd_prompt(args: argparse.Namespace) -> int:
     cpus = [c.strip() for c in args.cpus.split(",") if c.strip()]
     prompt = build_llm_optimization_prompt(
@@ -671,6 +681,13 @@ def build_parser() -> argparse.ArgumentParser:
     phelpers.add_argument("--function", required=True)
     phelpers.add_argument("--cpu", default="local")
     phelpers.set_defaults(func=cmd_analyze_helpers)
+
+    psimd = sub.add_parser("analyze-simd", help="Classify verified sampled SIMD instructions and propose testable optimizations")
+    psimd.add_argument("--sampled-profile", required=True, help="discover --instructions JSON with retained binary and DWARF")
+    psimd.add_argument("--source", required=True)
+    psimd.add_argument("--function", required=True, help="Exact sampled function or inline identity")
+    psimd.add_argument("--cpu", default="local", help="Same-ISA CPU model; not a runtime feature-support check")
+    psimd.set_defaults(func=cmd_analyze_simd)
 
     ppr = sub.add_parser("prompt", help="Emit complete Turn-1 LLM optimization prompt (dossier + chunk + `tuning` output contract)")
     ppr.add_argument("source", help="Source file or crate directory")

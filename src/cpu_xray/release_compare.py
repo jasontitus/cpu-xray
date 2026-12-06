@@ -57,10 +57,12 @@ class _Artifact:
         return [item for address, item in sorted(self.instructions.items()) if start <= address and address + item.size <= end]
 
 
-def _load(profile_path: str | Path, function_name: str, source_path: str | Path, isa: str) -> _Artifact:
+def _load(profile_path: str | Path, function_name: str, source_path: str | Path, isa: str,
+          *, require_cycle: bool = True) -> _Artifact:
     profile = Path(profile_path).expanduser().resolve()
     digest = selection._sha256(profile)
-    region = selection.select_sampled_region(profile, function_name, source_path, isa)
+    region = selection.select_sampled_region(profile, function_name, source_path, isa,
+                                             require_cycle=require_cycle)
     if not region.available:
         raise ValueError(region.unavailable_reason)
     provenance = region.provenance

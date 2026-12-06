@@ -221,6 +221,42 @@ is not automatically a copy, and code changes are not causal speedup evidence.
 Helper analysis keeps each callee's own samples separate from caller heat and
 does not turn calls into a whole-loop MCA estimate.
 
+### SIMD diagnostics and recommendations
+
+`analyze` and `dossier` classify function-wide assembly by SIMD family, fixed
+register width, scalable vectors, scalar floating-point, masks and transfers.
+`asm_simd_insns` counts classified vector operations, not every instruction
+mentioning a vector register. Unknown instructions remain explicit.
+
+For executed release code, capture a real workload first, then inspect its hot
+SIMD instructions and available inline source:
+
+```bash
+cpu-xray discover --instructions --seconds 1 --warmup-seconds 0.5 --json \
+  -- ./release-bench <workload-args> > profile.json
+cpu-xray analyze-simd --sampled-profile profile.json \
+  --source src/kernel.cpp --function 'exact::kernel' --cpu local
+```
+
+The SIMD report revalidates the binary and DWARF, separates static instruction
+counts from sampled leaf-PC weights, and retains the whole-workload denominator.
+NEON, SSE/AVX/AVX-512 and scalable-vector operand forms are recognized
+conservatively; unknown opcodes and ambiguous ISA subsets are not a claim of
+complete instruction-set coverage. SVE/SME vector lengths are not inferred.
+
+Recommendations are testable hypotheses grounded in observed instruction
+categories, not speedup predictions. Shuffle/mask extraction, gather/scatter,
+reductions, memory traffic and narrower-vector opportunities require source
+inspection and fixed-work validation. Wider vectors are not automatically faster.
+Register width does not establish lane utilization, runtime feature support,
+cache misses, spills, frequency throttling or all required ISA extensions.
+
+Live profiling uses the host's actual ISA and the existing macOS sampling
+backend. ARM hosts can measure NEON, not AVX-512. Cross-target compiler
+analysis is static only; AVX-512 execution needs compatible x86 hardware and
+OS-enabled state, plus correct runtime dispatch. Existing Linux live-sampling
+and hardware-acceptance limitations still apply.
+
 
 ### Build-aware C/C++ extraction
 

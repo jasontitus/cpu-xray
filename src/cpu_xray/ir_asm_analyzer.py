@@ -33,6 +33,7 @@ from .cpu_profiles import CPUProfile, resolve_cpu_profile
 from .c_context import canonical_cpu, preprocess, resolve_c_context
 from .hotspot import demangle_symbols, extract_optimization_chunk, short_symbol_leaf
 from .profiler import _get_cache_root
+from .simd import recommend_simd, summarize_instructions
 
 
 def _find_llvm_tool(name: str) -> str | None:
@@ -126,6 +127,8 @@ class StaticCodeProfile:
     asm_cond_branches: int = 0
     asm_csel_cmov_insns: int = 0
     asm_stack_spill_ops: int = 0
+    simd_summary: dict[str, Any] = field(default_factory=dict)
+    simd_recommendations: list[dict[str, Any]] = field(default_factory=list)
 
     # Compiler Optimization Remarks
     vectorized_remarks: list[str] = field(default_factory=list)
@@ -865,8 +868,6 @@ def analyze_ir_function(
 # ---------------------------------------------------------------------------
 
 _ASM_LABEL_DEF_RE = re.compile(r"^([A-Za-z0-9_$.]+):\s*(?:[;#@].*)?$")
-_AARCH64_SIMD_MNEM = re.compile(r"^(ld[1-4]|st[1-4]|ldr\s+q|str\s+q|ldp\s+q|stp\s+q|eor\.|orr\.|and\.|add\.|sub\.|mul\.|cmeq|cmhi|cmhs|shrn|ushr|ushl|tbl|tbx|zip1|zip2|uzp1|uzp2|trn1|trn2|dup|ins|umov|addv|uaddlv|udot|fmla|fadd\.)")
-_X86_SIMD_MNEM = re.compile(r"^v?(movdqu|movdqa|movups|movaps|pxor|por|pand|padd|psub|pcmpeq|pcmpgt|pmovmskb|pshufb|punpck|vpblend|vperm|vfmadd|vbroadcast)")
 
 
 def _extract_asm_functions(asm_txt: str) -> dict[str, list[str]]:
@@ -1352,8 +1353,8 @@ def analyze_source_function(
             available=False, unavailable_reason=str(exc), target_cpu_id=prof.cpu_id, compile_provenance=provenance,
         )
 
-    asm_total = asm_simd = asm_cbr = asm_csel = asm_spills = 0
-    simd_re = _AARCH64_SIMD_MNEM if prof.isa == "aarch64" else _X86_SIMD_MNEM
+    asm_total = asm_cbr = asm_csel = asm_spills = 0
+    simd_summary = summarize_instructions(asm_lines, prof.isa)
 
     for raw in asm_lines:
         s = raw.strip()
@@ -1361,8 +1362,6 @@ def analyze_source_function(
             continue
         asm_total += 1
         mnem = s.split()[0].lower()
-        if simd_re.match(s.lower()) or (", v" in s.lower() and prof.isa == "aarch64") or ("ymm" in s.lower() or "xmm" in s.lower()):
-            asm_simd += 1
         if mnem.startswith(("b.", "cbz", "cbnz", "tbz", "tbnz")) or (prof.isa == "x86_64" and mnem.startswith("j") and mnem != "jmp"):
             asm_cbr += 1
         if mnem.startswith(("csel", "csinc", "csinv", "csneg", "cset", "cmov")):
@@ -1410,7 +1409,7 @@ def analyze_source_function(
         num_basic_blocks=int(ir_info.get("num_basic_blocks", 0)),
         num_loops=int(ir_info.get("num_loops", 0)),
         max_loop_depth=int(ir_info.get("max_loop_depth", 0)),
-        max_simd_bits=max(int(ir_info.get("max_simd_bits", 0)), 128 if asm_simd > 0 and asm_isa == "aarch64" else 0),
+        max_simd_bits=max(int(ir_info.get("max_simd_bits", 0)), simd_summary["max_vector_bits"]),
         loop_max_simd_bits=int(ir_info.get("loop_max_simd_bits", 0)),
         loop_vec_loads=int(ir_info.get("loop_vec_loads", 0)),
         loop_vec_stores=int(ir_info.get("loop_vec_stores", 0)),
@@ -1429,7 +1428,11 @@ def analyze_source_function(
         has_loop_carried_load_chain=bool(ir_info.get("has_loop_carried_load_chain", False)),
         has_loop_carried_cursor_chain=bool(ir_info.get("has_loop_carried_cursor_chain", False)),
         asm_total_insns=asm_total,
-        asm_simd_insns=asm_simd,
+        asm_simd_insns=simd_summary["kind_counts"].get("vector", 0),
+        simd_summary=simd_summary,
+        simd_recommendations=recommend_simd(
+            simd_summary, prof, "static enclosing-function disassembly; not sampled execution counts",
+        ),
         asm_cond_branches=asm_cbr,
         asm_csel_cmov_insns=asm_csel,
         asm_stack_spill_ops=asm_spills,

@@ -452,7 +452,7 @@ def _render_static_evidence(sprof: StaticCodeProfile) -> list[str]:
         f"flags={provenance.get('flags', [])}; source={provenance.get('entry', provenance.get('artifact', 'unknown'))}",
         "Evidence limitations: " + provenance.get("limitations", "Build provenance unavailable; production equivalence not established."),
         (
-            f"Release ASM: instructions={sprof.asm_total_insns}, SIMD instructions={sprof.asm_simd_insns}, "
+            f"Release ASM: instructions={sprof.asm_total_insns}, vector instructions={sprof.asm_simd_insns}, "
             f"stack operations={sprof.asm_stack_spill_ops}; IR metrics unavailable"
             if sampled_release else
             f"Static IR/ASM: bbs={sprof.num_basic_blocks}, loops={sprof.num_loops} (depth={sprof.max_loop_depth}), "
@@ -461,6 +461,18 @@ def _render_static_evidence(sprof: StaticCodeProfile) -> list[str]:
             f"load_chain={sprof.has_loop_carried_load_chain}, cursor_chain={sprof.has_loop_carried_cursor_chain}"
         ),
     ]
+    if sprof.simd_summary:
+        summary = sprof.simd_summary
+        lines.append(
+            f"SIMD static mix: kinds={summary['kind_counts']}; families={summary['family_counts']}; "
+            f"operand/lane widths (bits)={summary['width_counts']}; scalable={summary['scalable_instruction_count']}. "
+            "Instruction counts are not lane utilization, hotness, or measured throughput."
+        )
+        for recommendation in sprof.simd_recommendations:
+            lines.append(
+                f"SIMD hypothesis [{recommendation['id']}]: {recommendation['hypothesis']} "
+                f"Evidence: {recommendation['evidence']} Validate: {recommendation['validation']}"
+            )
     if sampled_release:
         lines.append(
             f"Sampled selection: {provenance.get('selection_basis', 'unavailable')}; "

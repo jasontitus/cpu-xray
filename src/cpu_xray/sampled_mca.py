@@ -425,12 +425,13 @@ def _match_sites(sites: list[sampled.SampledInstruction], function_name: str, so
 
 
 def select_sampled_region(profile_path: str | Path, function_name: str, source_path: str | Path,
-                          isa: str, *, source_span: tuple[int, int] | None = None) -> SampledRegion:
-    """Select a bounded sample-weighted candidate cycle, never a measured path.
+                          isa: str, *, source_span: tuple[int, int] | None = None,
+                          require_cycle: bool = True) -> SampledRegion:
+    """Select a verified native enclosure or a bounded sample-weighted cycle.
 
     Inline attribution is re-resolved against verified DWARF; the current source
     tree's correspondence to the release build remains explicitly unverified.
-    Calls stay in the payload and produce a separate unsupported selection tier.
+    With require_cycle=True, calls stay in the unsupported cycle payload.
     """
     result = SampledRegion(isa=isa, provenance={
         "evidence_kind": "retained_release_sampled_instructions",
@@ -446,6 +447,18 @@ def select_sampled_region(profile_path: str | Path, function_name: str, source_p
         ),
         "profile_path": str(Path(profile_path).expanduser().resolve()),
     })
+    if not require_cycle:
+        result.provenance.update({
+            "path_evidence": "verified native enclosure; no execution path inferred",
+            "cycle_search_performed": False,
+            "limitations": (
+                "PC samples do not establish branch-edge frequencies or an executed path. "
+                "Current source/build correspondence is unverified. "
+                "Native enclosure counts are not exclusive inline-symbol counts. "
+                "Calls are not expanded or costed; no cycle is searched or ranked. "
+                "File:line selectors require an exact sampled DWARF line; unsampled lines are unavailable."
+            ),
+        })
     try:
         if not isinstance(function_name, str) or not function_name:
             raise ValueError("Requested function identity is missing")
@@ -545,6 +558,31 @@ def select_sampled_region(profile_path: str | Path, function_name: str, source_p
             if bounds is not None:
                 functions.setdefault(bounds, {})[address] = weight
         result.provenance["matched_sample_weight"] = math.fsum(matched.values())
+        if not require_cycle:
+            if not functions:
+                raise ValueError("No sampled verified instructions within proven native function bounds")
+            bounds = max(sorted(functions), key=lambda key: math.fsum(functions[key].values()))
+            start, end, symbol = bounds
+            body = [item for address, item in sorted(instructions.items())
+                    if start <= address and address + item.size <= end]
+            if not body or body[0].address != start:
+                raise ValueError("Native enclosure entry is not decoded")
+            if _sha256(artifact) != digest or (debug is not None and _sha256(debug) != report["debug_artifact_sha256"]):
+                raise ValueError("Retained release/debug artifact changed during selection")
+            result.provenance.update({
+                "function_start": hex(start), "function_end": hex(end), "native_enclosing_symbol": symbol,
+                "requested_function": function_name, "requested_source": str(source), "source_span": source_span,
+                "resolved_function": resolved_name, "resolved_source": str(resolved_source),
+                "selection_basis": "highest unique matched leaf-PC weight among verified native enclosures; address-order tie break",
+                "selected_sample_weight": math.fsum(functions[bounds].values()),
+                "native_enclosure_count": len(functions),
+                "rankable": False,
+            })
+            result.available = True
+            result.matched_symbol = symbol
+            result.asm_lines = ["\t" + _clean(item.text) for item in body]
+            result.selection_method = "sampled_native_enclosure"
+            return result
         searches = []
         best = None
         for bounds, function_weights in sorted(functions.items()):
