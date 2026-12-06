@@ -19,6 +19,7 @@ diagnostic evidence, never release-timing acceptance.
 from __future__ import annotations
 
 import collections
+import os
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 import shutil
@@ -194,8 +195,16 @@ def compare_simulations(base: SimulationReport, cand: SimulationReport, *, top_k
         name: (cand.totals.get(name, 0) / base.totals[name]) if base.totals.get(name) else None
         for name in EVENT_ORDER if name in base.totals or name in cand.totals
     }
-    base_fn = {(row.function, row.file): row.events for row in base.functions}
-    cand_fn = {(row.function, row.file): row.events for row in cand.functions}
+    # Baseline and candidate are usually built in different trees: match rows by
+    # function plus the last two source-path components, not the absolute path.
+    def keyed(rows: list[SimulationRow]) -> dict[tuple[str, str], dict[str, int]]:
+        out: dict[tuple[str, str], collections.Counter] = collections.defaultdict(collections.Counter)
+        for row in rows:
+            tail = "/".join(Path(os.path.normpath(row.file)).parts[-2:])
+            out[(row.function, tail)].update(row.events)
+        return {key: dict(value) for key, value in out.items()}
+
+    base_fn, cand_fn = keyed(base.functions), keyed(cand.functions)
     deltas = []
     for key in set(base_fn) | set(cand_fn):
         before, after = base_fn.get(key, {}), cand_fn.get(key, {})
@@ -206,7 +215,8 @@ def compare_simulations(base: SimulationReport, cand: SimulationReport, *, top_k
                        "complete": key in base_fn and key in cand_fn})
     deltas.sort(key=lambda item: abs(item["ir_delta"]), reverse=True)
     result["function_deltas"] = deltas[:top_k]
-    result["function_delta_scope"] = "Only functions in each run's top list are compared; absent rows are not zero."
+    result["function_delta_scope"] = ("Only functions in each run's top list are compared; absent rows are not zero. "
+                                      "Rows match by function and the last two source-path components.")
     return result
 
 

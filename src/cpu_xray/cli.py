@@ -65,6 +65,10 @@ def cmd_discover(args: argparse.Namespace) -> int:
     cmd_argv = list(args.command or [])
     if cmd_argv and cmd_argv[0] == "--":
         cmd_argv = cmd_argv[1:]
+    # A saved perf.data capture is analyzed whole unless --seconds is given.
+    import_seconds = args.seconds
+    if args.seconds is None:
+        args.seconds = 1
 
     error = ""
     if args.instructions:
@@ -83,7 +87,9 @@ def cmd_discover(args: argparse.Namespace) -> int:
     if args.trace_output and not (cmd_argv and not args.trace and (args.instructions or sys.platform.startswith("linux"))):
         error = ("--trace-output requires a live command (with --instructions on macOS; "
                  "Linux saves the perf.data capture for either mode).")
-    if args.include_system and (args.instructions or args.source_dir or not (cmd_argv or (args.trace and is_perf_data(args.trace)))):
+    if args.include_system and (args.instructions or args.source_dir
+                                or (args.trace and not is_perf_data(args.trace))
+                                or not (cmd_argv or args.trace)):
         error = "--include-system is only supported by default live stack sampling or perf.data import."
     if args.table is not None and (not args.trace or args.instructions):
         error = "--table is only supported by aggregate --trace import."
@@ -97,11 +103,11 @@ def cmd_discover(args: argparse.Namespace) -> int:
         if args.instructions:
             rep = parse_perf_instruction_data(
                 args.trace, args.binary, warmup_seconds=args.warmup_seconds,
-                sample_seconds=args.seconds, top_k=args.top, debug_file=args.debug_file,
+                sample_seconds=import_seconds, top_k=args.top, debug_file=args.debug_file,
             )
         else:
             rep = parse_perf_hotspots(args.trace, top_k=args.top, include_system=args.include_system,
-                                      warmup_seconds=args.warmup_seconds, sample_seconds=args.seconds)
+                                      warmup_seconds=args.warmup_seconds, sample_seconds=import_seconds)
     elif args.trace:
         if args.instructions:
             rep = parse_xctrace_bundle(
@@ -720,7 +726,8 @@ def build_parser() -> argparse.ArgumentParser:
     pdisc.add_argument("--call-graph", choices=("dwarf", "fp", "none"), default="dwarf",
                        help="Linux perf unwinding for inclusive shares and native callers (default: dwarf)")
     pdisc.add_argument("--cwd", default=None, help="Working directory for live target command")
-    pdisc.add_argument("--seconds", type=_positive_int, default=1, help="Sampling duration in seconds")
+    pdisc.add_argument("--seconds", type=_positive_int, default=None,
+                       help="Sampling duration in seconds (default 1; a perf.data import is analyzed whole unless given)")
     pdisc.add_argument("--warmup-seconds", type=_nonnegative_float, default=0.0, help="Delay sampling until this many seconds after launching the target")
     pdisc.add_argument("--top", type=_positive_int, default=10, help="Number of top hotspots to report")
     pdisc.add_argument("--include-system", action="store_true", help="List dyld/libsystem (macOS) or kernel/libc/loader (Linux) frames; they always stay in the denominator")
@@ -782,8 +789,9 @@ def build_parser() -> argparse.ArgumentParser:
     pab.add_argument("--control", action="store_true",
                      help="Require baseline-vs-baseline A/A controls before and after comparison (needs --fixed-work)")
     pab.add_argument("--cwd", default=None, help="Working directory")
-    pab.add_argument("--pin-cpu", type=_nonnegative_int, default=None,
-                     help="Linux: bind every run to this logical CPU (sched_setaffinity) to reduce migration noise")
+    pab.add_argument("--pin-cpu", default=None, metavar="CPUS",
+                     help="Linux: bind every run to a logical CPU set, e.g. 2, 2,3 or 2-3 (sched_setaffinity), "
+                          "to reduce migration noise. Pin a set when the workload has helper threads.")
     pab.add_argument("--base-label", default="baseline")
     pab.add_argument("--cand-label", default="candidate")
     pab.add_argument("--bytes-per-operation", type=_nonnegative_int, default=None,

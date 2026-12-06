@@ -123,7 +123,7 @@ class ExecSample:
     user_ms: float | None = None
     sys_ms: float | None = None
     counter_source: str = ""
-    pinned_cpu: int | None = None
+    pinned_cpus: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -157,7 +157,7 @@ class ABBAResult:
     # It is reported for PMU-less hosts such as most VMs; it never changes
     # `verdict` or the acceptance gate, which require hardware cycles.
     cpu_time_evidence: dict[str, Any] = field(default_factory=dict)
-    pinned_cpu: int | None = None
+    pinned_cpus: str | None = None
 
     def compute_uncertainty(self) -> dict[str, Any]:
         """Refresh paired-round diagnostics without changing the existing acceptance gates.
@@ -360,6 +360,35 @@ def _exec_runner(cmd: list[str], timeout_s: float, *, cwd: str | Path | None = N
         return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
 
+def normalize_cpu_list(value: int | str | list[int] | None) -> str | None:
+    """Canonical sorted CPU list ("2,3,5") from an index, list, or "2,3"/"2-5" text."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError("pin_cpu must be a nonnegative CPU index or list")
+    cpus: set[int] = set()
+    if isinstance(value, int):
+        cpus.add(value)
+    elif isinstance(value, (list, tuple)):
+        if not value or any(type(item) is not int for item in value):
+            raise ValueError("pin_cpu list must contain CPU indices")
+        cpus.update(value)
+    elif isinstance(value, str):
+        for part in value.split(","):
+            low, sep, high = part.strip().partition("-")
+            if not low.isdigit() or (sep and not high.isdigit()):
+                raise ValueError(f"Invalid CPU list {value!r}; expected e.g. 2, 2,3 or 2-3")
+            first, last = int(low), int(high) if sep else int(low)
+            if last < first:
+                raise ValueError(f"Invalid CPU range {part!r}")
+            cpus.update(range(first, last + 1))
+    else:
+        raise ValueError("pin_cpu must be a nonnegative CPU index or list")
+    if any(cpu < 0 or cpu > 65535 for cpu in cpus):
+        raise ValueError("pin_cpu entries must be between 0 and 65535")
+    return ",".join(str(cpu) for cpu in sorted(cpus))
+
+
 def exec_with_counters(
     argv: list[str],
     *,
@@ -367,15 +396,16 @@ def exec_with_counters(
     cwd: str | Path | None = None,
     stdout_path: str | Path | None = None,
     timeout_s: float = 60.0,
-    pin_cpu: int | None = None,
+    pin_cpu: int | str | list[int] | None = None,
 ) -> ExecSample:
     """Execute `argv` once under `cpu_runner exec` and return hardware PMU counters.
 
-    `pin_cpu` binds the workload (and its descendants) to one logical CPU with
-    sched_setaffinity on Linux; it is rejected on other platforms.
+    `pin_cpu` binds the workload (and its descendants) to a logical CPU set
+    (`2`, `"2,3"`, `"2-3"` or `[2, 3]`) with sched_setaffinity on Linux; it is
+    rejected on other platforms. Pin a set, not one CPU, when the workload has
+    helper threads: one CPU serializes them and distorts timing.
     """
-    if pin_cpu is not None and (not isinstance(pin_cpu, int) or pin_cpu < 0):
-        raise ValueError("pin_cpu must be a nonnegative CPU index")
+    pin_cpu = normalize_cpu_list(pin_cpu)
     try:
         runner = build_cpu_runner()
         cmd = [str(runner), "exec"]
@@ -430,7 +460,7 @@ def exec_with_counters(
         user_ms=float(raw["user_ns"]) / 1e6 if isinstance(raw.get("user_ns"), (int, float)) else None,
         sys_ms=float(raw["sys_ns"]) / 1e6 if isinstance(raw.get("sys_ns"), (int, float)) else None,
         counter_source=str(raw.get("counter_source") or ("proc_pid_rusage" if raw.get("pmu_ok") is True else "none")),
-        pinned_cpu=(int(raw["pinned_cpu"]) if isinstance(raw.get("pinned_cpu"), int) and raw["pinned_cpu"] >= 0 else None),
+        pinned_cpus=(raw["pinned_cpus"] if isinstance(raw.get("pinned_cpus"), str) and raw["pinned_cpus"] else None),
     )
 
 
@@ -516,13 +546,14 @@ def run_abba_comparison(
     fixed_work: bool = False,
     wait_quiet_s: float = 0.0,
     control: bool = False,
-    pin_cpu: int | None = None,
+    pin_cpu: int | str | list[int] | None = None,
 ) -> ABBAResult:
     """Compare directly executed binaries; fixed_work attests equal iteration/input work, not equal time."""
     if not math.isfinite(wait_quiet_s) or wait_quiet_s < 0:
         raise ValueError("wait_quiet_s must be finite and nonnegative")
     if control and not fixed_work:
         raise ValueError("A/A controls require --fixed-work")
+    pin_cpu = normalize_cpu_list(pin_cpu)
     rounds = max(1, int(rounds))
     warnings: list[str] = []
     controls: list[ABBAResult] = []
@@ -702,7 +733,7 @@ def run_abba_comparison(
         controls=controls,
         cpu_time_evidence=_cpu_time_evidence(base_samples, cand_samples, fixed_work=fixed_work,
                                              min_meaningful_speedup=min_meaningful_speedup),
-        pinned_cpu=pin_cpu,
+        pinned_cpus=normalize_cpu_list(pin_cpu),
     )
     if control and not run_control("after"):
         result.ok = False

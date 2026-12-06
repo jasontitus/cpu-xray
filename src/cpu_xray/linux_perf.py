@@ -44,7 +44,7 @@ PERF_DATA_MAGIC = b"PERFILE2"
 
 # Display filtering only: hidden rows remain in the workload denominator.
 _SYSTEM_DSO_RE = re.compile(
-    r"^(\[kernel\.kallsyms\]|\[vdso\]|\[vsyscall\]|\[unknown\]|.*/(ld-linux[^/]*|libc\.so[^/]*|libm\.so[^/]*|"
+    r"^(\[kernel\.kallsyms\]|\[vdso\]|\[vsyscall\]|\[unknown\]|(.*/)?(ld-linux[^/]*|libc\.so[^/]*|libm\.so[^/]*|"
     r"libpthread\.so[^/]*|libstdc\+\+\.so[^/]*|libgcc_s\.so[^/]*|libdl\.so[^/]*))$"
 )
 
@@ -241,12 +241,31 @@ def run_perf_script(data: Path, *, timeout_s: float = 600.0) -> str:
         raise RuntimeError("Linux `perf` not found; install linux-tools (perf) or set CPU_XRAY_PERF")
     result = subprocess.run(
         [perf, "script", "-i", str(data), "-F", "pid,tid,time,period,event,ip,sym,dso",
-         "--show-mmap-events"],
+         "--show-mmap-events", "--no-inline"],
         capture_output=True, text=True, timeout=timeout_s,
     )
     if result.returncode != 0:
         raise RuntimeError(f"perf script failed: {result.stderr.strip()[:500]}")
     return result.stdout
+
+
+def recorded_build_ids(data: Path) -> dict[str, str] | None:
+    """Build-ids perf recorded at capture time, keyed by DSO path (None if unreadable)."""
+    perf = find_perf()
+    if perf is None:
+        return None
+    try:
+        result = subprocess.run([perf, "buildid-list", "-i", str(data)], capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    ids: dict[str, str] = {}
+    for line in result.stdout.splitlines():
+        build_id, _, path = line.strip().partition(" ")
+        if build_id and path and re.fullmatch(r"[0-9a-fA-F]{8,128}", build_id):
+            ids[path.strip()] = build_id.upper()
+    return ids
 
 
 def recorded_call_graph(data: Path) -> str:
@@ -260,7 +279,8 @@ def recorded_call_graph(data: Path) -> str:
     except (OSError, subprocess.SubprocessError):
         return "none"
     cmdline = next((line for line in result.stdout.splitlines() if "cmdline" in line), "")
-    if "dwarf" in cmdline:
+    cmdline = cmdline.split(" -- ", 1)[0]  # perf's options only, never the workload argv
+    if re.search(r"(^|\s)(--call-graph[= ]dwarf|-g\s+dwarf)", cmdline) or "--call-graph=dwarf" in cmdline:
         return "dwarf"
     if re.search(r"(^|\s)(-g|--call-graph)(\s|=|$)", cmdline):
         return "fp"
@@ -317,18 +337,26 @@ def parse_perf_script(text: str) -> tuple[list[PerfSample], list[PerfMapping]]:
             samples.append(current)
             rest = (header.group(7) or "").strip()
             if rest:
-                frame = _parse_frame(rest)
-                if frame is not None and frame.dso != "inlined":
-                    current.frames.append(frame)
+                _append_frame(current, _parse_frame(rest))
             continue
         if current is not None:
-            frame = _parse_frame(line)
-            # perf expands inline frames itself as `(inlined)` rows repeating the
-            # physical PC; inline chains come from llvm-symbolizer instead, so
-            # only physical frames (leaf PC, then return addresses) are kept.
-            if frame is not None and frame.dso != "inlined":
-                current.frames.append(frame)
+            _append_frame(current, _parse_frame(line))
     return samples, mappings
+
+
+def _append_frame(sample: PerfSample, frame: PerfFrame | None) -> None:
+    """Keep physical frames only. Captures are scripted with `--no-inline`, but
+    older or foreign `perf script` output can expand inline frames as `(inlined)`
+    rows that repeat the previous physical PC; drop only such repeats. A lone
+    `(inlined)` row (perf's label when the DWARF name differs from the ELF symbol,
+    e.g. `.constprop` clones) is the physical frame and is kept."""
+    if frame is None:
+        return
+    if frame.dso == "inlined":
+        if sample.frames and sample.frames[-1].ip == frame.ip:
+            return
+        frame = PerfFrame(frame.ip, frame.symbol, "")
+    sample.frames.append(frame)
 
 
 def _same_file(a: str, b: str | Path) -> bool:
@@ -338,7 +366,10 @@ def _same_file(a: str, b: str | Path) -> bool:
         return os.path.realpath(a) == os.path.realpath(str(b))
 
 
-def _mapping_for(mappings: Iterable[PerfMapping], pid: int, ip: int, path: str | None = None) -> PerfMapping | None:
+def _mapping_for(mappings: Iterable[PerfMapping], pid: int, ip: int, path: str | None = None,
+                 time_ns: int | None = None) -> PerfMapping | None:
+    """Latest executable mapping covering `ip` that existed at `time_ns` (exec,
+    dlclose/dlopen can reuse an address; earlier samples keep the earlier image)."""
     best = None
     for mapping in mappings:
         if mapping.pid not in (pid, -1) or not mapping.executable:
@@ -347,9 +378,35 @@ def _mapping_for(mappings: Iterable[PerfMapping], pid: int, ip: int, path: str |
             continue
         if path is not None and mapping.path != path:
             continue
+        if time_ns is not None and mapping.time_ns > time_ns:
+            continue
         if best is None or mapping.time_ns >= best.time_ns:
-            best = mapping  # the latest mapping wins (exec replaces earlier images)
+            best = mapping
     return best
+
+
+class _MappingIndex:
+    """Per-(pid, ip) candidate cache so time-aware lookups stay cheap."""
+
+    def __init__(self, mappings: list[PerfMapping]):
+        self._by_pid: dict[int, list[PerfMapping]] = collections.defaultdict(list)
+        for mapping in mappings:
+            if mapping.executable:
+                self._by_pid[mapping.pid].append(mapping)
+        self._cache: dict[tuple[int, int], list[PerfMapping]] = {}
+
+    def find(self, pid: int, ip: int, time_ns: int) -> PerfMapping | None:
+        key = (pid, ip)
+        candidates = self._cache.get(key)
+        if candidates is None:
+            candidates = sorted((m for m in (*self._by_pid.get(pid, ()), *self._by_pid.get(-1, ()))
+                                 if m.start <= ip < m.start + m.length), key=lambda m: m.time_ns)
+            self._cache[key] = candidates
+        best = None
+        for mapping in candidates:
+            if mapping.time_ns <= time_ns:
+                best = mapping
+        return best
 
 
 def _object_address(mapping: PerfMapping, metadata, ip: int) -> int | None:
@@ -362,10 +419,23 @@ def _object_address(mapping: PerfMapping, metadata, ip: int) -> int | None:
 
 
 def _load_slide(mapping: PerfMapping, metadata) -> int | None:
-    for start, end, offset in metadata.segments:
-        if offset <= mapping.pgoff < offset + (end - start):
-            return mapping.start - mapping.pgoff + offset - start
-    return None
+    """Slide of the PT_LOAD segment this mapping was created for.
+
+    The kernel maps a segment from its page-aligned file offset, so the segment
+    has `pgoff <= p_offset < pgoff + page`. Linkers such as lld place the R+X
+    segment at an unaligned offset inside a page shared with a read-only
+    segment, so several segments can qualify; an executable mapping belongs to
+    the one containing executable sections. slide = start + (p_offset - pgoff) - p_vaddr.
+    """
+    page = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
+    candidates = [(start, end, offset) for start, end, offset in metadata.segments
+                  if mapping.pgoff <= offset < mapping.pgoff + page and offset < mapping.pgoff + mapping.length]
+    if mapping.executable and len(candidates) > 1:
+        executable = [segment for segment in candidates
+                      if any(low < segment[1] and segment[0] < high for low, high in metadata.executable_ranges)]
+        candidates = executable or candidates
+    slides = {mapping.start + (offset - mapping.pgoff) - start for start, _, offset in candidates}
+    return slides.pop() if len(slides) == 1 else None
 
 
 # ---------------------------------------------------------------------------
@@ -420,12 +490,22 @@ def hotspots_from_samples(
     top_k: int = 12,
     include_system: bool = False,
 ) -> tuple[list[HotspotEntry], float, list[str]]:
-    """Rank innermost (inline-expanded) source functions by exclusive on-CPU samples."""
+    """Rank innermost (inline-expanded) source functions by exclusive on-CPU time.
+
+    Samples are weighted by their recorded period: with frequency sampling
+    (`-F`) a new thread's first samples carry small periods, so equal counting
+    would over-weight short-lived threads.
+    """
     warnings: list[str] = []
-    total = float(len(samples))
-    # Expand every frame that lives in a file-backed ELF with DWARF.
+    weight_of = {id(sample): float(sample.period) if sample.period > 0 else 1.0 for sample in samples}
+    total = float(sum(weight_of.values()))
+    index = _MappingIndex(mappings)
+    # Expand every frame that lives in a file-backed ELF with DWARF. Cache keys
+    # include the mapping (time-dependent) and whether the frame is a return
+    # address: the same IP can be a leaf in one sample and a caller in another.
     per_image: dict[str, set[int]] = collections.defaultdict(set)
-    resolved_frames: dict[tuple[int, int], tuple[str, int, bool] | None] = {}
+    resolved_frames: dict[tuple, tuple[str, int, bool] | None] = {}
+    frame_keys: dict[tuple[int, int], tuple] = {}
     metadata_cache: dict[str, Any] = {}
 
     def metadata_for(path: str):
@@ -441,10 +521,11 @@ def hotspots_from_samples(
 
     for sample in samples:
         for depth, frame in enumerate(sample.frames):
-            key = (sample.pid, frame.ip)
+            mapping = index.find(sample.pid, frame.ip, sample.time_ns)
+            key = (sample.pid, frame.ip, depth > 0, mapping)
+            frame_keys[(id(sample), depth)] = key
             if key in resolved_frames:
                 continue
-            mapping = _mapping_for(mappings, sample.pid, frame.ip)
             resolved_frames[key] = None
             if mapping is None or not mapping.path.startswith("/"):
                 continue
@@ -475,7 +556,7 @@ def hotspots_from_samples(
         threads.add((sample.pid, sample.tid))
         stack: list[tuple[str, str, str | None, str | None]] = []  # (function, dso, location, offset)
         for depth, frame in enumerate(sample.frames):
-            info = resolved_frames.get((sample.pid, frame.ip))
+            info = resolved_frames.get(frame_keys[(id(sample), depth)])
             chain = None
             if info is not None:
                 path, address, is_return = info
@@ -491,18 +572,19 @@ def hotspots_from_samples(
                 stack.append((name, Path(frame.dso).name if frame.dso else "?", None, None))
         if not stack:
             continue
+        weight = weight_of[id(sample)]
         leaf, leaf_bin, leaf_loc, _ = stack[0]
-        exclusive[leaf] += 1
+        exclusive[leaf] += weight
         binaries.setdefault(leaf, leaf_bin)
         if leaf_loc:
-            locations[leaf][leaf_loc] += 1
+            locations[leaf][leaf_loc] += weight
         for function, _, _, offset in stack:
             if offset:
-                offsets[function][offset] += 1
+                offsets[function][offset] += weight
                 break
-        callers[leaf][stack[1][0] if len(stack) > 1 else "(root)"] += 1
+        callers[leaf][stack[1][0] if len(stack) > 1 else "(root)"] += weight
         for function in {item[0] for item in stack}:
-            inclusive[function] += 1
+            inclusive[function] += weight
             binaries.setdefault(function, next(item[1] for item in stack if item[0] == function))
     ambiguous = len(threads) > 1
     if ambiguous:
@@ -572,11 +654,18 @@ def discover_hotspots_perf(
             _resolve_argv(argv, cwd), data, cwd=cwd, sample_seconds=sample_seconds,
             warmup_seconds=warmup_seconds, call_graph=call_graph)
         warnings.extend(record_warnings)
-        if not data.exists():
+        script = None
+        if data.exists():
+            try:
+                script = run_perf_script(data)
+            except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+                warnings.append(f"PERF_RECORD_FAILED: the capture is unreadable ({error}).")
+        else:
             warnings.append("PERF_RECORD_FAILED: no perf.data was written.")
+        if script is None:
             return HotspotReport(mode="counters_only", total_weight=0.0, weight_unit="samples",
                                  exec_counters=counters, warnings=warnings)
-        samples, mappings = parse_perf_script(run_perf_script(data))
+        samples, mappings = parse_perf_script(script)
     report = _report_from_samples(samples, mappings, caps["event"], top_k=top_k, include_system=include_system)
     report.exec_counters = counters
     report.warnings = warnings + report.warnings
@@ -588,9 +677,10 @@ def discover_hotspots_perf(
 
 def _report_from_samples(samples, mappings, event: str, *, top_k: int, include_system: bool) -> HotspotReport:
     entries, total, warnings = hotspots_from_samples(samples, mappings, top_k=top_k, include_system=include_system)
-    if total < 200:
-        warnings.append(f"INSUFFICIENT_SAMPLES: {total:g} samples; use a longer-lived workload or more seconds.")
-    return HotspotReport(mode=f"perf:{event}", total_weight=total, weight_unit="samples",
+    if len(samples) < 200:
+        warnings.append(f"INSUFFICIENT_SAMPLES: {len(samples)} samples; use a longer-lived workload or more seconds.")
+    unit = "ns" if event.startswith(("cpu-clock", "task-clock")) else "events"
+    return HotspotReport(mode=f"perf:{event}", total_weight=total, weight_unit=f"{unit} (sample period, {len(samples)} samples)",
                          hotspots=entries, warnings=warnings)
 
 
@@ -636,12 +726,13 @@ def parse_perf_instruction_data(
         return _unavailable(f"INSTRUCTION_TRACE_UNAVAILABLE: {error}")
     return instructions_from_samples(samples, mappings, binary_path, warmup_seconds=warmup_seconds,
                                      sample_seconds=sample_seconds, top_k=top_k, debug_file=debug_file,
-                                     already_delayed=already_delayed, call_graph=recorded_call_graph(Path(data)))
+                                     already_delayed=already_delayed, call_graph=recorded_call_graph(Path(data)),
+                                     recorded_ids=recorded_build_ids(Path(data)))
 
 
 def instructions_from_samples(samples, mappings, binary_path, *, warmup_seconds=0.0, sample_seconds=None,
                               top_k=12, debug_file=None, already_delayed=False,
-                              call_graph: str = "none") -> HotspotReport:
+                              call_graph: str = "none", recorded_ids: dict[str, str] | None = None) -> HotspotReport:
     """Join samples to one ELF. DWARF-unwound perf callers are reported as return
     address - 1 (to symbolize the call), so +1 restores the raw return PC; that
     PC must still end exactly at a decoded call instruction to be accepted."""
@@ -659,11 +750,20 @@ def instructions_from_samples(samples, mappings, binary_path, *, warmup_seconds=
     samples = _window(samples, warmup_seconds, sample_seconds, already_delayed=already_delayed)
     if not samples:
         return _unavailable("INSTRUCTION_SAMPLES_UNAVAILABLE: no samples in the selected window.")
-    # Only mappings of this exact file can carry its PCs; a same-named rebuilt
-    # file fails the build-id check above, and a different file fails samefile.
+    # Only mappings of this exact path can carry its PCs, and the build-id perf
+    # recorded for that path at capture time must equal the artifact's: a file
+    # rebuilt in place after recording keeps its path but not its build-id.
     image_maps = [mapping for mapping in mappings if mapping.executable and _same_file(mapping.path, binary)]
     if not image_maps:
         return _unavailable("ARTIFACT_IDENTITY_MISMATCH: no recorded executable mapping of the release artifact.")
+    if recorded_ids is None:
+        return _unavailable("ARTIFACT_IDENTITY_UNVERIFIED: the capture's recorded build-ids could not be read "
+                            "(perf buildid-list); cannot prove the samples came from this artifact.")
+    recorded = {recorded_ids.get(path) for path in {mapping.path for mapping in image_maps}}
+    if recorded != {identity}:
+        found = ", ".join(sorted(item or "none" for item in recorded))
+        return _unavailable(f"ARTIFACT_IDENTITY_MISMATCH: capture recorded build-id {found} for the artifact path, "
+                            f"but {binary} has {identity}.")
     slides = {_load_slide(mapping, metadata) for mapping in image_maps}
     if None in slides or len(slides) != 1:
         return _unavailable("IMAGE_LOAD_AMBIGUOUS: multiple or unmappable runtime mappings of the artifact; "
@@ -673,6 +773,7 @@ def instructions_from_samples(samples, mappings, binary_path, *, warmup_seconds=
     weights: collections.Counter = collections.Counter()
     caller_weights: dict[int, collections.Counter] = collections.defaultdict(collections.Counter)
     pids = set()
+    unmapped_pids = set()
     total = 0
     unjoined = 0
     for sample in samples:
@@ -681,8 +782,12 @@ def instructions_from_samples(samples, mappings, binary_path, *, warmup_seconds=
             unjoined += 1
             continue
         leaf = sample.frames[0]
-        mapping = _mapping_for(image_maps, sample.pid, leaf.ip)
+        mapping = _mapping_for(image_maps, sample.pid, leaf.ip, time_ns=sample.time_ns)
         if mapping is None:
+            # A forked child inherits the image without new MMAP events; its PCs
+            # cannot be joined, but it is still another process running the artifact.
+            if leaf.dso and leaf.dso.startswith("/") and _same_file(leaf.dso, binary):
+                unmapped_pids.add(sample.pid)
             continue
         pids.add(sample.pid)
         weights[leaf.ip] += 1
@@ -691,14 +796,15 @@ def instructions_from_samples(samples, mappings, binary_path, *, warmup_seconds=
             caller = sample.frames[1]
             if call_graph == "none":
                 native = NativeCaller(unavailable_reason="Capture has no call graph")
-            elif _mapping_for(image_maps, sample.pid, caller.ip) is not None:
+            elif _mapping_for(image_maps, sample.pid, caller.ip, time_ns=sample.time_ns) is not None:
                 return_pc = caller.ip + 1 if call_graph == "dwarf" else caller.ip
                 native = NativeCaller(return_pc, identity, metadata.architecture, runtime_load_address)
             else:
                 native = NativeCaller(unavailable_reason="Native caller is outside the selected artifact")
         caller_weights[leaf.ip][native] += 1
-    if len(pids) > 1:
-        return _unavailable("TARGET_PROCESS_AMBIGUOUS: expected one process executing the selected artifact.")
+    if len(pids | unmapped_pids) > 1:
+        return _unavailable("TARGET_PROCESS_AMBIGUOUS: expected one process executing the selected artifact "
+                            f"(saw {len(pids | unmapped_pids)}, including forked children without load mappings).")
     entries, _, hotspot_warnings = hotspots_from_samples(samples, mappings, top_k=top_k, include_system=True)
     for entry in entries:  # Instruction heat is CPU-sample share, not wall leverage.
         entry.amdahl_speedup_if_1_5x = entry.amdahl_speedup_if_2_0x = entry.amdahl_max_ceiling = None

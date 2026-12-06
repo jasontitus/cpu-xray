@@ -8,14 +8,14 @@
  *        Runs Sattolo single-cycle random pointer-chase latency ladder (4 KiB .. max_kb)
  *        measuring exact nanoseconds/load AND hardware cycles/load (via RUSAGE_INFO_V6),
  *        plus MLP=1 vs MLP=8 parallel pointer-chase speedup and streaming read GB/s.
- *   3. `cpu_runner exec [--cwd DIR] [--stdout FILE] [--pin-cpu N] -- <prog> [args...]`
+ *   3. `cpu_runner exec [--cwd DIR] [--stdout FILE] [--pin-cpu LIST] -- <prog> [args...]`
  *        macOS: executes `<prog>` under QOS_CLASS_USER_INTERACTIVE, captures child hardware
  *        `cycles`, `instructions`, `p_cycles`, `p_instructions`, `energy_nj`, and `wall_ns`
  *        using `waitid(WNOWAIT)` + `proc_pid_rusage(RUSAGE_INFO_V6)` before reaping.
  *        Linux: attaches `perf_event_open` counters (hardware cycles/instructions when
  *        the PMU is exposed, per-PMU cycles on hybrid hosts, and the task-clock CPU-time
  *        software counter) to the gated child with enable_on_exec + inherit, then reads
- *        them after exit. `--pin-cpu` applies sched_setaffinity (Linux only).
+ *        them after exit. `--pin-cpu 2` / `2,3` / `2-3` applies sched_setaffinity (Linux only).
  */
 
 #if defined(__linux__) && !defined(_GNU_SOURCE)
@@ -165,6 +165,10 @@ static int open_counter(uint32_t type, uint64_t config, pid_t pid, int on_exec) 
     attr.exclude_kernel = 1;
     attr.exclude_hv = 1;
     attr.enable_on_exec = on_exec ? 1 : 0;
+    /* Detect multiplexing: a PMU shared with other perf users (or a vPMU with
+       few counters) time-slices events, and raw counts then cover different
+       intervals. read_counter() rejects such counts instead of scaling them. */
+    attr.read_format = PERF_FORMAT_TOTAL_TIME_ENABLED | PERF_FORMAT_TOTAL_TIME_RUNNING;
     int fd = (int)perf_open(&attr, pid, -1);
     if (fd < 0 && type == PERF_TYPE_SOFTWARE) {
         /* Software counters do not need exclude_kernel under paranoid<=2 but some
@@ -179,13 +183,29 @@ static int open_counter(uint32_t type, uint64_t config, pid_t pid, int on_exec) 
     return fd;
 }
 
-static uint64_t read_counter(int fd, int *ok) {
-    uint64_t value = 0;
-    if (fd < 0 || read(fd, &value, sizeof(value)) != (ssize_t)sizeof(value)) {
+/* Hybrid cpu_core/cpu_atom events only run while the task is on that core
+   type, so running < enabled is expected there; their sum covers the run. */
+static uint64_t read_hybrid_counter(int fd, int *ok) {
+    uint64_t data[3] = {0, 0, 0};
+    if (fd < 0 || read(fd, data, sizeof(data)) != (ssize_t)sizeof(data)) {
         if (ok) *ok = 0;
         return 0;
     }
-    return value;
+    return data[0];
+}
+
+static uint64_t read_counter(int fd, int *ok) {
+    uint64_t data[3] = {0, 0, 0}; /* value, time_enabled, time_running */
+    if (fd < 0 || read(fd, data, sizeof(data)) != (ssize_t)sizeof(data)) {
+        if (ok) *ok = 0;
+        return 0;
+    }
+    if (data[2] < data[1]) {
+        /* Multiplexed: the counter ran for only part of the workload. */
+        if (ok) *ok = 0;
+        return 0;
+    }
+    return data[0];
 }
 
 static int read_pmu_type(const char *name) {
@@ -255,10 +275,10 @@ static hw_counters_t linux_counters_read(linux_counters_t *c) {
     int ok = 1;
     if (c->hybrid) {
         int core_ok = 1, atom_ok = 1;
-        uint64_t core = read_counter(c->core_cycles_fd, &core_ok);
-        uint64_t atom = read_counter(c->atom_cycles_fd, &atom_ok);
-        out.instructions = read_counter(c->instructions_fd, &ok);
-        out.instructions += read_counter(c->atom_instructions_fd, &ok);
+        uint64_t core = read_hybrid_counter(c->core_cycles_fd, &core_ok);
+        uint64_t atom = read_hybrid_counter(c->atom_cycles_fd, &atom_ok);
+        out.instructions = read_hybrid_counter(c->instructions_fd, &ok);
+        out.instructions += read_hybrid_counter(c->atom_instructions_fd, &ok);
         out.cycles = (core_ok ? core : 0) + (atom_ok ? atom : 0);
         out.p_cycles = core_ok ? core : 0;
         ok = ok && core_ok && atom_ok;
@@ -688,7 +708,33 @@ static int cmd_mem_ladder(int max_kb) {
     return 0;
 }
 
-static int cmd_exec(const char *cwd, char **child_argv, const char *stdout_path, int pin_cpu) {
+#if defined(__linux__)
+/* Parse "N", "N,M" and "N-M" lists (as normalized by the Python driver). */
+static int parse_cpu_list(const char *text, cpu_set_t *set) {
+    CPU_ZERO(set);
+    const char *p = text;
+    int count = 0;
+    while (*p) {
+        char *end = NULL;
+        long lo = strtol(p, &end, 10);
+        if (end == p || lo < 0 || lo >= CPU_SETSIZE) return -1;
+        long hi = lo;
+        p = end;
+        if (*p == '-') {
+            const char *start = p + 1;
+            hi = strtol(start, &end, 10);
+            if (end == start || hi < lo || hi >= CPU_SETSIZE) return -1;
+            p = end;
+        }
+        for (long cpu = lo; cpu <= hi; cpu++) { CPU_SET((int)cpu, set); count++; }
+        if (*p == ',') p++;
+        else if (*p != '\0') return -1;
+    }
+    return count > 0 ? 0 : -1;
+}
+#endif
+
+static int cmd_exec(const char *cwd, char **child_argv, const char *stdout_path, const char *pin_cpus) {
     promote_qos();
 #if defined(__linux__)
     /* The child waits on this pipe until counters are attached to it, so
@@ -698,17 +744,19 @@ static int cmd_exec(const char *cwd, char **child_argv, const char *stdout_path,
         fprintf(stderr, "{\"ok\":false,\"error\":\"pipe_failed\"}\n");
         return 1;
     }
-    if (pin_cpu >= 0) {
+    if (pin_cpus) {
         cpu_set_t set;
-        CPU_ZERO(&set);
-        CPU_SET(pin_cpu, &set);
+        if (parse_cpu_list(pin_cpus, &set) != 0) {
+            fprintf(stderr, "{\"ok\":false,\"error\":\"invalid_pin_cpu\"}\n");
+            return 1;
+        }
         if (sched_setaffinity(0, sizeof(set), &set) != 0) {
             fprintf(stderr, "{\"ok\":false,\"error\":\"pin_cpu_failed\"}\n");
             return 1;
         }
     }
 #else
-    if (pin_cpu >= 0) {
+    if (pin_cpus) {
         fprintf(stderr, "{\"ok\":false,\"error\":\"pin_cpu_unsupported\"}\n");
         return 1;
     }
@@ -830,7 +878,7 @@ static int cmd_exec(const char *cwd, char **child_argv, const char *stdout_path,
         ",\"ipc\":%.4f,\"p_cycles\":%" PRIu64 ",\"p_instructions\":%" PRIu64
         ",\"residency_known\":%s,\"pcore_cycle_share\":%s,\"energy_valid\":%s,\"energy_nj\":%s"
         ",\"peak_phys_footprint_bytes\":%" PRIu64 ",\"pageins\":%" PRIu64
-        ",\"task_clock_ns\":%s,\"counter_source\":\"%s\",\"pinned_cpu\":%d}\n",
+        ",\"task_clock_ns\":%s,\"counter_source\":\"%s\",\"pinned_cpus\":\"%s\"}\n",
         (exit_code == 0) ? "true" : "false",
         wrc,
         exit_code,
@@ -851,14 +899,14 @@ static int cmd_exec(const char *cwd, char **child_argv, const char *stdout_path,
         hc.pageins,
         task_clock,
         counter_source,
-        pin_cpu
+        pin_cpus ? pin_cpus : ""
     );
     return (exit_code == 0) ? 0 : 2;
 }
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        fprintf(stderr, "Usage: cpu_runner <host-info | mem-ladder [max_kb] | exec [--cwd DIR] [--stdout FILE] [--pin-cpu N] -- cmd ...>\n");
+        fprintf(stderr, "Usage: cpu_runner <host-info | mem-ladder [max_kb] | exec [--cwd DIR] [--stdout FILE] [--pin-cpu LIST] -- cmd ...>\n");
         return 1;
     }
     if (strcmp(argv[1], "host-info") == 0) {
@@ -871,7 +919,7 @@ int main(int argc, char **argv) {
     if (strcmp(argv[1], "exec") == 0) {
         const char *cwd = NULL;
         const char *stdout_path = NULL;
-        int pin_cpu = -1;
+        const char *pin_cpus = NULL;
         int i = 2;
         while (i < argc) {
             if (strcmp(argv[i], "--") == 0) {
@@ -884,13 +932,18 @@ int main(int argc, char **argv) {
                 stdout_path = argv[i + 1];
                 i += 2;
             } else if (strcmp(argv[i], "--pin-cpu") == 0 && i + 1 < argc) {
-                char *end = NULL;
-                long value = strtol(argv[i + 1], &end, 10);
-                if (!end || *end != '\0' || value < 0 || value > 65535) {
+                const char *q = argv[i + 1];
+                if (!*q) {
                     fprintf(stderr, "{\"ok\":false,\"error\":\"invalid_pin_cpu\"}\n");
                     return 1;
                 }
-                pin_cpu = (int)value;
+                for (; *q; q++) {
+                    if (!((*q >= '0' && *q <= '9') || *q == ',' || *q == '-')) {
+                        fprintf(stderr, "{\"ok\":false,\"error\":\"invalid_pin_cpu\"}\n");
+                        return 1;
+                    }
+                }
+                pin_cpus = argv[i + 1];
                 i += 2;
             } else {
                 break;
@@ -900,7 +953,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, "{\"ok\":false,\"error\":\"missing_exec_argv\"}\n");
             return 1;
         }
-        return cmd_exec(cwd, &argv[i], stdout_path, pin_cpu);
+        return cmd_exec(cwd, &argv[i], stdout_path, pin_cpus);
     }
     fprintf(stderr, "{\"ok\":false,\"error\":\"unknown_subcommand\"}\n");
     return 1;

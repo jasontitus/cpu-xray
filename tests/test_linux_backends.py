@@ -92,6 +92,83 @@ class PerfScriptParsingTests(unittest.TestCase):
             self.assertFalse(linux_perf.is_perf_data(Path(d) / "missing"))
 
 
+class PerfReviewRegressionTests(unittest.TestCase):
+    def test_lone_inlined_row_is_the_physical_frame(self):
+        text = (f"   7/7      1.000000:     100 cpu-clock: \n"
+                f"\t    1010 work (inlined)\n\t    1010 work.constprop.0 (inlined)\n\t    1200 main ({BINARY})\n")
+        samples, _ = linux_perf.parse_perf_script(text)
+        self.assertEqual([f.ip for f in samples[0].frames], [0x1010, 0x1200])
+        self.assertEqual(samples[0].frames[0].symbol, "work")
+
+    def test_system_dsos_hidden_by_file_name(self):
+        for name in ("libc.so.6", "ld-linux-x86-64.so.2", "libstdc++.so.6", "/usr/lib/libm.so.6", "[kernel.kallsyms]"):
+            self.assertTrue(linux_perf._SYSTEM_DSO_RE.match(name), name)
+        self.assertFalse(linux_perf._SYSTEM_DSO_RE.match("zstd"))
+
+    def test_lld_unaligned_text_segment_slide(self):
+        # lld: R at offset 0 (vaddr 0), R+X at unaligned offset 0x5c0 (vaddr 0x15c0); kernel maps R+X with pgoff 0.
+        metadata = SimpleNamespace(segments=[(0x0, 0x5c0, 0x0), (0x15c0, 0x3000, 0x5c0)],
+                                   executable_ranges=[(0x15c0, 0x3000)])
+        mapping = linux_perf.PerfMapping(1, 0x555500001000, 0x2000, 0x0, "/x", True, 0)
+        slide = linux_perf._load_slide(mapping, metadata)
+        self.assertEqual(slide, 0x555500000000)
+        self.assertEqual(linux_perf._object_address(mapping, metadata, 0x555500001727), 0x1727)
+        self.assertEqual(0x1727 + slide, 0x555500001727)
+
+    def test_gnu_ld_slide_unchanged(self):
+        metadata = SimpleNamespace(segments=[(0x0, 0x800, 0x0), (0x1000, 0x2000, 0x1000)], executable_ranges=[(0x1000, 0x2000)])
+        mapping = linux_perf.PerfMapping(1, 0x7000, 0x1000, 0x1000, "/x", True, 0)
+        self.assertEqual(linux_perf._load_slide(mapping, metadata), 0x6000)
+
+    def test_mapping_lookup_respects_sample_time(self):
+        old = linux_perf.PerfMapping(1, 0x1000, 0x1000, 0, "/old", True, 10)
+        new = linux_perf.PerfMapping(1, 0x1000, 0x1000, 0, "/new", True, 20)
+        self.assertEqual(linux_perf._mapping_for([old, new], 1, 0x1800, time_ns=15).path, "/old")
+        self.assertEqual(linux_perf._mapping_for([old, new], 1, 0x1800, time_ns=25).path, "/new")
+        self.assertIsNone(linux_perf._mapping_for([old, new], 1, 0x1800, time_ns=5))
+        index = linux_perf._MappingIndex([old, new])
+        self.assertEqual(index.find(1, 0x1800, 15).path, "/old")
+        self.assertEqual(index.find(1, 0x1800, 25).path, "/new")
+
+    def test_hotspots_weight_samples_by_period(self):
+        samples, mappings = linux_perf.parse_perf_script(
+            "   1/1      1.000000:     900 cpu-clock:  1000 heavy ([unknown])\n\n"
+            "   2/2      1.100000:     100 cpu-clock:  2000 light ([unknown])\n")
+        with patch.object(linux_perf, "demangle_symbols", side_effect=lambda names: {n: n for n in names}):
+            entries, total, _ = linux_perf.hotspots_from_samples(samples, mappings, include_system=True)
+        self.assertEqual(total, 1000.0)
+        self.assertEqual({e.symbol: e.exclusive_pct for e in entries}, {"heavy": 90.0, "light": 10.0})
+
+    @unittest.skipUnless(shutil.which("cc") and platform.machine() in ("x86_64", "AMD64"), "x86-64 C compiler required")
+    def test_rebuilt_artifact_fails_recorded_build_id_check(self):
+        with tempfile.TemporaryDirectory() as d:
+            source, binary = Path(d) / "k.c", Path(d) / "k"
+            source.write_text("int main(void){return 0;}\n")
+            subprocess.run(["cc", "-Wl,--build-id=sha1", str(source), "-o", str(binary)], check=True)
+            with binary.open("rb") as stream:
+                identity = sampled_code._read_image(stream, "x86_64").image_uuid
+            mapping = linux_perf.PerfMapping(5, 0x555500001000, 0x1000, 0x1000, str(binary), True, 0)
+            sample = linux_perf.PerfSample(5, 5, 1, 1, "cpu-clock", [linux_perf.PerfFrame(0x555500001000, "main", str(binary))])
+            stale = linux_perf.instructions_from_samples([sample], [mapping], binary, recorded_ids={str(binary): "AB" * 20})
+            self.assertIn("ARTIFACT_IDENTITY_MISMATCH", stale.warnings[0])
+            unknown = linux_perf.instructions_from_samples([sample], [mapping], binary, recorded_ids=None)
+            self.assertIn("ARTIFACT_IDENTITY_UNVERIFIED", unknown.warnings[0])
+            forked = linux_perf.PerfSample(6, 6, 2, 1, "cpu-clock", [linux_perf.PerfFrame(0x555500001004, "main", str(binary))])
+            both = linux_perf.instructions_from_samples([sample, forked], [mapping], binary,
+                                                        recorded_ids={str(binary): identity})
+            self.assertIn("TARGET_PROCESS_AMBIGUOUS", both.warnings[0])
+
+    def test_call_graph_mode_ignores_workload_argv(self):
+        header = "# cmdline : /usr/bin/perf record -o x.data -F 999 -- /opt/dwarf-tools/bench -g\n"
+        with patch.object(linux_perf, "find_perf", return_value="/usr/bin/perf"), \
+             patch.object(linux_perf.subprocess, "run", return_value=SimpleNamespace(stdout=header, returncode=0)):
+            self.assertEqual(linux_perf.recorded_call_graph(Path("x.data")), "none")
+        header = "# cmdline : /usr/bin/perf record -o x.data --call-graph dwarf,16384 -- ./bench\n"
+        with patch.object(linux_perf, "find_perf", return_value="/usr/bin/perf"), \
+             patch.object(linux_perf.subprocess, "run", return_value=SimpleNamespace(stdout=header, returncode=0)):
+            self.assertEqual(linux_perf.recorded_call_graph(Path("x.data")), "dwarf")
+
+
 class ImageIdentityTests(unittest.TestCase):
     def test_normalize_image_id(self):
         self.assertEqual(sampled_code.normalize_image_id("0123456789abcdef0123456789abcdef"),
@@ -275,6 +352,15 @@ class CachegrindTests(unittest.TestCase):
         self.assertFalse(report.available)
         self.assertIn("valgrind", report.unavailable_reason)
 
+    def test_comparison_matches_functions_across_build_trees(self):
+        def report(root, ir):
+            row = cachegrind.SimulationRow("hot", f"{root}/lib/compress/hot.c", None, {"Ir": ir, "Bcm": 1, "D1mr": 0})
+            return cachegrind.SimulationReport(True, ["x"], totals={"Ir": ir}, functions=[row])
+        comparison = cachegrind.compare_simulations(report("/src/base", 100), report("/src/cand", 90))
+        self.assertEqual(len(comparison["function_deltas"]), 1)
+        delta = comparison["function_deltas"][0]
+        self.assertEqual((delta["file"], delta["ir_delta"], delta["complete"]), ("compress/hot.c", -10, True))
+
     @unittest.skipUnless(shutil.which("valgrind"), "valgrind required")
     def test_live_simulation_and_comparison(self):
         base = cachegrind.simulate_command(["/bin/true"], top_k=3)
@@ -303,9 +389,22 @@ class LinuxRunnerTests(unittest.TestCase):
         cpu = sorted(os.sched_getaffinity(0))[0]
         try:
             sample = exec_with_counters(["true"], label="t", timeout_s=60, pin_cpu=cpu)
+            pair = exec_with_counters(["true"], label="t", timeout_s=60, pin_cpu=sorted(os.sched_getaffinity(0))[:2])
         except RuntimeError as error:
             self.skipTest(f"native runner unavailable: {error}")
-        self.assertEqual(sample.pinned_cpu, cpu)
+        self.assertEqual(sample.pinned_cpus, str(cpu))
+        self.assertEqual(pair.exit_code, 0, pair.error)
+        self.assertEqual(pair.pinned_cpus, ",".join(str(c) for c in sorted(os.sched_getaffinity(0))[:2]))
+
+    def test_cpu_list_normalization(self):
+        from cpu_xray.profiler import normalize_cpu_list
+        self.assertEqual(normalize_cpu_list("3,1-2"), "1,2,3")
+        self.assertEqual(normalize_cpu_list([4, 2, 4]), "2,4")
+        self.assertEqual(normalize_cpu_list(0), "0")
+        self.assertIsNone(normalize_cpu_list(None))
+        for bad in ("", "a", "3-1", "-1", True, [], ["1"]):
+            with self.assertRaises(ValueError):
+                normalize_cpu_list(bad)
 
 
 if __name__ == "__main__":
