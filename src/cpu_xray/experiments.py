@@ -77,6 +77,9 @@ def run_experiment_matrix(manifest_path: str | Path, bundle_path: str | Path) ->
     for name, value in (("timeout_seconds", timeout), ("wait_quiet_seconds", quiet_wait)):
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0 or (name == "timeout_seconds" and value == 0):
             raise ValueError(f"Invalid {name}")
+    pin_cpu = spec.get("pin_cpu")
+    if pin_cpu is not None and (type(pin_cpu) is not int or pin_cpu < 0):
+        raise ValueError("Invalid pin_cpu: expected a nonnegative logical CPU index")
     candidate_ids = []
     for candidate in candidates:
         if not isinstance(candidate, dict):
@@ -218,7 +221,7 @@ def run_experiment_matrix(manifest_path: str | Path, bundle_path: str | Path) ->
             result = run_abba_comparison(
                 [str(base_binary), *args], [str(binary), *args], rounds=count,
                 cwd=root, fixed_work=True, timeout_s=timeout, wait_quiet_s=quiet_wait,
-                control=True,
+                control=True, pin_cpu=pin_cpu,
             )
             row["measurement"] = result.to_dict()
             if "work" in case:

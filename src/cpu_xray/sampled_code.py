@@ -1,4 +1,4 @@
-"""Exact sampled Mach-O instructions and their supplied DWARF inline chains."""
+"""Exact sampled Mach-O/ELF instructions and their supplied DWARF inline chains."""
 from __future__ import annotations
 
 from bisect import bisect_right
@@ -96,6 +96,12 @@ class SampledCodeReport:
 
 @dataclass
 class _MachO:
+    """Verified runtime-image identity (Mach-O slice or ELF file).
+
+    `image_uuid` is the Mach-O LC_UUID or the normalized ELF GNU build-id.
+    `text_address` is the preferred image base (Mach-O __TEXT, lowest ELF PT_LOAD).
+    `segments` maps file-backed virtual ranges to file offsets (ELF only).
+    """
     image_uuid: str
     architecture: str
     text_address: int
@@ -104,6 +110,153 @@ class _MachO:
     slice_size: int
     section_names: set[str]
     function_starts: list[int]
+    format: str = "macho"
+    segments: list[tuple[int, int, int]] = field(default_factory=list)
+
+
+_Image = _MachO
+
+
+def normalize_image_id(value: Any) -> str:
+    """Canonical image identity: an upper-case UUID, or an upper-case hex build-id.
+
+    Mach-O LC_UUID values (and 16-byte build-ids) use UUID formatting; longer
+    GNU build-ids (usually 20-byte SHA-1) use plain upper-case hex.
+    """
+    if not isinstance(value, str):
+        raise ValueError("Image identity must be a string")
+    text = value.strip()
+    compact = text.replace("-", "")
+    if not re.fullmatch(r"[0-9A-Fa-f]+", compact or "x"):
+        raise ValueError(f"Invalid image identity: {value!r}")
+    if len(compact) == 32:
+        return str(uuid.UUID(compact)).upper()
+    if "-" in text or len(compact) % 2 or not 8 <= len(compact) <= 128:
+        raise ValueError(f"Invalid image identity: {value!r}")
+    return compact.upper()
+
+
+_ELF_MACHINES = {62: "x86_64", 183: "arm64"}
+
+
+def _read_elf(stream: BinaryIO, architecture: str, *, debug_artifact: bool = False) -> _MachO:
+    """Read a 64-bit ELF image's build-id, load layout, executable sections and functions."""
+    stream.seek(0, 2)
+    size = stream.tell()
+
+    def read_at(offset: int, count: int) -> bytes:
+        if offset < 0 or count < 0 or offset + count > size:
+            raise ValueError("Truncated ELF artifact")
+        stream.seek(offset)
+        data = stream.read(count)
+        if len(data) != count:
+            raise ValueError("Truncated ELF artifact")
+        return data
+
+    ident = read_at(0, 16)
+    if ident[:4] != b"\x7fELF":
+        raise ValueError("Unsupported artifact format: expected ELF")
+    if ident[4] != 2:
+        raise ValueError("Unsupported ELF artifact: expected ELFCLASS64")
+    endian = {1: "<", 2: ">"}.get(ident[5])
+    if endian is None:
+        raise ValueError("Unsupported ELF data encoding")
+    (e_type, e_machine, _, _, e_phoff, e_shoff, _, _, e_phentsize, e_phnum,
+     e_shentsize, e_shnum, e_shstrndx) = struct.unpack(endian + "HHIQQQIHHHHHH", read_at(16, 48))
+    actual_arch = _ELF_MACHINES.get(e_machine, "")
+    # ELF has no x86_64h/arm64e subtype; accept those names for their base ISA.
+    requested = {"x86_64h": "x86_64", "arm64e": "arm64"}.get(architecture, architecture)
+    if not actual_arch or actual_arch != requested:
+        raise _ArchitectureMismatch(f"ELF architecture mismatch: sampled {architecture}, artifact {actual_arch or 'unsupported'}")
+    if e_type not in (2, 3):
+        raise ValueError("Unsupported ELF artifact: expected a linked executable or shared object")
+    segments: list[tuple[int, int, int]] = []
+    load_addresses: list[int] = []
+    notes: list[tuple[int, int]] = []
+    if e_phnum and e_phentsize < 56:
+        raise ValueError("Invalid ELF program header size")
+    for index in range(e_phnum):
+        p_type, p_flags, p_offset, p_vaddr, _, p_filesz, p_memsz, _ = struct.unpack(
+            endian + "IIQQQQQQ", read_at(e_phoff + index * e_phentsize, 56))
+        if p_type == 1:  # PT_LOAD
+            if p_filesz > p_memsz:
+                raise ValueError("Invalid ELF PT_LOAD sizes")
+            load_addresses.append(p_vaddr)
+            if p_filesz and not debug_artifact:
+                if p_offset + p_filesz > size:
+                    raise ValueError("ELF PT_LOAD exceeds the file")
+                segments.append((p_vaddr, p_vaddr + p_filesz, p_offset))
+        elif p_type == 4 and p_filesz and p_offset + p_filesz <= size:  # PT_NOTE
+            notes.append((p_offset, p_filesz))
+    sections = []
+    if e_shnum and e_shentsize < 64:
+        raise ValueError("Invalid ELF section header size")
+    for index in range(e_shnum):
+        sections.append(struct.unpack(endian + "IIQQQQIIQQ", read_at(e_shoff + index * e_shentsize, 64)))
+    names = b""
+    if sections and e_shstrndx < len(sections):
+        _, sh_type, _, _, sh_offset, sh_size, *_ = sections[e_shstrndx]
+        if sh_type != 8:
+            names = read_at(sh_offset, sh_size)
+
+    def section_name(offset: int) -> str:
+        end = names.find(b"\0", offset)
+        return names[offset:end if end >= 0 else len(names)].decode("ascii", "replace") if offset < len(names) else ""
+
+    executable_ranges = []
+    section_names = set()
+    symbol_tables = {}
+    for sh_name, sh_type, sh_flags, sh_addr, sh_offset, sh_size, sh_link, _, _, sh_entsize in sections:
+        if sh_type == 7 and sh_size and sh_offset + sh_size <= size:  # SHT_NOTE
+            notes.append((sh_offset, sh_size))
+        if sh_flags & 0x6 == 0x6 and sh_size:  # SHF_ALLOC | SHF_EXECINSTR
+            executable_ranges.append((sh_addr, sh_addr + sh_size))
+            section_names.add(section_name(sh_name))
+        if sh_type in (2, 11) and sh_type != 8 and sh_entsize >= 24 and sh_link < len(sections):
+            symbol_tables[sh_type] = (sh_offset, sh_size, sh_entsize, sections[sh_link])
+    build_id = ""
+    for offset, length in notes:
+        data = read_at(offset, length)
+        cursor = 0
+        while cursor + 12 <= len(data):
+            namesz, descsz, note_type = struct.unpack_from(endian + "III", data, cursor)
+            name_start = cursor + 12
+            desc_start = name_start + ((namesz + 3) & ~3)
+            desc_end = desc_start + descsz
+            if desc_end > len(data):
+                break
+            if note_type == 3 and data[name_start:name_start + namesz].rstrip(b"\0") == b"GNU" and descsz:
+                build_id = data[desc_start:desc_end].hex()
+                break
+            cursor = desc_start + ((descsz + 3) & ~3)
+        if build_id:
+            break
+    if not build_id:
+        raise ValueError("ELF GNU build-id note is missing; link with --build-id to make identity verifiable")
+    function_starts: set[int] = set()
+    table = symbol_tables.get(2) or symbol_tables.get(11)  # prefer .symtab over .dynsym
+    if table is not None:
+        sym_offset, sym_size, sym_entsize, strtab = table
+        if sym_offset + sym_size <= size and strtab[1] != 8:
+            symbols = read_at(sym_offset, sym_size)
+            for cursor in range(0, len(symbols) - sym_entsize + 1, sym_entsize):
+                _, st_info, _, st_shndx, st_value, _ = struct.unpack_from(endian + "IBBHQQ", symbols, cursor)
+                if st_info & 0xF == 2 and st_shndx and st_value:  # STT_FUNC, defined
+                    if any(start <= st_value < end for start, end in executable_ranges):
+                        function_starts.add(st_value)
+    if not load_addresses:
+        raise ValueError("ELF artifact has no PT_LOAD segments")
+    return _MachO(normalize_image_id(build_id), actual_arch, min(load_addresses) & ~0xFFF,
+                  sorted(executable_ranges), 0, size, section_names, sorted(function_starts),
+                  format="elf", segments=sorted(segments))
+
+
+def _read_image(stream: BinaryIO, architecture: str, *, debug_artifact: bool = False) -> _MachO:
+    """Dispatch on file magic: ELF or (universal) Mach-O."""
+    stream.seek(0)
+    if stream.read(4) == b"\x7fELF":
+        return _read_elf(stream, architecture, debug_artifact=debug_artifact)
+    return _read_macho(stream, architecture, debug_artifact=debug_artifact)
 
 
 def _architecture(cpu: int, subtype: int) -> str:
@@ -253,14 +406,15 @@ def _select_debug_artifact(path: Path, architecture: str, image_uuid: str) -> tu
     for member in members:
         try:
             with member.open("rb") as stream:
-                metadata = _read_macho(stream, architecture, debug_artifact=True)
+                metadata = _read_image(stream, architecture, debug_artifact=True)
         except _ArchitectureMismatch as error:
             mismatches.append(str(error))
             continue
         except (OSError, ValueError) as error:
             raise ValueError(f"Debug artifact member {member} is missing or malformed: {error}") from error
         if metadata.image_uuid != image_uuid:
-            mismatches.append(f"Mach-O UUID mismatch: sampled {image_uuid}, debug artifact {metadata.image_uuid}")
+            label = "ELF build-id" if metadata.format == "elf" else "Mach-O UUID"
+            mismatches.append(f"{label} mismatch: sampled {image_uuid}, debug artifact {metadata.image_uuid}")
             continue
         matches.append((member, metadata))
     if not matches:
@@ -470,7 +624,9 @@ def _run_tool(command: list[str], *, input_text: str | None = None) -> tuple[str
 
 
 def _disassemble_artifact(tool: str, path: Path, metadata: _MachO, *, raw_bytes: bool = False) -> tuple[str, str]:
-    command = [tool, "--disassemble", "--demangle", f"--arch={metadata.architecture}"]
+    command = [tool, "--disassemble", "--demangle"]
+    if metadata.format != "elf":
+        command.append(f"--arch={metadata.architecture}")
     if not raw_bytes:
         command.append("--no-show-raw-insn")
     if not metadata.slice_offset:
@@ -587,9 +743,9 @@ def resolve_sampled_code(
         return report
 
     try:
-        requested_uuid = str(uuid.UUID(image_uuid)).upper()
+        requested_uuid = normalize_image_id(image_uuid)
     except (ValueError, AttributeError):
-        return unavailable("Sampled image UUID is missing or invalid")
+        return unavailable("Sampled image UUID/build-id is missing or invalid")
     report.image_uuid = requested_uuid
     if architecture not in ("arm64", "arm64e", "x86_64", "x86_64h"):
         return unavailable(f"Unsupported sampled architecture: {architecture}")
@@ -599,15 +755,23 @@ def resolve_sampled_code(
             for block in iter(lambda: stream.read(1024 * 1024), b""):
                 digest.update(block)
             report.artifact_sha256 = digest.hexdigest()
-            metadata = _read_macho(stream, architecture)
+            metadata = _read_image(stream, architecture)
     except (OSError, ValueError) as error:
         return unavailable(f"Artifact identity unavailable: {error}")
     if metadata.image_uuid != requested_uuid:
-        return unavailable(f"Mach-O UUID mismatch: sampled {requested_uuid}, artifact {metadata.image_uuid}")
+        label = "ELF build-id" if metadata.format == "elf" else "Mach-O UUID"
+        return unavailable(f"{label} mismatch: sampled {requested_uuid}, artifact {metadata.image_uuid}")
     debug_path = None
     debug_reason = ""
     try:
-        selected = Path(debug_file).expanduser().resolve() if debug_file is not None else Path(f"{path}.dSYM")
+        if debug_file is not None:
+            selected = Path(debug_file).expanduser().resolve()
+        elif metadata.format == "elf":
+            # Distribution convention for separate debug files keyed by build-id.
+            build_id = metadata.image_uuid.replace("-", "").lower()
+            selected = Path("/usr/lib/debug/.build-id") / build_id[:2] / f"{build_id[2:]}.debug"
+        else:
+            selected = Path(f"{path}.dSYM")
         if debug_file is not None or selected.exists() or selected.is_symlink():
             debug_path, debug_metadata, debug_digest = _select_debug_artifact(selected, architecture, requested_uuid)
             report.debug_artifact_path = str(debug_path)
@@ -622,7 +786,7 @@ def resolve_sampled_code(
         if context.unavailable_reason:
             continue
         try:
-            caller_uuid = str(uuid.UUID(native.image_uuid)).upper()
+            caller_uuid = normalize_image_id(native.image_uuid)
         except (ValueError, AttributeError):
             caller_uuid = ""
         if (caller_uuid != requested_uuid or native.architecture != architecture
@@ -704,7 +868,8 @@ def resolve_sampled_code(
         report.warnings.append(dwarf_reason)
     incomplete = [address for address in sorted(symbol_addresses)
                   if address not in frames or frames[address][1]]
-    if incomplete and not debug_reason:
+    # atos is a macOS Mach-O tool; ELF evidence relies on llvm-symbolizer alone.
+    if incomplete and not debug_reason and metadata.format != "elf":
         atos = _find_llvm_tool("atos")
         # argv stays bounded even for traces with many thousands of unique PCs.
         # There is no total address cap and no per-address inline-frame cap.
@@ -793,10 +958,11 @@ def resolve_sampled_code(
 
 
 def read_artifact_identity(binary_path: str | Path, architecture: str) -> tuple[str, int]:
-    """Return the selected Mach-O slice's UUID and preferred __TEXT address.
+    """Return the selected image's UUID/build-id and preferred base address.
 
+    Mach-O: LC_UUID and __TEXT. ELF: GNU build-id and lowest PT_LOAD address.
     Invalid/unsupported images raise ValueError; file access errors raise OSError.
     """
     with Path(binary_path).expanduser().open("rb") as stream:
-        metadata = _read_macho(stream, architecture)
+        metadata = _read_image(stream, architecture)
     return metadata.image_uuid, metadata.text_address

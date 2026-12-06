@@ -69,7 +69,8 @@ class TestSampling(unittest.TestCase):
         with TemporaryDirectory() as d:
             sampler = Path(d) / "sample"
             sampler.touch()
-            with patch("cpu_xray.hotspot.exec_with_counters", return_value=counter), \
+            with patch("cpu_xray.hotspot.platform.system", return_value="Darwin"), \
+                 patch("cpu_xray.hotspot.exec_with_counters", return_value=counter), \
                  patch("cpu_xray.hotspot.shutil.which", return_value=str(sampler)), \
                  patch("cpu_xray.hotspot.subprocess.Popen", return_value=child) as launch, \
                  patch("cpu_xray.hotspot.subprocess.run", side_effect=sample), \

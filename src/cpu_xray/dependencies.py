@@ -36,7 +36,13 @@ PACKSSWB PACKSSDW PACKUSWB PACKUSDW PMULLW PMULLD PMULUDQ PMADDWD PMADDUBSW
 PMINUB PMINSW PMINUD PMINSD PMAXUB PMAXSW PMAXUD PMAXSD
 PTEST PMOVMSKB SHUFPS SHUFPD ADDPS ADDPD SUBPS SUBPD MULPS MULPD DIVPS DIVPD
 ANDPS ANDPD ANDNPS ANDNPD ORPS ORPD XORPS XORPD
+SHL SHR SAR ROL ROR SHLX SHRX SARX RORX ANDN BLSR BLSI BLSMSK BZHI PDEP PEXT
+TZCNT LZCNT POPCNT MOVD MOVQ
+SETA SETAE SETB SETBE SETE SETNE SETG SETGE SETL SETLE SETO SETNO SETP SETNP SETS SETNS
+CMOVA CMOVAE CMOVB CMOVBE CMOVE CMOVNE CMOVG CMOVGE CMOVL CMOVLE CMOVO CMOVNO CMOVP CMOVNP CMOVS CMOVNS
 JMP JA JAE JB JBE JE JNE JG JGE JL JLE JO JNO JP JNP JS JNS JRCXZ JECXZ""".split()
+_X86_CMOV = [name for name in _X86 if name.startswith("CMOV")]
+_X86_SHIFT_FLAGS = ["SHL", "SHR", "SAR", "ROL", "ROR"]
 _ARM = """ADD ADDS ADC ADCS SUB SUBS SBC SBCS NEG NEGS NGC NGCS CMP CMN
 AND ANDS ORR ORN EOR EON BIC BICS TST MOV MOVZ MOVN MOVK MVN
 MUL MADD MSUB MNEG SMULL UMULL SMADDL UMADDL SMSUBL UMSUBL
@@ -167,6 +173,27 @@ def _accesses(insn, isa, cs, constants, aliases):
                     ("ADDPS", "ADDPD", "SUBPS", "SUBPD", "MULPS", "MULPD", "DIVPS", "DIVPD",
                      "VADDPS", "VADDPD", "VSUBPS", "VSUBPD", "VMULPS", "VMULPD", "VDIVPS", "VDIVPD")}:
         unproven.append("MXCSR control/status and exception-state dependencies are not represented by decoder register metadata")
+    conditional_flags = False
+    if isa == "x86_64":
+        if insn.id in {getattr(constants, "X86_INS_" + name) for name in _X86_CMOV}:
+            # CMOVcc keeps the old destination when its condition is false, so the
+            # result depends on that value. Capstone 5 marks the destination write-only.
+            if not operands or operands[0].type != cs.CS_OP_REG:
+                raise ValueError("Unsupported CMOVcc operand form")
+            if not access[0] & cs.CS_AC_READ:
+                access[0] |= cs.CS_AC_READ
+                if operands[0].reg not in reads:
+                    reads.append(operands[0].reg)
+                adjustments.append({
+                    "reason": "CMOVcc preserves its destination when the condition is false; added the destination read omitted by Capstone 5",
+                    "reference": "Intel SDM Vol. 2A, CMOVcc",
+                })
+        elif insn.id in {getattr(constants, "X86_INS_" + name) for name in _X86_SHIFT_FLAGS}:
+            # Flags are unchanged for a zero masked count and OF is undefined above
+            # one; with a register count neither case is static. Treat every flag
+            # write as undefined so no consumer is credited to a definite producer.
+            conditional_flags = True
+            unproven.append("Shift/rotate flag updates depend on the masked count; flag writes are treated as undefined")
     spans = {"reads": [], "writes": []}
     opcode = 0
     if isa == "x86_64":
@@ -213,7 +240,8 @@ def _accesses(insn, isa, cs, constants, aliases):
             if flags & (mask("TEST") | mask("PRIOR")):
                 spans["reads"].append(_span("flags." + name.lower(), 0, 1))
             if flags & (mask("MODIFY") | mask("SET") | mask("RESET") | mask("UNDEFINED")):
-                spans["writes"].append(_span("flags." + name.lower(), 0, 1, defined=not bool(flags & mask("UNDEFINED"))))
+                spans["writes"].append(_span("flags." + name.lower(), 0, 1,
+                                             defined=not conditional_flags and not bool(flags & mask("UNDEFINED"))))
         if any(name in ("eflags", "rflags") for name in raw_reads) and not any(s["register"].startswith("flags.") for s in spans["reads"]):
             raise ValueError("Decoder omitted flag-read effects")
         if any(name in ("eflags", "rflags") for name in raw_writes) and not any(s["register"].startswith("flags.") for s in spans["writes"]):
@@ -342,6 +370,10 @@ def _release_bytes(artifact, instructions) -> list[tuple[int, bytes]]:
     metadata = artifact.metadata
     path = Path(artifact.region.provenance["artifact"])
     with path.open("rb") as stream:
+        if getattr(metadata, "format", "macho") == "elf":
+            # The verified ELF reader already mapped file-backed PT_LOAD ranges.
+            segments = [(start, end, offset) for start, end, offset in metadata.segments]
+            return _segment_bytes(stream, metadata, segments, instructions)
         stream.seek(metadata.slice_offset)
         header = stream.read(32)
         if len(header) != 32 or struct.unpack_from("<I", header)[0] != 0xFEEDFACF:
@@ -367,16 +399,21 @@ def _release_bytes(artifact, instructions) -> list[tuple[int, bytes]]:
                     raise ValueError("Release segment exceeds verified slice")
                 segments.append((vmaddr, vmaddr + filesize, fileoff))
             cursor += length
-        encodings = []
-        for item in instructions:
-            matches = [offset + item.address - start for start, end, offset in segments if start <= item.address and item.address + item.size <= end]
-            if len(matches) != 1 or not any(start <= item.address and item.address + item.size <= end for start, end in metadata.executable_ranges):
-                raise ValueError(f"Instruction bytes lack unique executable mapping: {hex(item.address)}")
-            stream.seek(metadata.slice_offset + matches[0])
-            raw = stream.read(item.size)
-            if len(raw) != item.size:
-                raise ValueError(f"Truncated instruction bytes at {hex(item.address)}")
-            encodings.append((item.address, raw))
+        return _segment_bytes(stream, metadata, segments, instructions)
+
+
+def _segment_bytes(stream, metadata, segments, instructions) -> list[tuple[int, bytes]]:
+    """Read each instruction's bytes through exactly one file-backed segment."""
+    encodings = []
+    for item in instructions:
+        matches = [offset + item.address - start for start, end, offset in segments if start <= item.address and item.address + item.size <= end]
+        if len(matches) != 1 or not any(start <= item.address and item.address + item.size <= end for start, end in metadata.executable_ranges):
+            raise ValueError(f"Instruction bytes lack unique executable mapping: {hex(item.address)}")
+        stream.seek(metadata.slice_offset + matches[0])
+        raw = stream.read(item.size)
+        if len(raw) != item.size:
+            raise ValueError(f"Truncated instruction bytes at {hex(item.address)}")
+        encodings.append((item.address, raw))
     return encodings
 
 

@@ -83,6 +83,7 @@ class TestInstructionCLI(unittest.TestCase):
             ["./bench", "input with spaces", "--iterations", "20"],
             cwd="/release", sample_seconds=3, warmup_seconds=0.5,
             top_k=2, trace_output="/tmp/kept.trace", debug_file="/symbols/bench.dSYM",
+            call_graph="dwarf",
         )
         self.assertIn("Artifact: /release/bench", text)
         self.assertIn("SHA-256=" + "a" * 64, text)
@@ -200,7 +201,7 @@ class TestInstructionCLI(unittest.TestCase):
         self.assertEqual((status, error), (0, ""))
         acquire.assert_called_once_with(
             ["bench", "arg"], cwd=None, sample_seconds=1, top_k=10,
-            include_system=True, warmup_seconds=0.25,
+            include_system=True, warmup_seconds=0.25, call_graph="dwarf", trace_output=None,
         )
         self.assertIn("mode=live_sample, total=7 samples", text)
         self.assertNotIn("Sampled release instructions", text)
@@ -247,6 +248,7 @@ class TestInstructionCLI(unittest.TestCase):
                 out, err = StringIO(), StringIO()
                 stack.enter_context(redirect_stdout(out))
                 stack.enter_context(redirect_stderr(err))
+                stack.enter_context(patch.object(cli.sys, "platform", "darwin"))
                 self.assertEqual(cli.main(["discover", *arguments]), 2)
                 self.assertIn(message, err.getvalue())
                 self.assertEqual(out.getvalue(), "")

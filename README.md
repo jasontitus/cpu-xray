@@ -60,9 +60,11 @@ Requires macOS or Linux with Clang (`/usr/bin/clang`) and Python 3.9+. Rust anal
 |---|---|---|
 | Static Rust/C/C++ analysis, compiler diagnostics, differential parity | Supported with the required compiler/target libraries | Supported with the required compiler/target libraries |
 | ABBA wall timing; memory-ladder ns/load, MLP, streaming bandwidth | Supported | Supported |
-| Child PMU cycles/instructions and P-core residency | Available when the OS/hardware supplies them | Unavailable in the current backend |
-| Verified optimization acceptance / `--apply-winner` | Requires valid PMU/residency evidence and all acceptance gates | Cannot pass the PMU/residency acceptance gate |
-| Live stack sampling / exact-PC Time Profiler capture | Requires macOS sampling tools / Xcode | Unavailable in the current backend |
+| Child PMU cycles/instructions and P-core residency | Available when the OS/hardware supplies them | `perf_event_open` cycles/instructions (inherited by all threads and descendants; hybrid `cpu_core`/`cpu_atom` summed) when a PMU is exposed; residency only on homogeneous or fully measured hybrid hosts |
+| CPU time without a PMU (most VMs) | — | `task-clock` + `wait4` user/sys/RSS, reported as advisory `cpu_time_evidence` in `abba` (never acceptance) |
+| Verified optimization acceptance / `--apply-winner` | Requires valid PMU/residency evidence and all acceptance gates | Same gates; passes only on hosts that expose a hardware PMU |
+| Live stack sampling / exact-PC capture | Requires macOS sampling tools / Xcode | `perf record` (DWARF or frame-pointer call graphs), `perf.data` import, ELF/GNU build-id identity |
+| Deterministic instruction / simulated branch & cache counts | — | `simulate` (Valgrind Cachegrind); diagnostic only, no AVX-512 |
 
 Energy and unavailable memory-probe cycle latencies are nullable: unavailable telemetry is not a measured zero. Wall-time memory latency remains usable without PMU cycles. A CPU profile is a static model, not a promise that the host exposes counters. Unknown CPU names are errors; use a listed ID or explicit alias.
 
@@ -370,11 +372,11 @@ inspection and fixed-work validation. Wider vectors are not automatically faster
 Register width does not establish lane utilization, runtime feature support,
 cache misses, spills, frequency throttling or all required ISA extensions.
 
-Live profiling uses the host's actual ISA and the existing macOS sampling
-backend. ARM hosts can measure NEON, not AVX-512. Cross-target compiler
+Live profiling uses the host's actual ISA (macOS `sample`/`xctrace`, Linux
+`perf`). ARM hosts can measure NEON, not AVX-512. Cross-target compiler
 analysis is static only; AVX-512 execution needs compatible x86 hardware and
-OS-enabled state, plus correct runtime dispatch. Existing Linux live-sampling
-and hardware-acceptance limitations still apply.
+OS-enabled state, plus correct runtime dispatch. Hardware acceptance still
+requires an exposed PMU.
 
 
 ### Build-aware C/C++ extraction
@@ -467,6 +469,44 @@ requires a verified call site and at least one caller frame with a known source
 line. An outer caller may be known while the helper or inner inline line remains
 unavailable. Missing/ambiguous unwind or call-boundary evidence stays explicit.
 
+### Linux: perf, ELF and Cachegrind
+
+`discover` uses `perf record` on Linux. CPU X-Ray locates a working `perf`
+(`CPU_XRAY_PERF`, `PATH`, then versioned `/usr/lib/linux-tools*/perf`, because
+distribution wrappers refuse unmatched kernels), samples `cycles` when the PMU
+allows it and otherwise the `cpu-clock` software timer (reported as
+`SAMPLING_EVENT_CPU_CLOCK`). DWARF unwinding (`--call-graph dwarf`, default)
+recovers callers in frame-pointer-less release builds; `fp` and `none` are
+cheaper. Inline frames come from `llvm-symbolizer`, so hotspot rows name the
+innermost inlined function and its source line.
+
+```bash
+# Function/line hotspots; keep perf.data for later re-import.
+cpu-xray discover --seconds 3 --warmup-seconds 0.5 --trace-output /tmp/w.data -- ./bench args
+cpu-xray discover --trace /tmp/w.data            # perf.data is detected by its magic
+# Exact sampled instructions from the release ELF (GNU build-id verified).
+cpu-xray discover --instructions --json --seconds 3 -- ./bench args > profile.json
+cpu-xray analyze-simd --sampled-profile profile.json --source src/hot.c --function hot --cpu local
+# Fixed-work A/B timing with CPU pinning and advisory task-clock CPU time.
+cpu-xray abba --base "./base args" --cand "./cand args" --rounds 10 --fixed-work --pin-cpu 2
+# Exact instruction counts plus simulated branch/cache misses per function and line.
+cpu-xray simulate -- ./bench fixed-work-args
+cpu-xray simulate --base "./base args" --cand "./cand args"
+```
+
+ELF images are identified by their GNU build-id (binaries without one are
+rejected). `PERF_RECORD_MMAP2` events and `PT_LOAD` segments give the load slide;
+debug files are taken from `--debug-file` or `/usr/lib/debug/.build-id/`.
+Instruction import refuses captures in which several processes executed the
+artifact. Recognized Intel server cores (Sapphire/Emerald Rapids, by CPUID
+family/model) resolve `--cpu local` to a microarchitecture-level model whose
+core count and cache sizes are overlaid from sysfs; unknown CPUs still fail closed.
+
+Cachegrind counts are exact instructions but **modeled** caches and branch
+predictors (no prefetchers, no TAGE-class predictor, no timing). They help on
+PMU-less hosts to locate mispredict- and miss-heavy lines and to check whether a
+candidate removed work; they never substitute for release timing.
+
 Sampling identifies where execution was observed, **not causal cache-miss, branch-mispredict, or stall-event counts**. PMU counters cover a separate whole-process run, not the sampled interval. Keep the target alive through warmup plus capture; Time Profiler can stop the target at its time limit, so inspect capture/exit warnings rather than treating a saved trace as proof of successful workload completion.
 
 ---
@@ -491,6 +531,8 @@ M5 Max uses `apple-m5` compiler identity and 18 performance-class cores
 | `intel_kabylake` | `x86`, `nuc8i7hvk`, `skylake` | `x86_64` | 4-wide, `256b` AVX2+BMI2 | `32 KiB` / `256 KiB` / `8 MiB` L3 | 10 |
 | `amd_zen4` | `zen4` | `x86_64` | 6-wide, `512b` AVX-512+VBMI2 | `32 KiB` / `1 MiB` / `32 MiB` L3 | 32 |
 | `amd_zen5` | `zen5` | `x86_64` | 8-wide, `512b` AVX-512+VBMI2 | `48 KiB` / `1 MiB` / `32 MiB` L3 | 44 |
+| `intel_sapphirerapids` | `spr`, `sapphirerapids` | `x86_64` | 6-wide, `512b` AVX-512+AMX | `48 KiB` / `2 MiB` / sysfs L3 | 16 |
+| `intel_emeraldrapids` | `emr`, `emeraldrapids` | `x86_64` | 6-wide, `512b` AVX-512+AMX | `48 KiB` / `2 MiB` / sysfs L3 | 16 |
 | `neoverse_v2` | `grace` | `aarch64` | 8-wide, `4x 128b` NEON+SVE2 | `64 KiB` / `1 MiB` / `114 MiB` L3 | 24 |
 | `graviton4` | — | `aarch64` | 8-wide, `4x 128b` NEON+SVE2 | `64 KiB` / `2 MiB` / `32 MiB` modeled SLC | 24 |
 

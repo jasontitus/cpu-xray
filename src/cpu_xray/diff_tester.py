@@ -242,12 +242,15 @@ def _probe(binary: Path, args: list[str], timeout: float) -> tuple[list[dict[str
     except ValueError as exc:
         records, category, error = [], "EXEC_FAILED", f"Malformed verification output: {exc}"
     if process.returncode:
-        error = process.stderr.strip()[-600:] or f"exit={process.returncode}"
-        category = ("CANARY_OOB_OVERWRITE" if "CANARY_OOB" in error else
-                    "INVALID_RETURN_LENGTH" if "BAD_RET" in error else
-                    "ROUNDTRIP_FAIL" if "ROUNDTRIP_FAIL" in error else
-                    "CORPUS_READ_FAILED" if "CORPUS_READ_FAILED" in error else
-                    "PANIC_OR_CRASH" if process.returncode < 0 or "panicked" in error else "EXEC_FAILED")
+        # Classify on the whole stderr: with RUST_BACKTRACE set, the backtrace pushes the
+        # "panicked at" line out of the truncated tail kept for display.
+        full = process.stderr
+        error = full.strip()[-600:] or f"exit={process.returncode}"
+        category = ("CANARY_OOB_OVERWRITE" if "CANARY_OOB" in full else
+                    "INVALID_RETURN_LENGTH" if "BAD_RET" in full else
+                    "ROUNDTRIP_FAIL" if "ROUNDTRIP_FAIL" in full else
+                    "CORPUS_READ_FAILED" if "CORPUS_READ_FAILED" in full else
+                    "PANIC_OR_CRASH" if process.returncode < 0 or "panicked" in full else "EXEC_FAILED")
     return records, category, error
 
 

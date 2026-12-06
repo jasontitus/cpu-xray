@@ -222,6 +222,8 @@ pub fn pointer_chase(ring: &[u32; 65536], mut idx: usize, steps: usize) -> usize
                 encoding="utf-8",
             )
             p_simd = analyze_source_function(rs_file, "simd_tile_xor", cpu="m2_max")
+            if "target may not be installed" in (p_simd.unavailable_reason or ""):
+                self.skipTest("rustc aarch64 standard library is not installed on this host")
             self.assertGreaterEqual(p_simd.loop_max_simd_bits, 128)
             est_simd = evaluate_cpu_cost(p_simd, "m2_max", working_set_kb=32.0, forbid_unsafe=True)
             if est_simd.ranking_eligible:

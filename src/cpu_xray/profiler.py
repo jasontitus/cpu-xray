@@ -116,6 +116,14 @@ class ExecSample:
     residency_known: bool = False
     timed_out: bool = False
     error: str | None = None
+    # Linux perf_event task-clock (scheduled CPU time of the workload and all of
+    # its threads/descendants). Software counter: available without a PMU, but it
+    # measures CPU time, not cycles, so it never satisfies hardware gates.
+    task_clock_ms: float | None = None
+    user_ms: float | None = None
+    sys_ms: float | None = None
+    counter_source: str = ""
+    pinned_cpu: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -145,6 +153,11 @@ class ABBAResult:
     fixed_work: bool = False
     controls: list[ABBAResult] = field(default_factory=list)
     uncertainty: dict[str, Any] = field(default_factory=dict)
+    # Secondary, explicitly non-hardware evidence (Linux task-clock CPU time).
+    # It is reported for PMU-less hosts such as most VMs; it never changes
+    # `verdict` or the acceptance gate, which require hardware cycles.
+    cpu_time_evidence: dict[str, Any] = field(default_factory=dict)
+    pinned_cpu: int | None = None
 
     def compute_uncertainty(self) -> dict[str, Any]:
         """Refresh paired-round diagnostics without changing the existing acceptance gates.
@@ -354,8 +367,15 @@ def exec_with_counters(
     cwd: str | Path | None = None,
     stdout_path: str | Path | None = None,
     timeout_s: float = 60.0,
+    pin_cpu: int | None = None,
 ) -> ExecSample:
-    """Execute `argv` once under `cpu_runner exec` and return hardware PMU counters."""
+    """Execute `argv` once under `cpu_runner exec` and return hardware PMU counters.
+
+    `pin_cpu` binds the workload (and its descendants) to one logical CPU with
+    sched_setaffinity on Linux; it is rejected on other platforms.
+    """
+    if pin_cpu is not None and (not isinstance(pin_cpu, int) or pin_cpu < 0):
+        raise ValueError("pin_cpu must be a nonnegative CPU index")
     try:
         runner = build_cpu_runner()
         cmd = [str(runner), "exec"]
@@ -363,6 +383,8 @@ def exec_with_counters(
             cmd.extend(["--cwd", str(cwd)])
         if stdout_path is not None:
             cmd.extend(["--stdout", str(stdout_path)])
+        if pin_cpu is not None:
+            cmd.extend(["--pin-cpu", str(pin_cpu)])
         cmd.append("--")
         cmd.extend(argv)
         proc = _exec_runner(cmd, timeout_s)
@@ -373,6 +395,7 @@ def exec_with_counters(
             timed_out=True, error=str(exc),
         )
     if not proc.stdout.strip():
+        detail = proc.stderr.strip()
         return ExecSample(
             label=label,
             exit_code=proc.returncode or 1,
@@ -383,6 +406,7 @@ def exec_with_counters(
             pcore_cycle_share=None,
             energy_mj=None,
             peak_rss_mb=0.0,
+            error=detail or None,
         )
     raw = json.loads(proc.stdout.strip().splitlines()[-1])
     return ExecSample(
@@ -401,7 +425,81 @@ def exec_with_counters(
         peak_rss_mb=round(float(raw.get("peak_phys_footprint_bytes", 0)) / (1024.0 * 1024.0), 2),
         pmu_ok=raw.get("pmu_ok") is True,
         residency_known=raw.get("residency_known") is True,
+        task_clock_ms=(float(raw["task_clock_ns"]) / 1e6
+                       if isinstance(raw.get("task_clock_ns"), (int, float)) and raw["task_clock_ns"] > 0 else None),
+        user_ms=float(raw["user_ns"]) / 1e6 if isinstance(raw.get("user_ns"), (int, float)) else None,
+        sys_ms=float(raw["sys_ns"]) / 1e6 if isinstance(raw.get("sys_ns"), (int, float)) else None,
+        counter_source=str(raw.get("counter_source") or ("proc_pid_rusage" if raw.get("pmu_ok") is True else "none")),
+        pinned_cpu=(int(raw["pinned_cpu"]) if isinstance(raw.get("pinned_cpu"), int) and raw["pinned_cpu"] >= 0 else None),
     )
+
+
+def _cpu_time_evidence(base: list[ExecSample], cand: list[ExecSample], *, fixed_work: bool,
+                       min_meaningful_speedup: float) -> dict[str, Any]:
+    """Summarize task-clock CPU time when every sample carries it.
+
+    This is secondary evidence for hosts that expose no PMU (common in VMs). It
+    is CPU time, not cycles: frequency changes, SMT contention and hypervisor
+    steal time are not separated from code effects. Its verdict is advisory and
+    never feeds `verdict` or `accepts_optimization`.
+    """
+    samples = [*base, *cand]
+    if not base or not cand or any(s.task_clock_ms is None or s.task_clock_ms <= 0 for s in samples):
+        return {"available": False, "reason": "task-clock CPU time is unavailable for at least one sample"}
+
+    def cv(values: list[float]) -> float:
+        if len(values) < 2:
+            return 0.0
+        mean = statistics.mean(values)
+        return statistics.stdev(values) / mean * 100.0 if mean > 0 else 0.0
+
+    b = statistics.median(s.task_clock_ms for s in base)
+    c = statistics.median(s.task_clock_ms for s in cand)
+    speedup = b / c if c > 0 else 0.0
+    noise = max(cv([s.task_clock_ms for s in base]), cv([s.task_clock_ms for s in cand]))
+    if not fixed_work:
+        verdict = "FIXED_WORK_UNCONFIRMED"
+    elif noise > 8.0:
+        verdict = "CPU_TIME_NOISY"
+    elif speedup >= min_meaningful_speedup:
+        verdict = "CPU_TIME_FASTER"
+    elif speedup <= 1.0 / min_meaningful_speedup:
+        verdict = "CPU_TIME_REGRESSION"
+    else:
+        verdict = "CPU_TIME_NEAR_PARITY"
+    log_ratios = []
+    # Same block pairing as the hardware uncertainty: each round has two of each.
+    for index in range(0, min(len(base), len(cand)) - 1, 2):
+        pair_b = base[index:index + 2]
+        pair_c = cand[index:index + 2]
+        if len(pair_b) == 2 and len(pair_c) == 2:
+            gb = math.sqrt(pair_b[0].task_clock_ms * pair_b[1].task_clock_ms)
+            gc = math.sqrt(pair_c[0].task_clock_ms * pair_c[1].task_clock_ms)
+            log_ratios.append(math.log(gb / gc))
+    interval = None
+    if len(log_ratios) >= 5:
+        rng = random.Random(0)
+        draws = sorted(
+            statistics.mean(rng.choice(log_ratios) for _ in log_ratios) for _ in range(10_000)
+        )
+        lo = draws[int(0.025 * (len(draws) - 1))]
+        hi = draws[int(0.975 * (len(draws) - 1))]
+        interval = {"lower": math.exp(lo), "upper": math.exp(hi), "method": "paired_round_percentile_bootstrap"}
+    return {
+        "available": True,
+        "metric": "task_clock_ms",
+        "baseline_median_ms": round(b, 3),
+        "candidate_median_ms": round(c, 3),
+        "cpu_time_speedup": speedup,
+        "noise_cv_pct": noise,
+        "speedup_95pct_interval": interval,
+        "verdict": verdict,
+        "advisory_only": True,
+        "limitations": [
+            "Software task-clock CPU time, not hardware cycles; frequency, SMT and hypervisor steal are not separated.",
+            "Advisory evidence only: it does not change the hardware verdict or acceptance gate.",
+        ],
+    }
 
 
 def run_abba_comparison(
@@ -418,6 +516,7 @@ def run_abba_comparison(
     fixed_work: bool = False,
     wait_quiet_s: float = 0.0,
     control: bool = False,
+    pin_cpu: int | None = None,
 ) -> ABBAResult:
     """Compare directly executed binaries; fixed_work attests equal iteration/input work, not equal time."""
     if not math.isfinite(wait_quiet_s) or wait_quiet_s < 0:
@@ -470,7 +569,7 @@ def run_abba_comparison(
         result = run_abba_comparison(
             baseline_argv, baseline_argv, rounds=rounds, warmup=warmup, cwd=cwd,
             baseline_label=f"{phase}_baseline_A", candidate_label=f"{phase}_baseline_B",
-            fixed_work=True, timeout_s=timeout_s,
+            fixed_work=True, timeout_s=timeout_s, pin_cpu=pin_cpu,
         )
         controls.append(result)
         passed = (
@@ -492,7 +591,7 @@ def run_abba_comparison(
     if warmup:
         warmups: list[ExecSample] = []
         for label, argv in ((baseline_label, baseline_argv), (candidate_label, candidate_argv)):
-            sample = exec_with_counters(argv, label=f"{label}_warmup", cwd=cwd, timeout_s=timeout_s)
+            sample = exec_with_counters(argv, label=f"{label}_warmup", cwd=cwd, timeout_s=timeout_s, pin_cpu=pin_cpu)
             warmups.append(sample)
             if sample.exit_code != 0:
                 return failed(warmups, 0, f"{sample.label}: {sample.error or f'exited with code {sample.exit_code}'}")
@@ -515,7 +614,7 @@ def run_abba_comparison(
              (candidate_label, candidate_argv, cand_samples)]
         )
         for lbl, argv, bucket in order:
-            s = exec_with_counters(argv, label=lbl, cwd=cwd, timeout_s=timeout_s)
+            s = exec_with_counters(argv, label=lbl, cwd=cwd, timeout_s=timeout_s, pin_cpu=pin_cpu)
             samples.append(s)
             if s.exit_code != 0:
                 return failed(samples, r + 1, f"{lbl}: {s.error or f'exited with code {s.exit_code}'}")
@@ -601,6 +700,9 @@ def run_abba_comparison(
         quiet_for_timing=quiet,
         fixed_work=fixed_work,
         controls=controls,
+        cpu_time_evidence=_cpu_time_evidence(base_samples, cand_samples, fixed_work=fixed_work,
+                                             min_meaningful_speedup=min_meaningful_speedup),
+        pinned_cpu=pin_cpu,
     )
     if control and not run_control("after"):
         result.ok = False

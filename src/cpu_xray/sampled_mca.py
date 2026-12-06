@@ -13,9 +13,11 @@ import math
 from pathlib import Path
 import re
 from typing import Any
-import uuid
 
 from . import sampled_code as sampled
+
+# Sampled-instruction capture modes: macOS Time Profiler and Linux perf.
+INSTRUCTION_PROFILE_MODES = frozenset({"xctrace:instructions", "perf:instructions"})
 
 
 @dataclass
@@ -468,7 +470,7 @@ def select_sampled_region(profile_path: str | Path, function_name: str, source_p
         source = Path(source_path).expanduser().resolve()
         document = json.loads(Path(profile_path).expanduser().read_text(), object_pairs_hook=_unique_object,
                               parse_constant=_nonfinite)
-        if not isinstance(document, dict) or document.get("mode") != "xctrace:instructions":
+        if not isinstance(document, dict) or document.get("mode") not in INSTRUCTION_PROFILE_MODES:
             raise ValueError("Expected discover --instructions JSON evidence")
         report = document.get("sampled_code")
         if not isinstance(report, dict) or report.get("available") is not True:
@@ -484,11 +486,11 @@ def select_sampled_region(profile_path: str | Path, function_name: str, source_p
         if digest != report.get("artifact_sha256"):
             raise ValueError("Retained release artifact SHA256 mismatch")
         with artifact.open("rb") as stream:
-            metadata = sampled._read_macho(stream, architecture)
+            metadata = sampled._read_image(stream, architecture)
         if not isinstance(report.get("image_uuid"), str):
-            raise ValueError("Malformed sampled Mach-O UUID")
-        if metadata.image_uuid != str(uuid.UUID(report.get("image_uuid", ""))).upper():
-            raise ValueError("Retained release Mach-O UUID mismatch")
+            raise ValueError("Malformed sampled image UUID/build-id")
+        if metadata.image_uuid != sampled.normalize_image_id(report.get("image_uuid", "")):
+            raise ValueError("Retained release image UUID/build-id mismatch")
         debug_path = report.get("debug_artifact_path", "")
         if not isinstance(debug_path, str):
             raise ValueError("Malformed DWARF artifact path")

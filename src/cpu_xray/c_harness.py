@@ -296,7 +296,14 @@ def _compile_harness_binary(
 
     proc = _exec_runner([cc, *common_flags, *obj_paths, "-o", str(out_bin)], 45)
     if proc.returncode != 0:
-        return False, proc.stderr.strip()[-600:]
+        error = proc.stderr.strip()[-600:]
+        if "undefined reference" in proc.stderr or "Undefined symbols" in proc.stderr:
+            given = {p.resolve() for p in src_paths}
+            assembly = sorted({str(a) for p in src_paths for a in p.parent.glob("*.S") if a.resolve() not in given})
+            if assembly:
+                error += ("\nHint: unresolved symbols may be defined in assembly sources next to the inputs; "
+                          "pass them as additional sources: " + " ".join(assembly[:6]))
+        return False, error
     return True, ""
 
 

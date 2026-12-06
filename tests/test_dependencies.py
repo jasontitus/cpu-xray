@@ -224,7 +224,7 @@ class DependencyTests(unittest.TestCase):
         self.assertIn("rbx", records[0]["decoder_reads"])
 
     def test_unsupported_semantics_never_bridge_a_chain(self):
-        for raw in ("480f44c1", "48d3e0", "e800000000", "ffe0", "0f05", "e2fe", "64 48 8b 00", "62f17d48efc1"):
+        for raw in ("48d1d0", "480fc1c3", "e800000000", "ffe0", "0f05", "e2fe", "64 48 8b 00", "62f17d48efc1"):
             with self.subTest(raw=raw), self.assertRaises(ValueError):
                 self.cycle(["4801d0", raw, "4889c3"])
 
