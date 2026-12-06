@@ -637,17 +637,20 @@ def run_abba_comparison(
             # candidate's CPU-time evidence carries a control result.
             # The A/A passes when its paired interval contains 1.0 (no
             # systematic bias between identical runs); its half-width is the
-            # resolution a candidate effect has to exceed.
+            # resolution a candidate effect has to exceed. Without an interval
+            # (fewer than 5 rounds) the control is inconclusive, not failed.
             evidence = result.cpu_time_evidence or {}
             interval = evidence.get("speedup_95pct_interval") if evidence.get("available") else None
-            cpu_passed = bool(interval and interval["lower"] <= 1.0 <= interval["upper"])
+            cpu_passed = None if not interval else interval["lower"] <= 1.0 <= interval["upper"]
             cpu_controls[phase] = {
                 "passed": cpu_passed, "cpu_time_speedup": evidence.get("cpu_time_speedup"),
                 "speedup_95pct_interval": interval,
                 "resolution": max(interval["upper"] - 1.0, 1.0 - interval["lower"]) if interval else None,
             }
+            outcome = ("inconclusive: a paired interval needs at least 5 rounds" if cpu_passed is None
+                       else "passed" if cpu_passed else "failed")
             warnings.append(f"AA_CONTROL_HARDWARE_UNAVAILABLE({phase}): no hardware counters; the A/A control "
-                            f"was judged on advisory CPU time only ({'passed' if cpu_passed else 'failed'}).")
+                            f"was judged on advisory CPU time only ({outcome}).")
             return True
         if not passed:
             warnings.append(f"AA_CONTROL_FAILED({phase}, verdict={result.verdict}, "
@@ -785,14 +788,22 @@ def run_abba_comparison(
                                "A/A control; the hardware verdict is not validated.")
     if cpu_controls and result.cpu_time_evidence.get("available"):
         result.cpu_time_evidence["aa_controls"] = cpu_controls
-        if not all(item["passed"] for item in cpu_controls.values()):
+        outcomes = [item["passed"] for item in cpu_controls.values()]
+        if False in outcomes:
             result.cpu_time_evidence["verdict"] = "CPU_TIME_CONTROL_FAILED"
+        elif None in outcomes:
+            result.cpu_time_evidence["verdict"] = "CPU_TIME_CONTROL_INCONCLUSIVE"
+            result.warnings.append("CPU_TIME_CONTROL_INCONCLUSIVE: the A/A control had too few rounds for a paired "
+                                   "interval; rerun with --rounds 5 or more.")
         else:
             interval = result.cpu_time_evidence.get("speedup_95pct_interval")
             resolution = max((item["resolution"] or 0.0) for item in cpu_controls.values())
-            # An effect inside the A/A's own spread is not distinguishable from it.
-            if interval and result.cpu_time_evidence["verdict"] in ("CPU_TIME_FASTER", "CPU_TIME_REGRESSION") \
-                    and 1.0 - resolution < interval["lower"] and interval["upper"] < 1.0 + resolution:
+            # An effect has to clear the A/A's own spread: identical runs
+            # already drifted by `resolution`, so a bound inside it is not
+            # distinguishable from that drift.
+            verdict = result.cpu_time_evidence["verdict"]
+            if interval and ((verdict == "CPU_TIME_FASTER" and interval["lower"] < 1.0 + resolution)
+                             or (verdict == "CPU_TIME_REGRESSION" and interval["upper"] > 1.0 - resolution)):
                 result.cpu_time_evidence["verdict"] = "CPU_TIME_WITHIN_CONTROL_NOISE"
     result.compute_uncertainty()
     return result

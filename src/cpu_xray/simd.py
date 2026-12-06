@@ -56,9 +56,10 @@ _X86_SCALAR = re.compile(r"(?:movz[bw][wlq]|movs[bwl][wlq]|bswap[lq]?|cltq|cqto|
                          r"prefetch(?:t0|t1|t2|nta|w)?)$|(?:mov(?:abs|sx|sxd|zx)?|lea|add|adc|sub|sbb|imul|mul|idiv|div|inc|dec|neg|not|and|or|xor|cmp|test|shl|shr|sal|sar|rol|ror|shld|shrd|push|pop|call|ret|nop|xchg|bsf|bsr|tzcnt|lzcnt|popcnt|bt|bts|btr|btc)(?:[bwlq])?$|j[a-z]+$|cmov[a-z]+$|set[a-z]+$|(?:leave|endbr64|endbr32|pause|cld|std|ud2)$")
 # Byte loads through a base+index address: the shape of a byte lookup table
 # (`movzbl (%r14,%rbp), %r12d`, `movzx eax, byte ptr [rdi + rcx]`).
-_X86_BYTE_LOAD = re.compile(r"movz(?:bl|bq|bw|x)|movs(?:bl|bq|bw|x)|movb")
-_X86_INDEXED_ADDRESS = re.compile(r"\(\s*%?\w*\s*,\s*%\w+|\[\s*\w+\s*\+\s*\w+\s*(?:\*\s*\d\s*)?[\]+-]|byte ptr \[\s*\w+\s*\+\s*\w+")
-_ARM_INDEXED_BYTE_LOAD = re.compile(r"ldr(?:s)?b")
+_X86_ATT_BYTE_LOAD = re.compile(r"movz(?:bl|bq|bw)|movs(?:bl|bq|bw)|movb")
+_X86_ATT_WORD_LOAD = re.compile(r"movz(?:wl|wq)|movs(?:wl|wq)|movw")
+_X86_REGISTER = re.compile(r"r(?:\d+[dwb]?|[a-d]x|[sd]il?|[sb]pl?|ip)|e(?:[a-d]x|[sd]i|[sb]p|ip)|[a-d][xlh]|[sd]il?|[sb]pl?|ip")
+_ARM_BYTE_LOAD = re.compile(r"ldu?rs?b")
 _X86_FP = re.compile(r"(?:(?:add|sub|mul|div|min|max|sqrt|rsqrt|rcp|round|rndscale|reduce|scalef|getexp|getmant|fixupimm|range|cmp|comi|ucomi)(?:ss|sd|sh)|(?:fmadd|fmsub|fnmadd|fnmsub)(?:132|213|231)(?:ss|sd|sh)|cvt(?:t)?(?:ss2sd|sd2ss|ss2si|sd2si|si2ss|si2sd)(?:l|q)?)$")
 _X86_PACKED_ARITH = re.compile(r"(?:(?:add|sub|mul|div|min|max|sqrt|rsqrt|rcp|round|rndscale|reduce|scalef|getexp|getmant|fixupimm|range|addsub)(?:ps|pd|ph)|(?:fmadd|fmsub|fnmadd|fnmsub|fmaddsub|fmsubadd)(?:132|213|231)(?:ps|pd|ph)|p(?:add|sub)(?:[bwdq]|s[bw]|us[bw])|p(?:mul(?:lw|hw|huw|ld|dq|udq|hrsw)|madd(?:wd|ubsw)|avg[bw]|abs[bwdq]|sign[bwd]|min[su][bwdq]|max[su][bwdq]|sad[bw]|sll[wdq]|srl[wdq]|sra[wdq]|sllv[dq]|srlv[dq]|srav[dq]|rolv?[dq]|rorv?[dq]|dpbusds?|dpwssds?|madd52[lh]uq)|popcnt[bwdq]|plzcnt[dq])$")
 _X86_SHUFFLE = re.compile(r"(?:shuf(?:ps|pd)|p?shuf(?:b|d|hw|lw)|p?unpck(?:h|l)(?:bw|wd|dq|qdq|ps|pd)|perm(?:[bwdq]|[ip][sd]|2[fi]128|[ti]2[bwdq]|ilp[sd])|pblend(?:w|d|vb)|blend(?:ps|pd|vps|vpd)|blendm[ps][sd]|pblendm[bwdq]|broadcast(?:ss|sd|f32x[248]|f64x[248]|i32x[248]|i64x[248])|pbroadcast[bwdq]|(?:insert|extract)(?:[fi]128|[fi](?:32|64)x[248]|ps)|pack(?:sswb|ssdw|uswb|usdw)|ps[rl]ldq)$")
@@ -101,7 +102,10 @@ def _parse(text: str, arm: bool) -> tuple[str, str]:
     fields = text.split(None, 1)
     mnemonic = fields[0]
     operands = fields[1] if len(fields) == 2 else ""
-    if mnemonic in {"lock", "rep", "repe", "repne", "repz", "repnz"}:
+    # Prefixes, including encoding padding objdump spells out
+    # (`data16 data16 data16 mov %fs:0x0,%rax` for TLS access).
+    while mnemonic in {"lock", "rep", "repe", "repne", "repz", "repnz", "data16", "data32", "addr16", "addr32",
+                       "cs", "ds", "es", "ss", "notrack", "bnd", "rex", "rex.w", "xacquire", "xrelease"}:
         fields = operands.split(None, 1)
         mnemonic = fields[0] if fields else ""
         operands = fields[1] if len(fields) == 2 else ""
@@ -172,7 +176,8 @@ def _x86(mnemonic: str, operands: str) -> dict:
         return _result("transfer", "avx", categories=["transfer"],
                        notes=["Vector-register state management, not packed computation."])
     if _X86_SCALAR.fullmatch(mnemonic) and not regs:
-        if "load" in memory and _X86_BYTE_LOAD.fullmatch(mnemonic) and _X86_INDEXED_ADDRESS.search(operands):
+        if "load" in memory and _is_byte_load(mnemonic, operands, False) \
+                and len(_address_registers(operands, False)[0]) >= 2:
             memory.append("indexed_byte_load")
         return _result("scalar", categories=memory)
     if not regs:
@@ -286,7 +291,7 @@ def _arm(mnemonic: str, operands: str) -> dict:
                 width = next((_ELEMENT_BITS[reg[3][-1]] for reg in data_regs if reg[3]), None)
             return _result("transfer", family if vector_data else None,
                            width, scalable, categories)
-        if _ARM_INDEXED_BYTE_LOAD.fullmatch(base) and re.search(r"\[\s*x\d+\s*,\s*[xw]\d+", operands):
+        if _is_byte_load(base, operands, True) and len(_address_registers(operands, True)[0]) >= 2:
             memory.append("indexed_byte_load")
         return _result("scalar", categories=memory)
     if base in {"mov", "movi", "mvni", "fmov", "umov", "smov", "ins"} and regs:
@@ -347,53 +352,117 @@ def _register_family(name: str, arm: bool) -> str:
     return match[1] if match else name
 
 
-_ATT_ADDRESS = re.compile(r"\(\s*(%\w+)?\s*,\s*(%\w+)\s*(?:,\s*(\d))?\s*\)")
+_ATT_ADDRESS = re.compile(r"([^\s,(]*)\(\s*(%\w+)?\s*(?:,\s*(%\w+)\s*(?:,\s*(\w+))?)?\s*\)")
 _INTEL_ADDRESS = re.compile(r"\[([^\]]+)\]")
+_ARM_ADDRESS = re.compile(r"\[\s*(x\d+|sp)\s*(?:,\s*([xw]\d+))?")
 
 
-def _table_access(mnemonic: str, operands: str, arm: bool) -> tuple[str, int] | None:
-    """(index register family, entry bits) of a load through base+index*scale."""
+def _address_registers(operands: str, arm: bool) -> tuple[list[str], bool]:
+    """Registers of the first memory operand (base first, then index) and
+    whether it carries a displacement. Program-counter-relative bases are
+    dropped. Never raises on an unfamiliar address form."""
+    if arm:
+        match = _ARM_ADDRESS.search(operands)
+        if not match:
+            return [], False
+        return [register for register in match.groups() if register], False
+    if "%" in operands:
+        match = _ATT_ADDRESS.search(operands)
+        if not match:
+            return [], False
+        registers = [register.lstrip("%") for register in (match[2], match[3]) if register]
+        # objdump prints an explicit displacement even when it is 0x0: in an
+        # unlinked object that is a relocation (the table's address).
+        return [r for r in registers if r not in {"rip", "eip"}], bool(match[1].strip())
+    match = _INTEL_ADDRESS.search(operands)
+    if not match:
+        return [], False
+    inner = re.sub(r"^\s*\w+:", "", match[1])  # segment override
+    base: list[str] = []
+    index: list[str] = []
+    has_displacement = False
+    for term in re.split(r"[+-]", inner):
+        factors = [factor.strip() for factor in term.split("*")]
+        registers = [factor for factor in factors if _X86_REGISTER.fullmatch(factor)]
+        if not registers:
+            if any(factor and factor not in {"0", "0x0"} for factor in factors):
+                has_displacement = True
+            continue
+        (index if len(factors) > 1 else base).extend(registers)
+    registers = base + index
+    return [r for r in registers if r not in {"rip", "eip"}], has_displacement
+
+
+def _att_destination_bits(mnemonic: str, operands: str) -> int | None:
+    """Width of an unsuffixed AT&T `mov` load from its destination register
+    (objdump drops the suffix when the register implies it)."""
+    if mnemonic != "mov" or "(" not in operands:
+        return None
+    destination = _operands(operands)[-1].lstrip("%")
+    if re.fullmatch(r"[a-d][lh]|[sd]il|[sb]pl|r\d+b", destination):
+        return 8
+    if re.fullmatch(r"[a-d]x|[sd]i|[sb]p|r\d+w", destination):
+        return 16
+    return None
+
+
+def _is_byte_load(mnemonic: str, operands: str, arm: bool) -> bool:
+    if arm:
+        return bool(_ARM_BYTE_LOAD.fullmatch(mnemonic)) and "[" in operands
+    if "%" in operands or "(" in operands:
+        return "(" in operands and (bool(_X86_ATT_BYTE_LOAD.fullmatch(mnemonic))
+                                    or _att_destination_bits(mnemonic, operands) == 8)
+    return mnemonic in {"movzx", "movsx", "mov"} and "byte ptr" in operands
+
+
+def _is_word_load(mnemonic: str, operands: str, arm: bool) -> bool:
+    if arm:
+        return bool(re.fullmatch(r"ldu?rs?h", mnemonic)) and "[" in operands
+    if "%" in operands or "(" in operands:
+        return "(" in operands and (bool(_X86_ATT_WORD_LOAD.fullmatch(mnemonic))
+                                    or _att_destination_bits(mnemonic, operands) == 16)
+    return mnemonic in {"movzx", "movsx", "mov"} and re.search(r"(?<![dqxyz])word ptr", operands) is not None
+
+
+def _table_access(mnemonic: str, operands: str, arm: bool) -> tuple[list[str], int] | None:
+    """(candidate index register families, entry bits) of a table-shaped load.
+
+    Either address register can hold the index: compilers put a loaded byte in
+    the base slot as often as in the index slot (`movzbl (%r10,%r9,1)` with
+    %r10 just loaded). A single register qualifies only with a displacement
+    (`movzbl table(%rax), %eax`, non-PIE code). Entry width comes from the
+    load size, not the address scale."""
     if arm:
         if not _ARM_MEMORY.fullmatch(mnemonic) or not mnemonic.startswith("ld"):
             return None
-        match = re.search(r"\[\s*x\d+\s*,\s*([xw]\d+)(?:\s*,\s*(?:lsl|[us]xtw)\s*#?(\d+)?)?", operands)
-        if not match:
+        registers, _ = _address_registers(operands, True)
+        if len(registers) < 2:
             return None
-        if re.fullmatch(r"ldrs?b|ldurs?b", mnemonic):
+        if _is_byte_load(mnemonic, operands, True):
             bits = 8
-        elif re.fullmatch(r"ldrs?h|ldurs?h", mnemonic):
+        elif _is_word_load(mnemonic, operands, True):
             bits = 16
         else:
             bits = 64 if _operands(operands)[0].startswith("x") else 32
-        return _register_family(match[1], arm), bits
-    parts = _operands(operands)
+        return [_register_family(register, arm) for register in registers], bits
+    registers, has_displacement = _address_registers(operands, False)
+    if not registers or (len(registers) == 1 and not has_displacement):
+        return None
     att = "%" in operands
-    source = parts[0] if att else (parts[-1] if len(parts) > 1 else "")
-    if att:
-        match = _ATT_ADDRESS.search(source)
-        if not match:
-            return None
-        index, scale = match[2], int(match[3] or 1)
-    else:
-        match = _INTEL_ADDRESS.search(source)
-        if not match:
-            return None
-        terms = [term.strip() for term in match[1].split("+")]
-        scaled = [term for term in terms if "*" in term]
-        registers = [term for term in terms if re.fullmatch(r"[a-z][a-z0-9]*", term)]
-        if scaled:
-            index, scale = scaled[0].split("*")[0].strip(), int(scaled[0].split("*")[1].strip(), 0)
-        elif len(registers) >= 2:
-            index, scale = registers[1], 1
-        else:
-            return None
-    if _X86_BYTE_LOAD.fullmatch(mnemonic) or " byte ptr " in f" {operands}":
+    if _is_byte_load(mnemonic, operands, False):
         bits = 8
-    elif re.fullmatch(r"movz(?:w[lq]|x)|movs(?:w[lq])", mnemonic) or "word ptr" in operands and "dword" not in operands:
+    elif _is_word_load(mnemonic, operands, False):
         bits = 16
+    elif att:
+        destination = _operands(operands)[-1].lstrip("%")
+        if mnemonic.endswith("q") or re.fullmatch(r"r(?:\d+|[a-d]x|[sd]i|[sb]p)", destination):
+            bits = 64
+        else:
+            bits = 32
     else:
-        bits = {1: 8, 2: 16, 4: 32, 8: 64}.get(scale, 32)
-    return _register_family(index, arm), bits
+        destination = _operands(operands)[0]
+        bits = 64 if "qword ptr" in operands or re.fullmatch(r"r(?:\d+|[a-d]x|[sd]i|[sb]p)", destination) else 32
+    return [_register_family(register, arm) for register in registers], bits
 
 
 def _small_mask(mnemonic: str, operands: str, arm: bool) -> bool:
@@ -466,19 +535,20 @@ def table_lookups(instructions: Sequence[str], isa: str, *, window: int = 8) -> 
         access = _table_access(base, operands, arm)
         if access is None:
             continue
-        index, bits = access
-        chain_start = None
-        for back in range(position - 1, max(-1, position - 1 - window), -1):
-            prior_mnemonic, prior_operands = parsed[back]
-            if not prior_mnemonic or _destination_register(prior_mnemonic, prior_operands, arm) != index:
-                continue
-            prior_base = prior_mnemonic.partition(".")[0] if arm else prior_mnemonic
-            loaded_byte = (_ARM_INDEXED_BYTE_LOAD.fullmatch(prior_base) if arm else _X86_BYTE_LOAD.fullmatch(prior_mnemonic)) \
-                and ("[" in prior_operands or "(" in prior_operands)
-            if loaded_byte or _small_mask(prior_base, prior_operands, arm):
-                chain_start = back
-            break  # the most recent write to the index register decides
-        if chain_start is None:
+        candidates, bits = access
+        index = None
+        for candidate in candidates:
+            for back in range(position - 1, max(-1, position - 1 - window), -1):
+                prior_mnemonic, prior_operands = parsed[back]
+                if not prior_mnemonic or _destination_register(prior_mnemonic, prior_operands, arm) != candidate:
+                    continue
+                prior_base = prior_mnemonic.partition(".")[0] if arm else prior_mnemonic
+                if _is_byte_load(prior_base, prior_operands, arm) or _small_mask(prior_base, prior_operands, arm):
+                    index = candidate
+                break  # the most recent write to the register decides
+            if index is not None:
+                break
+        if index is None:
             continue
         # Registers the index was computed from (`xor %cl, %r9b` -> c).
         index_sources: set[str] = set()
@@ -520,7 +590,16 @@ def lookup_categories(instructions: Sequence[str], isa: str) -> dict[int, list[s
     return result
 
 
+_X86_NO_REGISTER_WRITE = re.compile(r"(?:cmp|test|bt|push)[bwlq]?|j[a-z]+|call[q]?|ret[q]?|nop[wlq]?|prefetch\w*|ud2|endbr(?:32|64)")
+_ARM_NO_REGISTER_WRITE = re.compile(r"cmp|cmn|tst|ccmp|ccmn|fcmpe?|b|bl|blr|br|cbn?z|tbn?z|ret|prfm|st\w*")
+
+
 def _destination_register(mnemonic: str, operands: str, arm: bool) -> str | None:
+    """Register family an instruction writes; None for compares, tests,
+    stores, branches and memory destinations."""
+    base = mnemonic.partition(".")[0] if arm else mnemonic
+    if (_ARM_NO_REGISTER_WRITE if arm else _X86_NO_REGISTER_WRITE).fullmatch(base):
+        return None
     parts = _operands(operands)
     if not parts or not parts[0]:
         return None

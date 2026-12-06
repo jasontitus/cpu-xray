@@ -160,9 +160,12 @@ def simulate_command(argv: list[str], *, cwd: str | Path | None = None, top_k: i
         if result.returncode == -4 or "unhandled instruction" in result.stderr.lower() \
                 or "illegal opcode" in result.stderr.lower():
             report.unavailable_reason += (
-                " (SIGILL / unhandled instruction: Valgrind cannot execute AVX-512. Rebuild for a "
-                "simulation target without it, e.g. C/C++ -march=x86-64-v3, Rust RUSTFLAGS='-C "
-                "target-cpu=x86-64-v3', Zig -Dcpu=x86_64_v3; time the native build separately)")
+                " (SIGILL / unhandled instruction. If Valgrind reported an unhandled instruction, the "
+                "binary likely uses AVX-512, which Valgrind cannot execute: rebuild for a simulation "
+                "target without it, e.g. C/C++ -march=x86-64-v3, Rust RUSTFLAGS='-C "
+                "target-cpu=x86-64-v3', Zig -Dcpu=x86_64_v3, and time the native build separately. "
+                "Otherwise the program itself trapped: ud2, __builtin_trap, a sanitizer in trap mode or "
+                "a Rust abort)")
         report.warnings.append("Counts from a failed run are retained for diagnosis but are not comparable.")
     report.available = result.returncode == 0
     report.cache_config = descriptions

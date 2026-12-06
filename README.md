@@ -553,7 +553,10 @@ innermost inlined function and its source line.
   DWARF unwinding stops. Each sample is charged to the innermost *Python*
   function; the native code it was running (`(bytecode)` for the interpreter
   loop, `sre_ucs1_match` for regex, the allocator, …) is listed under
-  `running:`. Perf maps resolve functions and files, not lines. The
+  `running:`. Native code in an extension module (a C, Cython or Rust/PyO3
+  `.so`, other than the interpreter or system libraries) keeps its own row,
+  with the calling Python function as its caller. Perf maps resolve
+  functions and files, not lines. The
   `/tmp/perf-<pid>.map` files are removed after analysis unless
   `--trace-output` keeps the capture, which needs them to re-import.
 - **Zig:** executables have no GNU build-id unless asked for
@@ -628,8 +631,11 @@ candidate removed work; they never substitute for release timing.
   serializes helper threads (zstd's async-I/O writer) and distorts timing.
 - Without a PMU, `abba --control` judges its A/A runs on CPU time: a control
   passes when its paired 95% interval contains 1.0, and its half-width is
-  reported as the resolution. The candidate is then measured, and
-  `cpu_time_evidence` carries the controls. The verdict is still advisory
+  reported as the resolution. With fewer than 5 rounds there is no interval
+  and the result is `CPU_TIME_CONTROL_INCONCLUSIVE`. A claimed effect must
+  clear the control's spread: a speedup whose lower bound is below
+  1 + resolution is `CPU_TIME_WITHIN_CONTROL_NOISE`. The candidate is then
+  measured, and `cpu_time_evidence` carries the controls. The verdict is still advisory
   (`HARDWARE_EVIDENCE_UNAVAILABLE`). When a paired interval exists it decides
   the CPU-time verdict: a large regression with a high pooled CV is reported
   as `CPU_TIME_REGRESSION`, not `CPU_TIME_NOISY`.

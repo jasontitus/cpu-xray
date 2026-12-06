@@ -110,6 +110,34 @@ class BuildIdTests(unittest.TestCase):
                     _, _, warnings = linux_perf.hotspots_from_samples(
                         samples, mappings, recorded_ids={str(binary): recorded} if recorded else None)
                     self.assertTrue(any(w.startswith(expected) for w in warnings), warnings)
+                    if expected == "BUILD_ID_MISSING":
+                        self.assertTrue(any("-Wl,--build-id" in w for w in warnings), warnings)
+
+    @unittest.skipUnless(shutil.which("cc") and platform.machine() in ("x86_64", "AMD64"), "x86-64 C compiler required")
+    def test_sixteen_byte_build_id_matches_perf_hex(self):
+        # perf prints raw hex; cpu-xray formats 16-byte (md5/uuid) ids as UUIDs.
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "k.c"
+            source.write_text("int main(void){return 0;}\n")
+            binary = Path(directory) / "k"
+            subprocess.run(["cc", "-Wl,--build-id=md5", str(source), "-o", str(binary)], check=True)
+            with binary.open("rb") as stream:
+                on_disk = linux_perf._read_image(stream, "x86_64", require_build_id=False).image_uuid
+            self.assertIn("-", on_disk)
+            text = (f"   1/1      1.000000: PERF_RECORD_MMAP2 1/1: [0x400000(0x1000) @ 0 fe:00 1 2]: r-xp {binary}\n"
+                    f"   1/1      2.000000:     100 cpu-clock:  400100 main ({binary})\n")
+            samples, mappings = linux_perf.parse_perf_script(text)
+            with patch.object(linux_perf, "demangle_symbols", side_effect=_identity):
+                _, _, warnings = linux_perf.hotspots_from_samples(
+                    samples, mappings, recorded_ids={str(binary): on_disk.replace("-", "").upper()})
+            self.assertFalse(any(w.startswith("ARTIFACT_IDENTITY_MISMATCH") for w in warnings), warnings)
+
+    def test_build_id_spellings(self):
+        uuid_form = "DECBB0A0-98AA-8F34-4EF0-594D0D0CA969"
+        self.assertTrue(linux_perf.same_build_id("decbb0a098aa8f344ef0594d0d0ca969", uuid_form))
+        self.assertTrue(linux_perf.same_build_id("0123456789ABCDEF" + "0" * 24, "0123456789ABCDEF"))  # zero-padded
+        self.assertFalse(linux_perf.same_build_id("0123456789ABCDEF" + "1" + "0" * 23, "0123456789ABCDEF"))
+        self.assertFalse(linux_perf.same_build_id(None, uuid_form))
 
     def test_pseudo_mappings_are_not_files(self):
         for path in ("//anon", "[heap]", "/memfd:jit (deleted)", "/tmp/perf-123.map", "/no/such/file"):
@@ -147,6 +175,25 @@ class PythonAttributionTests(unittest.TestCase):
         self.assertEqual({item["function"] for item in top.inlined_library_helpers}, {"(bytecode)", "sre_ucs1_match"})
         self.assertIn("_PyObject_Malloc", [entry.symbol for entry in entries])  # no Python frame: stays native
         self.assertTrue(any(w.startswith("PYTHON_ATTRIBUTION: 75.0%") for w in warnings), warnings)
+
+    def test_native_extension_called_from_python_keeps_its_row(self):
+        perf_map = "/tmp/perf-1.map"
+        extension = "/x/site-packages/_speedups.cpython-313-x86_64-linux-gnu.so"
+        frames = [("memchr", "/usr/lib/x86_64-linux-gnu/libc.so.6"), ("escape_inner", extension),
+                  ("escape", extension), ("_PyObject_Vectorcall", self.PYTHON),
+                  ("_PyEval_EvalFrameDefault", self.PYTHON), ("py::render:/x/app.py", perf_map)]
+        text = "   1/1      1.000000:     100 cpu-clock: \n" + "".join(
+            f"\t    {0x7000 + index:x} {symbol} ({dso})\n" for index, (symbol, dso) in enumerate(frames)) + "\n"
+        samples, mappings = linux_perf.parse_perf_script(text)
+        with patch.object(linux_perf, "demangle_symbols", side_effect=_identity):
+            entries, _, _ = linux_perf.hotspots_from_samples(samples, mappings, include_system=True)
+        top = entries[0]
+        self.assertEqual(top.symbol, "escape_inner")
+        self.assertEqual(top.top_caller, "escape")
+        self.assertEqual([item["function"] for item in top.inlined_library_helpers], ["memchr"])
+        for name, expected in (("python3.13", False), ("libpython3.12.so.1.0", False), ("libc.so.6", False),
+                               ("perf-12.map", False), ("_json.cpython-313-x86_64-linux-gnu.so", True)):
+            self.assertEqual(linux_perf._is_extension_dso(name), expected, name)
 
     def test_python_target_detection(self):
         self.assertIsNone(linux_perf.python_perf_support(["/bin/ls"]))
@@ -201,6 +248,47 @@ class SimdClassificationTests(unittest.TestCase):
                    "eor w1, w10, w1, lsr #8"]
         self.assertEqual(lookup_categories(arm_crc, "arm64"), {3: ["wide_table_lookup", "table_recurrence"]})
 
+    def test_lookup_shapes_from_review(self):
+        x86 = {
+            # llvm-objdump Intel puts the scale first; GNU Intel can add a negative displacement.
+            "llvm intel scale first": (["movzx ecx, byte ptr [rsi]", "mov eax, dword ptr [rdi + 4*rcx]"],
+                                       {1: ["wide_table_lookup"]}),
+            "gnu intel negative displacement": (["movzx eax,byte ptr [rdi+rcx*1-0x1]", "movzx eax,byte ptr [rdx+rax*1]"],
+                                                {1: ["byte_table_lookup"]}),
+            "clang index in base slot": (["movzbl (%rdi,%rsi,1),%r10d", "movzbl (%r10,%r9,1),%r10d"],
+                                         {1: ["byte_table_lookup"]}),
+            "non-pie symbol displacement": (["movzbl (%rdi),%eax", "movzbl table(%rax),%eax"], {1: ["byte_table_lookup"]}),
+            "unlinked object relocation": (["movzbl (%rdi),%r8d", "movzbl 0x0(%r8),%r8d"], {1: ["byte_table_lookup"]}),
+            "test does not write the index": (["movzbl (%rdi,%rcx,1),%r9d", "test %r9b,%r9b", "js 10",
+                                               "movzbl (%r8,%r9,1),%r9d"], {3: ["byte_table_lookup"]}),
+            "word index is not a byte lookup": (["movzx ecx,word ptr [rsi]", "movzx eax,word ptr [rdi+rcx*2]"], {}),
+            "rip-relative is not a table index": (["movzbl (%rdi),%eax", "movzbl 0x10(%rip),%ecx"], {}),
+            "entry width from load size": (["and $0xf8,%eax", "mov (%rcx,%rax,1),%rdx"], {1: ["wide_table_lookup"]}),
+            "prefixed tls load writes the base": (["data16 data16 mov rax,qword ptr fs:0x0", "lea r14,[rax-0x30]",
+                                                   "movzx eax,byte ptr [rax-0x28]"], {}),
+            "unsuffixed att byte mov": (["movzbl (%rdi),%eax", "mov (%rcx,%rax,1),%dl"], {1: ["byte_table_lookup"]}),
+        }
+        for name, (code, expected) in x86.items():
+            with self.subTest(name):
+                self.assertEqual(lookup_categories(code, "x86_64"), expected)
+        arm = {
+            "index in base slot": (["ldrb w9,[x0],#1", "ldrb w10,[x9,x8]"], {1: ["byte_table_lookup"]}),
+            "cmp does not write the index": (["ldrb w9,[x0,#1]", "cmp w9,#0x7f", "b.hi 10", "ldrb w9,[x8,x9]"],
+                                             {3: ["byte_table_lookup"]}),
+            "ldurb is a byte load": (["ldurb w9,[x0,#-1]", "ldrb w9,[x8,x9]"], {1: ["byte_table_lookup"]}),
+        }
+        for name, (code, expected) in arm.items():
+            with self.subTest(name):
+                self.assertEqual(lookup_categories(code, "arm64"), expected)
+
+    def test_unfamiliar_addresses_never_raise(self):
+        code = ["mov eax, dword ptr [rdi + 4*rcx]", "movzx eax,byte ptr [rdi+rcx*1-0x1]", "mov eax, dword ptr fs:[0x28]",
+                "lea rax, [rip + 0x1234]", "mov eax, dword ptr [rdi + 2*rcx + table]", "mov rax, qword ptr [8*rcx]"]
+        summarize_instructions(code, "x86_64")
+        self.assertNotIn("indexed_byte_load", classify_instruction("movzx eax, byte ptr [rdi + 8]", "x86_64")["categories"])
+        self.assertNotIn("indexed_byte_load", classify_instruction("movzx eax, word ptr [rdi + rcx]", "x86_64")["categories"])
+        self.assertIn("indexed_byte_load", classify_instruction("movzx eax, byte ptr [rdi + rcx]", "x86_64")["categories"])
+
     def test_recommendations_follow_lookup_evidence(self):
         cpu = CPU_PROFILES["intel_emeraldrapids"] if "intel_emeraldrapids" in CPU_PROFILES else next(
             profile for profile in CPU_PROFILES.values() if profile.isa == "x86_64")
@@ -252,11 +340,36 @@ def _abba_rounds(base_ms, cand_ms, rounds=5):
 
 
 class NoPmuControlTests(unittest.TestCase):
-    def compare(self, samples):
+    def compare(self, samples, rounds=5):
         with patch.object(profiler, "query_host_status", return_value={"ok": True, "quiet_for_timing": True}), \
                 patch.object(profiler, "exec_with_counters", side_effect=samples):
-            return profiler.run_abba_comparison(["base"], ["cand"], warmup=False, rounds=5,
+            return profiler.run_abba_comparison(["base"], ["cand"], warmup=False, rounds=rounds,
                                                 fixed_work=True, control=True)
+
+    def test_too_few_rounds_is_inconclusive_not_failed(self):
+        aa = [_cpu(100) for _ in range(12)]
+        result = self.compare(aa + _abba_rounds(100, 66, rounds=3) + aa, rounds=3)
+        self.assertEqual(result.cpu_time_evidence["verdict"], "CPU_TIME_CONTROL_INCONCLUSIVE")
+        self.assertTrue(all(item["passed"] is None for item in result.cpu_time_evidence["aa_controls"].values()))
+
+    def test_effect_whose_bound_is_inside_control_spread_is_noise(self):
+        def rounds(candidate_values):
+            out = []
+            for index, value in enumerate(candidate_values):
+                b, c = _cpu(100), _cpu(value)
+                out += [b, c, c, b] if index % 2 == 0 else [c, b, b, c]
+            return out
+        aa = rounds([94, 106, 95, 105, 100])  # unbiased, but identical runs drift about 6%
+        result = self.compare(aa + rounds([96, 90, 96, 90, 96]) + aa)
+        evidence = result.cpu_time_evidence
+        self.assertTrue(all(item["passed"] for item in evidence["aa_controls"].values()))
+        interval = evidence["speedup_95pct_interval"]
+        resolution = max(item["resolution"] for item in evidence["aa_controls"].values())
+        # Clear of 1.0 and partly above the control's spread, but its lower bound is inside it.
+        self.assertGreater(interval["lower"], 1.03)
+        self.assertLess(interval["lower"], 1.0 + resolution)
+        self.assertGreater(interval["upper"], 1.0 + resolution)
+        self.assertEqual(evidence["verdict"], "CPU_TIME_WITHIN_CONTROL_NOISE")
 
     def test_cpu_time_control_lets_candidate_be_measured(self):
         aa = [_cpu(100 + (index % 3)) for index in range(20)]

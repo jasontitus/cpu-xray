@@ -250,6 +250,10 @@ def run_perf_script(data: Path, *, timeout_s: float = 600.0) -> str:
     return result.stdout
 
 
+def _capitalized(text: str) -> str:
+    return text[:1].upper() + text[1:]
+
+
 def recorded_build_ids(data: Path) -> dict[str, str] | None:
     """Build-ids perf recorded at capture time, keyed by DSO path (None if unreadable)."""
     perf = find_perf()
@@ -267,6 +271,20 @@ def recorded_build_ids(data: Path) -> dict[str, str] | None:
         if build_id and path and re.fullmatch(r"[0-9a-fA-F]{8,128}", build_id):
             ids[path.strip()] = build_id.upper()
     return ids
+
+
+def same_build_id(recorded: str | None, on_disk: str | None) -> bool:
+    """Compare build-ids written differently: perf prints raw hex, cpu-xray
+    formats 16-byte ids as UUIDs, and older perf zero-pads short ids (Zig and
+    lld `--build-id=fast`) to 20 bytes."""
+    if not recorded or not on_disk:
+        return False
+    a = recorded.replace("-", "").upper()
+    b = on_disk.replace("-", "").upper()
+    if a == b:
+        return True
+    shorter, longer = sorted((a, b), key=len)
+    return longer.startswith(shorter) and not longer[len(shorter):].strip("0")
 
 
 def recorded_call_graph(data: Path) -> str:
@@ -464,6 +482,18 @@ _LIBRARY_SOURCE_RE = re.compile(
 _INTERPRETER_LOOP = {"_PyEval_EvalFrameDefault": "(bytecode)", "_PyEval_EvalFrame": "(bytecode)"}
 
 
+_INTERPRETER_DSO_RE = re.compile(r"(?:lib)?python\d*(?:\.\d+)*[a-z]*(?:\.so[.\d]*)?|perf-\d+\.map")
+
+
+def _is_extension_dso(name: str) -> bool:
+    """A file-backed native module that is neither the interpreter nor a
+    system library (`_speedups.cpython-312-x86_64-linux-gnu.so`, a PyO3
+    module); its code is user code even when Python drives it."""
+    if not name or name in {"?", "[unknown]"} or name.startswith("["):
+        return False
+    return not _INTERPRETER_DSO_RE.fullmatch(name) and not _SYSTEM_DSO_RE.match(name)
+
+
 def _python_function(name: str) -> str:
     """`py::Class.method:/path/file.py` -> `Class.method` (perf-map frame)."""
     body = name[4:]
@@ -568,8 +598,8 @@ def hotspots_from_samples(
                     warnings.append(
                         f"BUILD_ID_MISSING({Path(path).name}): source lines assume the file on disk is the binary "
                         "that ran; rebuilding it after the capture silently misattributes samples. "
-                        f"{BUILD_ID_MISSING_MESSAGE.split('; ', 1)[1].capitalize()}.")
-                elif recorded and recorded != metadata.image_uuid:
+                        f"{_capitalized(BUILD_ID_MISSING_MESSAGE.split('; ', 1)[1])}.")
+                elif recorded and not same_build_id(recorded, metadata.image_uuid):
                     warnings.append(f"ARTIFACT_IDENTITY_MISMATCH({Path(path).name}): perf recorded build-id "
                                     f"{recorded} but the file on disk is {metadata.image_uuid}; its frames keep perf "
                                     "symbols without DWARF source lines.")
@@ -651,7 +681,19 @@ def hotspots_from_samples(
             continue
         weight = weight_of[id(sample)]
         python_frames = [index for index, item in enumerate(stack) if item[0].startswith("py::")]
-        if python_frames:
+        extension = next((index for index in range(python_frames[0]) if _is_extension_dso(stack[index][1])),
+                         None) if python_frames else None
+        if extension is not None:
+            # Native extension code (a C/Rust/Cython module) called from
+            # Python: it is the hot code, so it keeps its own row; the caller
+            # is the next extension frame, else the calling Python function.
+            leaf, leaf_bin, leaf_loc, _ = stack[extension]
+            if extension > 0 and library_leaf is None:
+                library_leaf = stack[0][0]
+            following = extension + 1
+            caller = (stack[following][0] if following < python_frames[0] and _is_extension_dso(stack[following][1])
+                      else stack[python_frames[0]][0])
+        elif python_frames:
             # Interpreted code: charge the innermost Python function (perf map
             # frame) and keep the native code it was running as detail; the
             # caller is the next Python frame, not the interpreter loop.
@@ -745,9 +787,12 @@ def python_perf_support(argv: list[str], cwd: str | Path | None = None) -> dict[
     return {"version": f"{major}.{minor}", "implementation": name, "perf_maps": supported}
 
 
-def _remove_perf_maps(samples: list[PerfSample], started: float) -> None:
-    """Delete /tmp/perf-<pid>.map files the profiled interpreter left behind."""
-    for pid in {sample.pid for sample in samples}:
+def _remove_perf_maps(samples: list[PerfSample], started: float,
+                      mappings: Iterable[PerfMapping] = ()) -> None:
+    """Delete /tmp/perf-<pid>.map files the profiled interpreter left behind:
+    every process the capture saw (sampled or only mapped, such as a short
+    child), written since the capture started."""
+    for pid in {sample.pid for sample in samples} | {mapping.pid for mapping in mappings}:
         path = Path(f"/tmp/perf-{pid}.map")
         try:
             if path.is_file() and path.stat().st_mtime >= started - 1:
@@ -830,7 +875,7 @@ def discover_hotspots_perf(
         recorded_ids = recorded_build_ids(data)
         if env is not None:
             if trace_output is None:
-                _remove_perf_maps(samples, started)
+                _remove_perf_maps(samples, started, mappings)
             else:
                 warnings.append("PYTHON_PERF_MAPS_KEPT: the saved capture resolves Python functions through "
                                 "/tmp/perf-<pid>.map; keep those files to re-import it.")
@@ -932,7 +977,7 @@ def instructions_from_samples(samples, mappings, binary_path, *, warmup_seconds=
         return _unavailable("ARTIFACT_IDENTITY_UNVERIFIED: the capture's recorded build-ids could not be read "
                             "(perf buildid-list); cannot prove the samples came from this artifact.")
     recorded = {recorded_ids.get(path) for path in {mapping.path for mapping in image_maps}}
-    if recorded != {identity}:
+    if not all(same_build_id(item, identity) for item in recorded):
         found = ", ".join(sorted(item or "none" for item in recorded))
         return _unavailable(f"ARTIFACT_IDENTITY_MISMATCH: capture recorded build-id {found} for the artifact path, "
                             f"but {binary} has {identity}.")
