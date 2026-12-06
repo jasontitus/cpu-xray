@@ -218,6 +218,66 @@ class DependencyTests(unittest.TestCase):
         self.edge(edges, 0x1004, 0x1000, "x0", distance=1)
         self.assertIn("x0", records[1]["explicit_reads"])
 
+    def test_aarch64_conditional_compare_possible_inputs_and_defined_flags(self):
+        # CCMP/CCMN, W/X, register/immediate forms. All outcomes write NZCV;
+        # the selected comparison/fallback result is deliberately not inferred.
+        for raw in ("c0204f7a", "c0204ffa", "c0204f3a", "c0204fba",
+                    "c0284f7a", "c0284ffa", "c0284f3a", "c0284fba"):
+            with self.subTest(raw=raw):
+                records, edges, _, encodings = self.cycle(
+                    ["c6000091", "ef010091", "000400b1", raw],
+                    "aarch64", conditional=True)
+                width = 64 if raw.endswith(("fa", "ba")) else 32
+                self.edge(edges, 0x1000, 0x100c, "x6", high=width)
+                if raw[2:4] == "20":
+                    self.edge(edges, 0x1004, 0x100c, "x15", high=width)
+                else:
+                    self.assertFalse(any(e["consumer_address"] == "0x100c"
+                                         and e["register"] == "x15" for e in edges))
+                self.edge(edges, 0x1008, 0x100c, "nzcv", high=4)
+                self.edge(edges, 0x100c, 0x1010, "nzcv", high=4)
+                self.assertFalse(any(e["producer_address"] == "0x1008"
+                                     and e["consumer_address"] == "0x1010" for e in edges))
+                self.assertEqual(records[3]["writes"], [dep._span("nzcv", 0, 4)])
+                with tempfile.TemporaryDirectory() as directory:
+                    artifact = self.artifact(directory, encodings, records, isa="aarch64")
+                    with patch.object(dep.release_compare, "_load", return_value=artifact):
+                        result = dep.analyze_dependencies("profile.json", "hot", "source.c", "aarch64")
+                self.assertTrue(result["available"], result["unavailable_reason"])
+                self.edge(result["dependencies"], 0x1008, 0x100c, "nzcv", high=4)
+                self.edge(result["dependencies"], 0x100c, 0x1010, "nzcv", high=4)
+
+    def test_aarch64_conditional_compare_keeps_possible_loop_carried_flags(self):
+        for condition in range(16):
+            with self.subTest(condition=condition):
+                raw = struct.pack("<I", 0x7a4f00cf | condition << 12).hex()
+                records, edges, _, _ = self.cycle([raw], "aarch64", conditional=True)
+                self.edge(edges, 0x1000, 0x1000, "nzcv", high=4, distance=1)
+                self.edge(edges, 0x1000, 0x1004, "nzcv", high=4)
+                self.assertIn("w6", records[0]["explicit_reads"])
+                self.assertIn("w15", records[0]["explicit_reads"])
+
+    def test_aarch64_conditional_compare_requires_decoder_flag_effects(self):
+        cs, constants, decoder, _ = dep._decoder("aarch64")
+        instruction = next(decoder.disasm(bytes.fromhex("c0204f7a"), 0x1000))
+        reads, writes = instruction.regs_access()
+        for missing in ("read", "write", "update", "source"):
+            with self.subTest(missing=missing):
+                proxy = SimpleNamespace(
+                    id=instruction.id, operands=instruction.operands,
+                    reg_name=instruction.reg_name, update_flags=missing != "update",
+                    regs_access=lambda: (
+                        [r for r in reads if not (missing == "read" and r == constants.ARM64_REG_NZCV)
+                         and not (missing == "source" and r == constants.ARM64_REG_W6)],
+                        [] if missing == "write" else writes))
+                with self.assertRaisesRegex(ValueError, "Decoder omitted conditional compare"):
+                    dep._accesses(proxy, "aarch64", cs, constants, dep._aliases("aarch64"))
+
+    def test_aarch64_unreviewed_flag_instruction_stays_unavailable(self):
+        # FCMP has FP exception/control semantics not covered by integer CCMP.
+        with self.assertRaisesRegex(ValueError, "Unsupported instruction semantics"):
+            self.cycle(["2020611e"], "aarch64")
+
     def test_aarch64_postindex_keeps_address_writeback_dependency(self):
         records, edges, _, _ = self.cycle(["2004c13c"], "aarch64")
         self.edge(edges, 0x1000, 0x1000, "x1", distance=1)

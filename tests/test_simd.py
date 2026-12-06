@@ -43,6 +43,17 @@ class TestSIMDClassification(unittest.TestCase):
             result = classify_instruction(text, "aarch64")
             self.assertEqual((result["kind"], result["width_bits"]), ("vector", 128))
 
+    def test_arm_conditional_compares_and_integer_not_are_scalar(self):
+        for text in ("ccmp w6, w15, #0, hs", "ccmn x0, #3, #15, ne",
+                     "mvn w9, w9", "mvn x0, x1"):
+            with self.subTest(text=text):
+                result = classify_instruction(text, "aarch64")
+                self.assertEqual(result["kind"], "scalar")
+                self.assertIsNone(result["width_bits"])
+        for text in ("mvn v0.16b, v1.16b", "mvn.16b v0, v1"):
+            result = classify_instruction(text, "aarch64")
+            self.assertEqual((result["kind"], result["width_bits"]), ("vector", 128))
+
     def test_neon_gnu_and_apple_arrangements(self):
         for text, width, category in (
             ("add v0.16b, v1.16b, v2.16b", 128, "arithmetic"),

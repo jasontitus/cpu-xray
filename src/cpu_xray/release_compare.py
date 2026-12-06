@@ -71,6 +71,11 @@ def _load(profile_path: str | Path, function_name: str, source_path: str | Path,
         metadata = sampled._read_image(stream, provenance["architecture"])
     if metadata.image_uuid != provenance["image_uuid"]:
         raise ValueError("Release Mach-O identity changed after selection")
+    # These ranges were freshly recovered by select_sampled_region from verified
+    # DWARF, not trusted from the caller's saved JSON profile.
+    bounds_provenance = provenance.get("function_bounds", {})
+    metadata.function_ranges = list(bounds_provenance.get("ranges", []))
+    metadata.function_bounds_provenance = bounds_provenance
     document = json.loads(profile.read_text(), object_pairs_hook=selection._unique_object,
                           parse_constant=selection._nonfinite)
     _, sites = selection._validate_sites(document["sampled_code"], metadata)
@@ -213,8 +218,10 @@ def _canonical(artifact: _Artifact, release: dict[str, Any]) -> list[str]:
     labels = {}
     start = int(release["coverage"]["function_start"], 16)
     end = int(release["coverage"]["function_end"], 16)
-    native_names = Counter(artifact.symbols[address] for address in artifact.metadata.function_starts
-                           if address in artifact.instructions and address in artifact.symbols)
+    # Concrete DWARF ranges may cover only part of the executable. An unbounded
+    # same-named symbol still makes an otherwise bounded call target ambiguous.
+    native_names = Counter(name for address, name in artifact.symbols.items()
+                           if address in artifact.instructions)
     for region in release["regions"]:
         identity = region["identity"]
         if identity is not None and counts[identity] == 1:
@@ -275,6 +282,7 @@ def compare_release_profiles(baseline_profile: str | Path, candidate_profile: st
         alignments = []
         matched = [set(), set()]
         readable = []
+        comparison_warnings = []
         diff_lines = 0
         for identity, regions in groups[0].items():
             others = groups[1].get(identity, [])
@@ -304,6 +312,13 @@ def compare_release_profiles(baseline_profile: str | Path, candidate_profile: st
             for change in changes:
                 if change["operation"] == "equal":
                     continue
+                if change["operation"] == "unavailable_target_identity":
+                    comparison_warnings.append(
+                        f"Region {a['region_index']}/{b['region_index']}: matching normalized "
+                        "instruction text has unavailable control-flow target identity; "
+                        "neither a code change nor target equivalence is established."
+                    )
+                    continue
                 for prefix, release, indexes in (("-", left, change["baseline_instruction_indexes"]),
                                                  ("+", right, change["candidate_instruction_indexes"])):
                     for index in indexes:
@@ -327,6 +342,7 @@ def compare_release_profiles(baseline_profile: str | Path, candidate_profile: st
         candidate.recheck()
         result.update({"available": bool(alignments), "baseline": left, "candidate": right,
                        "aligned_regions": alignments, "readable_diff": readable,
+                       "comparison_warnings": comparison_warnings,
                        "readable_diff_truncated": diff_lines > len(readable),
                        "readable_diff_total_lines": diff_lines})
         if not alignments:

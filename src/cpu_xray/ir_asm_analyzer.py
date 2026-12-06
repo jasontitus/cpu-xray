@@ -246,6 +246,11 @@ def compile_source_to_ir_and_asm(
 ) -> tuple[str, str, list[str], str]:
     """Compile synthetic standalone evidence, never a substitute for release/LTO codegen."""
     src = Path(source_path).resolve()
+    if src.suffix == ".zig":
+        raise ValueError(
+            "Synthetic Zig compilation is unavailable; build with the project's Zig toolchain "
+            "and full DWARF, then use discover --instructions and --sampled-profile."
+        )
     prof = resolve_cpu_profile(cpu) if not isinstance(cpu, CPUProfile) else cpu
     defs = dict(extra_defines or {})
     is_rust = src.suffix == ".rs"

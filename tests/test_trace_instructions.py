@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from cpu_xray.sampled_code import NativeCaller, SampledCodeReport, SampledInstruction
+from cpu_xray.sampled_code import InlineFrame, NativeCaller, SampledCodeReport, SampledInstruction
 from cpu_xray.hotspot import HotspotReport, parse_xctrace_bundle
 from cpu_xray.trace_instructions import discover_hot_instructions_live, parse_instruction_tables
 
@@ -34,11 +34,13 @@ def fixture(events):
                      f'arch="{event.get("caller_arch", "arm64")}" load-addr="{load}"/>')
             caller = (f'<frame name="caller" addr="{hex(event["caller_return"] - 1)}">{image}</frame>'
                       if 'caller_return' in event else '<frame name="caller"/>')
+            if event.get('caller_inline'):
+                caller = '<frame name="caller_inline" inlined="true"/>' + caller
             inline = (f'<frame name="inline_leaf" inlined="true" addr="{hex(pc + 1)}">{image}</frame>'
                       if event.get('inline') else '')
             # Tagged leaf differs from the actual PC by one byte.
             profile_rows.append(f'<row><sample-time>{timestamp}</sample-time>{thread}<tagged-backtrace>'
-                                f'<frame name="compute" addr="{hex(pc + 1)}"><binary name="renamed" UUID="{UUID}" '
+                                f'<frame name="{event.get("name", "compute")}" addr="{hex(pc + 1)}"><binary name="renamed" UUID="{UUID}" '
                                 f'arch="arm64" load-addr="{load}" path="/old/artifact"/></frame>'
                                 f'{inline}{caller}</tagged-backtrace></row>')
     return (table(['time','thread','thread-state','cp-kernel-callstack','cp-user-callstack','sample-type'], raw_rows),
@@ -155,6 +157,106 @@ class TestInstructionTrace(unittest.TestCase):
         self.assertEqual(report.sampled_code.sites[0].sample_pct, 50)
         self.assertEqual(report.hotspots[0].exclusive_pct, 50)
         self.assertTrue(any('UNJOINED_SAMPLES' in w for w in report.warnings))
+
+    def test_dwarf_library_prefix_folds_once_preserving_helpers_and_callers(self):
+        first, second, ret = 0x104000080, 0x104000084, 0x104000104
+        events = [{'time': i, 'pc': pc, 'returns': [ret], 'caller_return': ret}
+                  for i, pc in enumerate((first, first, second))]
+        events.append({'time': 3, 'pc': first, 'unjoined': True})
+        chains = {
+            first: [InlineFrame("sort.binarySearch", "/project/.zig-toolchain/lib/std/sort.zig", 12, 1),
+                    InlineFrame("decompose", "/project/tokenizer.zig", 20, 1),
+                    InlineFrame("normalize", "/project/tokenizer.zig", 40, 1)],
+            second: [InlineFrame("mem.readInt", "/opt/zig-0.15/lib/std/mem.zig", 15, 1),
+                     InlineFrame("decompose", "/project/tokenizer.zig", 22, 1)],
+        }
+
+        def with_chains(*args, **kwargs):
+            report = resolved(*args, **kwargs)
+            for site in report.sites:
+                site.inline_frames = chains[int(site.runtime_address, 16)]
+            return report
+
+        raw, profile = fixture(events)
+        with patch('cpu_xray.trace_instructions.read_artifact_identity', return_value=(UUID, 0x100000000)), \
+             patch('cpu_xray.trace_instructions.resolve_sampled_code', side_effect=with_chains) as resolve, \
+             patch('cpu_xray.trace_instructions.demangle_symbols', side_effect=lambda names: dict(zip(names, names))):
+            report = parse_instruction_tables(raw, profile, '/release/bench')
+        self.assertEqual(report.total_weight, 4)
+        owner = report.hotspots[0]
+        self.assertEqual(owner.symbol, "decompose")
+        self.assertEqual(owner.exclusive_weight, 3)
+        self.assertEqual(owner.inclusive_weight, 3)
+        self.assertEqual(owner.exclusive_pct, 75)
+        self.assertEqual(owner.source_location, "tokenizer.zig:20")
+        self.assertEqual(owner.top_caller, "normalize")
+        self.assertEqual(owner.inlined_library_helpers, [
+            {"function": "sort.binarySearch", "exclusive_pct": 50},
+            {"function": "mem.readInt", "exclusive_pct": 25},
+        ])
+        self.assertEqual(report.sampled_code.sites[0].inline_frames, chains[first])
+        self.assertEqual(report.sampled_code.sites[0].sample_weight, 2)
+        self.assertEqual(resolve.call_args.kwargs['caller_context_weights'][first],
+                         {NativeCaller(ret, UUID, 'arm64', 0x104000000): 2})
+
+    def test_library_folding_preserves_inline_callers_in_outer_physical_frames(self):
+        first, second, ret = 0x104000080, 0x104000084, 0x104000104
+        raw, profile = fixture([
+            {'time': 0, 'pc': first, 'returns': [ret], 'caller_return': ret, 'caller_inline': True},
+            {'time': 1, 'pc': second, 'name': 'caller_inline'},
+        ])
+
+        def with_chains(*args, **kwargs):
+            report = resolved(*args, **kwargs)
+            report.sites[0].inline_frames = [
+                InlineFrame("sort.binarySearch", "/project/.zig-toolchain/lib/std/sort.zig", 12, 1),
+                InlineFrame("work", "/project/work.zig", 20, 1),
+            ]
+            return report
+
+        with patch('cpu_xray.trace_instructions.read_artifact_identity', return_value=(UUID, 0x100000000)), \
+             patch('cpu_xray.trace_instructions.resolve_sampled_code', side_effect=with_chains) as resolve, \
+             patch('cpu_xray.trace_instructions.demangle_symbols', side_effect=lambda names: dict(zip(names, names))):
+            report = parse_instruction_tables(raw, profile, '/release/bench')
+        entries = {entry.symbol: entry for entry in report.hotspots}
+        self.assertEqual(entries["work"].top_caller, "caller_inline")
+        self.assertEqual(entries["work"].exclusive_weight, 1)
+        self.assertEqual(entries["caller_inline"].inclusive_weight, 2)
+        self.assertEqual(entries["caller_inline"].exclusive_weight, 1)
+        self.assertEqual(report.total_weight, 2)
+        self.assertEqual(resolve.call_args.kwargs['caller_context_weights'][first],
+                         {NativeCaller(ret, UUID, 'arm64', 0x104000000): 1})
+
+    def test_library_folding_needs_inline_source_proof_not_symbol_spelling(self):
+        library = InlineFrame("std::vector::size", "/usr/include/c++/v1/vector", 10, 1)
+        project = InlineFrame("consume", "/project/main.cc", 42, 1)
+        cases = [
+            ([library, project], True, "consume"),
+            ([InlineFrame("core::read", "/rustc/abcdef123/library/core/read.rs", 5, 1), project], True, "consume"),
+            ([library], True, "compute"),
+            ([library, InlineFrame("std::outer", "/usr/include/c++/v1/vector", 20, 1)], True, "compute"),
+            ([library, InlineFrame("missing", "", 0, 0), project], True, "compute"),
+            ([InlineFrame("std::vector::size", "/project/local.cc", 10, 1), project], True, "compute"),
+            ([library, project], False, "compute"),
+        ]
+        for chain, available, expected in cases:
+            with self.subTest(chain=chain, available=available):
+                raw, profile = fixture([{'time': 0, 'pc': 0x104000080}])
+
+                def with_chain(*args, **kwargs):
+                    report = resolved(*args, **kwargs)
+                    report.available = available
+                    report.sites[0].inline_frames = chain
+                    return report
+
+                with patch('cpu_xray.trace_instructions.read_artifact_identity', return_value=(UUID, 0x100000000)), \
+                     patch('cpu_xray.trace_instructions.resolve_sampled_code', side_effect=with_chain):
+                    report = parse_instruction_tables(raw, profile, '/release/bench')
+                self.assertEqual(report.hotspots[0].symbol, expected)
+                self.assertEqual(report.hotspots[0].exclusive_weight, 1)
+                if expected == "consume":
+                    self.assertEqual(report.hotspots[0].top_caller, "caller")
+                    self.assertEqual(report.hotspots[0].source_location, "main.cc:42")
 
     def test_conflicting_duplicate_pcs_are_not_arbitrarily_attributed(self):
         report = self.parse([{'time': 0, 'pc': 0x104000080}, {'time': 0, 'pc': 0x104000084}])

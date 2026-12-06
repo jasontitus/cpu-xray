@@ -16,6 +16,7 @@ import tempfile
 import xml.etree.ElementTree as ET
 
 from .hotspot import HotspotEntry, HotspotReport, demangle_symbols, short_symbol_leaf
+from .linux_perf import _inline_project_index
 from .profiler import exec_with_counters
 from .sampled_code import NativeCaller, read_artifact_identity, resolve_sampled_code
 
@@ -166,9 +167,13 @@ def parse_instruction_tables(raw_xml: str, profile_xml: str, binary_path: str | 
         if any(id(image) in images for image in frame_images):
             pids.add(key[0])
         leaf_image = frame_images[0]
-        record = (tuple(f.get("name", "?") for f in frames), leaf_image)
+        leaf_physical = next((i for i, frame in enumerate(frames)
+                              if frame.get("inlined") != "true"), len(frames))
+        record = (tuple(f.get("name", "?") for f in frames), leaf_image,
+                  tuple(f.get("name", "?") for f in frames[leaf_physical + 1:]))
         previous = derived.get(key)
         if key in derived and (previous is None or previous[0] != record[0]
+                               or previous[2] != record[2]
                                or _image_identity(previous[1]) != _image_identity(leaf_image)):
             derived[key] = None
         else:
@@ -205,6 +210,7 @@ def parse_instruction_tables(raw_xml: str, profile_xml: str, binary_path: str | 
     end = start + int(sample_seconds * 1e9) if sample_seconds is not None else None
     weights = collections.Counter()
     caller_context_weights = collections.defaultdict(collections.Counter)
+    attribution = collections.Counter()
     exclusive = collections.Counter()
     inclusive = collections.Counter()
     callers = collections.defaultdict(collections.Counter)
@@ -220,11 +226,9 @@ def parse_instruction_tables(raw_xml: str, profile_xml: str, binary_path: str | 
         if pc is None or record is None or key in conflicting:
             missing += 1
             continue
-        names, image = record
-        exclusive[names[0]] += 1
-        inclusive.update(set(names))
-        callers[names[0]][names[1] if len(names) > 1 else "(root)"] += 1
-        symbol_images[names[0]] = image.get("name", "?") if image is not None else "?"
+        names, image, caller_names = record
+        image_name = image.get("name", "?") if image is not None else "?"
+        attribution[(pc, names, caller_names, image_name, id(image) in images)] += 1
         if id(image) in images:
             identity = (image.get("UUID"), image.get("arch"), image.get("load-addr"))
             used_images[identity] = image
@@ -242,18 +246,6 @@ def parse_instruction_tables(raw_xml: str, profile_xml: str, binary_path: str | 
         warnings.append("SHORT_CAPTURE: target samples do not cover the requested post-warmup interval.")
     # CPU-time shares across threads are not a wall-clock critical path.
     warnings.append("AMDAHL_UNAVAILABLE: instruction heat is CPU sample share, not measured wall-clock leverage.")
-    names = set(exclusive) | set(inclusive) | {name for counts in callers.values() for name in counts}
-    demangled = demangle_symbols(list(names))
-    entries = []
-    for rank, (name, weight) in enumerate(exclusive.most_common(top_k), 1):
-        caller = callers[name].most_common(1)[0][0]
-        entries.append(HotspotEntry(
-            rank=rank, symbol=name, demangled=demangled.get(name, name),
-            bare_name=short_symbol_leaf(demangled.get(name, name)), binary=symbol_images[name],
-            exclusive_pct=100 * weight / total, inclusive_pct=100 * inclusive[name] / total,
-            exclusive_weight=weight, inclusive_weight=inclusive[name], top_caller=demangled.get(caller, caller),
-            amdahl_speedup_if_1_5x=None, amdahl_speedup_if_2_0x=None, amdahl_max_ceiling=None,
-        ))
     evidence = None
     if used_images:
         image = next(iter(used_images.values()))
@@ -264,6 +256,42 @@ def parse_instruction_tables(raw_xml: str, profile_xml: str, binary_path: str | 
         )
     else:
         warnings.append("NO_TARGET_PCS: no exact instruction samples in the selected artifact/window.")
+    # Only verified DWARF inline ancestry can move library leaf heat into a
+    # project owner. Trace names alone never establish library ownership.
+    sites = {int(site.runtime_address, 16): site for site in evidence.sites} if evidence and evidence.available else {}
+    helpers = collections.defaultdict(collections.Counter)
+    locations = collections.defaultdict(collections.Counter)
+    for (pc, names, caller_names, image_name, target), weight in attribution.items():
+        site = sites.get(pc) if target else None
+        chain = site.inline_frames if site else []
+        skip = _inline_project_index(chain)
+        if skip:
+            owner = chain[skip]
+            names = tuple(frame.function for frame in chain[skip:]) + caller_names
+            helpers[owner.function][chain[0].function] += weight
+            locations[owner.function][f"{Path(owner.file).name}:{owner.line}"] += weight
+        exclusive[names[0]] += weight
+        inclusive.update({name: weight for name in set(names)})
+        callers[names[0]][names[1] if len(names) > 1 else "(root)"] += weight
+        symbol_images[names[0]] = image_name
+    names = set(exclusive) | set(inclusive) | {name for counts in callers.values() for name in counts}
+    names.update(helper for counts in helpers.values() for helper in counts)
+    demangled = demangle_symbols(list(names))
+    entries = []
+    for rank, (name, weight) in enumerate(exclusive.most_common(top_k), 1):
+        caller = callers[name].most_common(1)[0][0]
+        entries.append(HotspotEntry(
+            rank=rank, symbol=name, demangled=demangled.get(name, name),
+            bare_name=short_symbol_leaf(demangled.get(name, name)), binary=symbol_images[name],
+            exclusive_pct=100 * weight / total, inclusive_pct=100 * inclusive[name] / total,
+            exclusive_weight=weight, inclusive_weight=inclusive[name], top_caller=demangled.get(caller, caller),
+            source_location=locations[name].most_common(1)[0][0] if locations[name] else None,
+            inlined_library_helpers=[
+                {"function": demangled.get(helper, helper), "exclusive_pct": 100 * value / total}
+                for helper, value in helpers[name].most_common()
+            ],
+            amdahl_speedup_if_1_5x=None, amdahl_speedup_if_2_0x=None, amdahl_max_ceiling=None,
+        ))
     return HotspotReport(mode="xctrace:instructions", total_weight=total, weight_unit="samples",
                          hotspots=entries, warnings=warnings, sampled_code=evidence)
 

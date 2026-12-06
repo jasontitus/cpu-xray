@@ -175,6 +175,13 @@ def _decode(text: str, metadata: sampled._MachO) -> tuple[dict[int, _Instruction
 
 
 def _function_bounds(address: int, metadata: sampled._MachO, symbols: dict[int, str]) -> tuple[int, int, str] | None:
+    if metadata.function_ranges:
+        index = bisect_right(metadata.function_ranges, (address, float("inf")))
+        if index:
+            start, end = metadata.function_ranges[index - 1]
+            if start <= address < end and start in symbols:
+                return start, end, symbols[start]
+        return None
     index = bisect_right(metadata.function_starts, address)
     if not index:
         return None
@@ -526,6 +533,9 @@ def select_sampled_region(profile_path: str | Path, function_name: str, source_p
             raise ValueError(f"Release instruction re-resolution failed: {fresh.unavailable_reason}")
         if debug is not None and fresh.debug_artifact_sha256 != report["debug_artifact_sha256"]:
             raise ValueError("DWARF artifact changed during re-resolution")
+        metadata.function_bounds_provenance = fresh.function_bounds_provenance
+        metadata.function_ranges = fresh.function_bounds_provenance.get("ranges", [])
+        result.provenance["function_bounds"] = metadata.function_bounds_provenance
         for site in fresh.sites:
             address = _address(site.object_address, "re-resolved object address")
             saved = sites[address]

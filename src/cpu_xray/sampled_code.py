@@ -89,6 +89,7 @@ class SampledCodeReport:
     inline_sample_weight: float = 0.0
     contextual_sample_weight: float = 0.0
     # At least one supplied caller frame has source; not leaf/innermost coverage.
+    function_bounds_provenance: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -112,6 +113,8 @@ class _MachO:
     function_starts: list[int]
     format: str = "macho"
     segments: list[tuple[int, int, int]] = field(default_factory=list)
+    function_ranges: list[tuple[int, int]] = field(default_factory=list)
+    function_bounds_provenance: dict[str, Any] = field(default_factory=dict)
 
 
 _Image = _MachO
@@ -498,12 +501,17 @@ def _disassembly(text: str, addresses: set[int], metadata: _MachO, *, raw_bytes:
             symbol_end = None
             if header:
                 symbol_start = int(header.group(1), 16)
-                index = bisect_right(metadata.function_starts, symbol_start)
-                if index and metadata.function_starts[index - 1] == symbol_start:
-                    for section_start, section_end in metadata.executable_ranges:
-                        if section_start <= symbol_start < section_end:
-                            symbol_end = min(section_end, metadata.function_starts[index]) if index < len(metadata.function_starts) else section_end
-                            break
+                if metadata.function_ranges:
+                    index = bisect_right(metadata.function_ranges, (symbol_start, float("inf")))
+                    if index and metadata.function_ranges[index - 1][0] == symbol_start:
+                        symbol_end = metadata.function_ranges[index - 1][1]
+                else:
+                    index = bisect_right(metadata.function_starts, symbol_start)
+                    if index and metadata.function_starts[index - 1] == symbol_start:
+                        for section_start, section_end in metadata.executable_ranges:
+                            if section_start <= symbol_start < section_end:
+                                symbol_end = min(section_end, metadata.function_starts[index]) if index < len(metadata.function_starts) else section_end
+                                break
             # LLVM synthesizes section-name symbols for stripped sections. They
             # do not prove a function boundary, so publish no neighboring context.
             if symbol in metadata.section_names:
@@ -634,6 +642,47 @@ def _run_tool(command: list[str], *, input_text: str | None = None) -> tuple[str
         detail = result.stderr.strip() or f"exit status {result.returncode}"
         return "", f"{Path(command[0]).name} failed: {detail}"
     return result.stdout, result.stderr.strip()
+
+
+def populate_dwarf_function_ranges(metadata: _MachO, debug_path: Path, expected_sha256: str) -> None:
+    """Augment missing Mach-O starts with independently verified explicit ends."""
+    if metadata.format != "macho" or metadata.function_starts or metadata.function_ranges:
+        return
+    provenance: dict[str, Any] = {
+        "available": False, "method": "dwarf_subprogram_low_high_pc",
+        "limitations": "Only nonoverlapping contiguous concrete subprogram low_pc/high_pc ranges are supported.",
+    }
+    metadata.function_bounds_provenance = provenance
+    try:
+        selected, _, digest = _select_debug_artifact(debug_path, metadata.architecture, metadata.image_uuid)
+        if digest != expected_sha256:
+            raise ValueError("DWARF artifact SHA256 changed before function-bound recovery")
+        from .ir_asm_analyzer import _find_llvm_tool
+        from .dwarf_ranges import concrete_subprogram_ranges
+
+        tool = _find_llvm_tool("llvm-dwarfdump") or _find_llvm_tool("dwarfdump")
+        if not tool:
+            raise ValueError("llvm-dwarfdump unavailable for concrete function bounds")
+        command = [tool, "--debug-info", "--show-form", f"--arch={metadata.architecture}", str(selected)]
+        text, warning = _run_tool(command)
+        if not text or warning:
+            raise ValueError(warning or "No DWARF subprogram information")
+        ranges = concrete_subprogram_ranges(text, metadata.executable_ranges)
+        with selected.open("rb") as stream:
+            after = hashlib.sha256()
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                after.update(block)
+        if after.hexdigest() != digest:
+            raise ValueError("DWARF artifact SHA256 changed during function-bound recovery")
+        metadata.function_ranges = ranges
+        provenance.update({
+            "available": True, "debug_artifact_path": str(selected),
+            "debug_artifact_sha256": digest, "image_uuid": metadata.image_uuid,
+            "architecture": metadata.architecture, "tool_command": command,
+            "range_count": len(ranges), "ranges": ranges,
+        })
+    except (OSError, ValueError, RuntimeError) as error:
+        provenance["unavailable_reason"] = str(error)
 
 
 def _disassemble_artifact(tool: str, path: Path, metadata: _MachO, *, raw_bytes: bool = False) -> tuple[str, str]:
@@ -830,6 +879,16 @@ def resolve_sampled_code(
 
     objdump = _find_llvm_tool("llvm-objdump")
     symbolizer = _find_llvm_tool("llvm-symbolizer") if not debug_reason else None
+    if not debug_reason:
+        populate_dwarf_function_ranges(
+            metadata, debug_path or path,
+            report.debug_artifact_sha256 if debug_path else report.artifact_sha256,
+        )
+        report.function_bounds_provenance = metadata.function_bounds_provenance
+        if metadata.function_bounds_provenance.get("available") is False:
+            report.warnings.append(
+                "Native function bounds unavailable: " + metadata.function_bounds_provenance["unavailable_reason"]
+            )
     instructions = {}
     calls = {}
     assembly_reason = "llvm-objdump is unavailable; exact release instructions cannot be recovered"

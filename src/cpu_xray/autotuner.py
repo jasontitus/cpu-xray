@@ -48,12 +48,24 @@ from .source_edit import source_digest, verify_source_snapshot
 
 _THINK_RE = re.compile(r"<think>.*?</think>", flags=re.DOTALL | re.IGNORECASE)
 _TUNING_BLOCK_RE = re.compile(r"```tuning\s*(.*?)```", flags=re.DOTALL | re.IGNORECASE)
-_CODE_BLOCK_RE = re.compile(r"```(?P<lang>rust|rs|c|cpp|c\+\+|cxx)?\s*\n(?P<code>.*?)```", flags=re.DOTALL | re.IGNORECASE)
+_CODE_BLOCK_RE = re.compile(r"```(?P<lang>[A-Za-z][A-Za-z0-9_+.-]*)?\s*\n(?P<code>.*?)```", flags=re.DOTALL | re.IGNORECASE)
+_AUTOTUNE_LANGUAGES = {"rust": "rust", "rs": "rust", "c": "c", "cpp": "cpp", "c++": "cpp", "cxx": "cpp"}
+
+
+def _autotune_language(lang: str) -> str:
+    normalized = _AUTOTUNE_LANGUAGES.get(lang.lower())
+    if normalized is None:
+        raise ValueError(
+            f"Unsupported autotuning language `{lang}`: optimization prompts, candidate evaluation, "
+            "and source replacement support only Rust and C/C++. Source-only analysis cannot be used for rewriting."
+        )
+    return normalized
 
 
 def build_autotune_contract_footer(lang: str = "rust") -> str:
     """Structured output contract instructing an LLM how to emit code + parameter specializations."""
-    if lang.lower() in ("rust", "rs"):
+    lang = _autotune_language(lang)
+    if lang == "rust":
         return (
             "=== CPU X-RAY OUTPUT CONTRACT (REQUIRED FORMAT) ===\n"
             "1. Expose 1-3 compile-time tuning constants at the top of your snippet, e.g.:\n"
@@ -94,8 +106,9 @@ def build_autotune_contract_footer(lang: str = "rust") -> str:
 
 
 def require_spliceable_chunk(chunk: ExtractedChunk) -> None:
-    """Reject source rewriting unless C preprocessing verified the raw span."""
-    if chunk.language in ("c", "cpp") and not chunk.preprocessing_provenance.get("spliceable", False):
+    """Reject read-only languages and C/C++ spans not verified by preprocessing."""
+    lang = _autotune_language(chunk.language)
+    if lang in ("c", "cpp") and not chunk.preprocessing_provenance.get("spliceable", False):
         reason = chunk.preprocessing_provenance.get("splice_reason", "original source span is unverified")
         raise CPreprocessingError(f"Cannot safely replace C/C++ source: {reason}")
 
@@ -114,6 +127,7 @@ def build_llm_optimization_prompt(
     src = Path(source_path).resolve()
     chunk_root = src.parent if src.is_file() and src.suffix == ".rs" else src
     chunk = extract_optimization_chunk(chunk_root, function_name, cpu=cpus[0])
+    _autotune_language(chunk.language)
     ws_kb = working_set_kb
     if ws_kb is None:
         ws_kb = (sum(chunk.table_footprints.values()) / 1024.0) if chunk.table_footprints else 32.0
@@ -157,6 +171,10 @@ class ParsedLLMResponse:
 
 def parse_llm_optimization_response(raw_text: str, *, default_lang: str = "rust") -> ParsedLLMResponse:
     """Extract candidate code block and optional ```tuning [...] ``` JSON array from an LLM reply."""
+    try:
+        default_lang = _autotune_language(default_lang)
+    except ValueError as error:
+        return ParsedLLMResponse(ok=False, code="", language=default_lang, error=str(error))
     cleaned = _THINK_RE.sub("", raw_text or "").strip()
     tuning_specs: list[dict[str, Any]] = []
 
@@ -193,10 +211,10 @@ def parse_llm_optimization_response(raw_text: str, *, default_lang: str = "rust"
     # Choose the longest code block (in case the model wrote a tiny 2-line example before the main implementation)
     best_b = max(blocks, key=lambda m: len(m.group("code")))
     lang = (best_b.group("lang") or default_lang).lower()
-    if lang == "rs":
-        lang = "rust"
-    elif lang in ("c++", "cxx"):
-        lang = "cpp"
+    try:
+        lang = _autotune_language(lang)
+    except ValueError as error:
+        return ParsedLLMResponse(ok=False, code="", language=lang, error=str(error))
     code = best_b.group("code").strip() + "\n"
     rationale = (cleaned_no_tuning[: best_b.start()] + "\n" + cleaned_no_tuning[best_b.end() :]).strip()
 
@@ -211,6 +229,7 @@ def parse_llm_optimization_response(raw_text: str, *, default_lang: str = "rust"
 
 def apply_const_overrides(code: str, defines: dict[str, Any], *, lang: str = "rust") -> str:
     """Substitute compile-time constants (`const K: ty = V;` in Rust, `#define K V` in C/C++)."""
+    lang = _autotune_language(lang)
     if not defines:
         return code
 
@@ -366,9 +385,9 @@ def evaluate_and_sweep_llm_response(
     src = Path(source_path).resolve()
     chunk_root = src.parent if src.is_file() and src.suffix == ".rs" else src
     chunk = extract_optimization_chunk(chunk_root, function_name, cpu=primary_cpu)
+    lang = _autotune_language(chunk.language)
     if not baseline_standalone_file:
         require_spliceable_chunk(chunk)
-    lang = chunk.language
     forbid_unsafe = chunk.forbid_unsafe
     ws_kb = working_set_kb
     if ws_kb is None:

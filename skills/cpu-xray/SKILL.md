@@ -1,7 +1,7 @@
 ---
 name: cpu-xray
 description: >-
-  Profile, diagnose, and optimize CPU-intensive Rust, C, and C++ code using CPU X-Ray's hardware PMU
+  Profile and diagnose CPU-intensive Rust, C, C++, Zig, and Python tools using CPU X-Ray's hardware PMU
   counters, DWARF hotspot attribution, LLVM-IR/ASM/llvm-mca compiler forensics, multi-CPU cache/SIMD cost
   modeling, canary edge-case verification, and palindromic ABBA benchmarking. Use this skill whenever the
   user asks to speed up CPU code, optimize loops or algorithms, vectorize with SIMD/NEON/AVX2/SWAR, reduce
@@ -10,7 +10,7 @@ description: >-
 
 # CPU X-Ray Optimization Runbook
 
-Use [`./scripts/cpu-xray`](./scripts/cpu-xray) as your closed-loop profiler, compiler-forensics engine, and acceptance gate whenever optimizing Rust, C, or C++ CPU code. Never guess hotspots or claim speedups from uncalibrated single-shot wall times.
+Use [`./scripts/cpu-xray`](./scripts/cpu-xray) as your closed-loop profiler, compiler-forensics engine, and acceptance gate. Rust/C/C++ support synthetic compiler analysis; Zig uses verified release artifacts; Python function attribution uses Linux perf maps or explicit instrumentation. Never guess hotspots or claim speedups from uncalibrated single-shot wall times.
 
 ---
 
@@ -24,6 +24,11 @@ Verify `quiet_for_timing: true` and inspect actual L1D -> L2 -> SLC/L3 -> DRAM p
 Do not run acceptance timings while heavy builds, tests, or background jobs inflate `loadavg_1m`.
 The probe measures the current host; the static cost model does not ingest these measurements automatically.
 On Linux, sampling uses `perf record` (DWARF call graphs by default; `--call-graph fp|none`), `--trace <perf.data>` re-imports a capture, and `--instructions` verifies ELF GNU build-ids and PT_LOAD slides. Counters come from `perf_event_open`; when the host exposes no PMU (most VMs), `abba` reports advisory task-clock `cpu_time_evidence` and cannot pass the hardware acceptance gate. On shared VMs, run an A/A first; code placement alone can move results by a few percent, so compare both link orders before attributing a small delta to a change. Rust/C++/Zig rows fold inlined standard-library helpers into the project function that inlined them (`incl. inlined …`); for Python, run `discover -- python3 script.py` (CPython ≥ 3.12): it enables perf maps and charges samples to Python functions, listing the native code underneath (`running: …`); extension-module code (C/Cython/PyO3 `.so`) keeps its own row with the Python caller. Zig binaries need `exe.build_id = .fast;` for `--instructions`; build an `x86_64_v3` copy for `simulate`, since Valgrind cannot run AVX-512. `analyze-simd` flags scalar small-table lookups (`simd_byte_table_lookup`: pshufb/vpermb/tbl) and table recurrences such as byte-wise CRC (`simd_table_recurrence`: slicing-by-N, PCLMUL). Without a PMU, `abba --control` judges A/A runs on CPU time (they pass when the paired interval contains 1.0; under 5 rounds they are inconclusive, and an effect whose bound falls inside the A/A spread is `CPU_TIME_WITHIN_CONTROL_NOISE`) and the paired interval decides the advisory CPU-time verdict. Use `abba --pin-cpu N` (or a set such as `2,3` for workloads with helper threads) to reduce migration noise, and `simulate -- <fixed-work cmd>` (Cachegrind) for exact instruction counts and modeled branch/cache misses per line; those are model outputs, not hardware events, and Valgrind cannot run AVX-512 code. Unknown CPU names must not silently become the local host.
+
+For Python without usable perf maps (including macOS), use `discover --python-profile --python-timeout 30 -- <application-python> script.py` (also supports `-m` and `-c`). This is a separate **instrumented main-thread CPU-time** diagnostic, not sampled native evidence: target imports/startup are included, interpreter/profiler startup and shutdown callbacks are excluded, background threads/child processes are excluded, C calls have no native instruction breakdown, and Amdahl/PMU attribution is unavailable. It runs fixed work to completion; do not pass sampling duration/warmup flags. Use the actual application interpreter/venv and benchmark candidates without instrumentation.
+Inspect Python backend provenance: CPython 3.9–3.11 uses `cProfile`; newer CPython and other interpreters use thread-local stdlib `profile` to avoid interpreter-wide monitoring with a thread-local clock. The latter supplies caller counts but not caller-edge CPU times or primitive counts; those fields remain null. Relative generated-code filenames without a proven filesystem origin remain unresolved, not guessed absolute source paths.
+
+For Zig, retain optimized project-toolchain binaries with full DWARF and matching debug artifacts. Use `discover --instructions` followed by `analyze-simd`, `analyze` or `dossier --sampled-profile`. `extract-chunk` supports unambiguous top-level function names (`file_stem.function`) and file:line, not nested/generic declarations or evaluated imports/comptime dependencies. Synthetic Zig compilation, optimization prompts, autotuning and source replacement are unsupported; source-only excerpts must not reach automatic rewriting.
 
 ### Step 2: Outer Layer — Discover Amdahl Hotspots (Match the Real Workload!)
 **CRITICAL:** A profile is only as truthful as the workload command you hand it (e.g. `lz4 -b1` runs multithreaded frame compression, NOT `LZ4_compress_HC(..., 1)`).

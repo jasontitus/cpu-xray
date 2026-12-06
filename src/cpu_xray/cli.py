@@ -71,6 +71,16 @@ def cmd_discover(args: argparse.Namespace) -> int:
         args.seconds = 1
 
     error = ""
+    if args.python_profile:
+        if not cmd_argv:
+            error = "--python-profile requires a Python command after --."
+        elif (args.instructions or args.trace or args.source_dir or args.binary or args.debug_file
+              or args.trace_output or args.table is not None or args.include_system
+              or args.call_graph != "auto" or args.entry or import_seconds is not None
+              or args.warmup_seconds):
+            error = "--python-profile runs complete fixed work; sampling, source-scan and native-artifact options do not apply."
+    elif args.python_timeout is not None:
+        error = "--python-timeout requires --python-profile."
     if args.instructions:
         if args.source_dir:
             error = "--instructions requires a live command or --trace, not --source-dir."
@@ -99,7 +109,17 @@ def cmd_discover(args: argparse.Namespace) -> int:
         print(f"Error: {error}", file=sys.stderr)
         return 2
 
-    if args.trace and is_perf_data(args.trace):
+    if args.python_profile:
+        from .python_profile import discover_python_profile
+        try:
+            rep = discover_python_profile(
+                cmd_argv, cwd=args.cwd, top_k=args.top,
+                timeout_s=args.python_timeout if args.python_timeout is not None else 30,
+            )
+        except (ValueError, RuntimeError, OSError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+    elif args.trace and is_perf_data(args.trace):
         if args.instructions:
             rep = parse_perf_instruction_data(
                 args.trace, args.binary, warmup_seconds=args.warmup_seconds,
@@ -742,6 +762,10 @@ def build_parser() -> argparse.ArgumentParser:
     pdisc.add_argument("--trace", default="", help="Path to an Instruments `.trace` bundle (macOS) or a `perf.data` capture (Linux)")
     pdisc.add_argument("--table", default=None, help="Aggregate trace schema (`auto`, `cpu-profile`, `time-profile`, `CountingModeSamples`); requires --trace without --instructions")
     pdisc.add_argument("--instructions", action="store_true", help="Resolve raw sampled PCs (Time Profiler on macOS, perf on Linux) to matching release instructions and DWARF inline chains")
+    pdisc.add_argument("--python-profile", action="store_true",
+                       help="Instrument Python functions in the target interpreter using main-thread CPU time; no native samples or Amdahl estimates")
+    pdisc.add_argument("--python-timeout", type=_positive_int, default=None,
+                       help="Maximum seconds for the complete --python-profile command (default 30)")
     pdisc.add_argument("--binary", default=None, help="Matching release Mach-O/ELF artifact for --trace --instructions (UUID/build-id and architecture must match)")
     pdisc.add_argument("--debug-file", default=None, help="Matching DWARF file, .dSYM bundle or ELF .debug file for live/saved --instructions; UUID/build-id and architecture must match")
     pdisc.add_argument("--trace-output", default=None, help="Save the live capture (.trace bundle on macOS, perf.data on Linux)")

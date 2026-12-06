@@ -29,7 +29,7 @@ class ReleaseDiagnosticsTests(unittest.TestCase):
             self.addCleanup(mock.stop)
 
     def artifact(self, name, instructions, *, relocation=0, helper=None, nested=None,
-                 weights=None, frames=None, architecture="arm64"):
+                 weights=None, frames=None, architecture="arm64", dwarf_bounds=False):
         text = 0x100000000 + relocation
         start = text + 0x1000
         load = 0x104000000 + relocation
@@ -42,8 +42,10 @@ class ReleaseDiagnosticsTests(unittest.TestCase):
                               0x1000, 2, 0, 0, 0x80000400, 0, 0, 0)
         segment = struct.pack("<II16sQQQQiiII", 0x19, 72 + len(section), b"__TEXT",
                               text, 0x2000, 0, 0x2000, 5, 5, 1, 0) + section
-        commands = segment + identity + struct.pack("<IIII", 0x26, 16, 0x1F00, 5)
-        header = struct.pack("<8I", 0xFEEDFACF, cpu, subtype, 2, 3, len(commands), 0, 0)
+        commands = segment + identity
+        if not dwarf_bounds:
+            commands += struct.pack("<IIII", 0x26, 16, 0x1F00, 5)
+        header = struct.pack("<8I", 0xFEEDFACF, cpu, subtype, 2, 2 if dwarf_bounds else 3, len(commands), 0, 0)
         binary.write_bytes((header + commands).ljust(0x1F00, b"\0") + b"\x80\x20\x40\x40\0")
         debug.write_bytes(struct.pack("<8I", 0xFEEDFACF, cpu, subtype, 10, 1, len(identity), 0, 0) + identity)
         groups = [instructions, helper or ["ret"], nested or ["ret"]]
@@ -71,6 +73,16 @@ class ReleaseDiagnosticsTests(unittest.TestCase):
         artifact["profile"] = profile
 
     def run_tool(self, command, **kwargs):
+        if command[0].endswith("llvm-dwarfdump"):
+            artifact = self.artifacts[command[-1]]
+            start = artifact["start"]
+            text = "\n".join(
+                f"0x{i * 32:08x}: DW_TAG_subprogram\n"
+                f"              DW_AT_low_pc [DW_FORM_addr] (0x{start + i * 64:x})\n"
+                f"              DW_AT_high_pc [DW_FORM_addr] (0x{start + (i + 1) * 64:x})\n"
+                for i in range(3) if i * 64 not in artifact.get("missing_dwarf_bounds", set())
+            )
+            return subprocess.CompletedProcess(command, 0, text, "")
         if command[0].endswith("llvm-objdump"):
             artifact = self.artifacts[command[-1]]
             raw = "--no-show-raw-insn" not in command
@@ -111,6 +123,20 @@ class ReleaseDiagnosticsTests(unittest.TestCase):
         self.assertEqual(result["baseline"]["alignment_coverage"]["matched_sample_weight"], 40)
         self.assertFalse(result["register_dependencies"]["available"])
         json.dumps(result)
+
+    def test_dwarf_bounded_release_comparison_preserves_exact_helpers(self):
+        code = ["bl 0x{helper:x}", "b.ne 0x{start:x}", "ret"]
+        baseline = self.artifact("dwarf_base", code, dwarf_bounds=True)
+        candidate = self.artifact("dwarf_candidate", code, relocation=0x200000,
+                                  dwarf_bounds=True)
+        result = self.compare(baseline, candidate)
+        self.assertTrue(result["available"], result["unavailable_reason"])
+        self.assertEqual(result["readable_diff"], [])
+        call = result["baseline"]["instructions"][0]
+        self.assertTrue(call["target_comparison_available"])
+        self.assertIn("native-entry:helper", call["comparison_text"])
+        helper_report = self.helpers(baseline)
+        self.assertTrue(helper_report["available"], helper_report["unavailable_reason"])
 
     def test_branch_stack_simd_copy_changes_retain_full_evidence(self):
         baseline = self.artifact("baseline", ["ldr q0, [x1]", "str q0, [sp, #16]", "b.ne 0x{start:x}"])
@@ -290,6 +316,9 @@ class ReleaseDiagnosticsTests(unittest.TestCase):
         self.assertFalse(result["baseline"]["instructions"][0]["target_comparison_available"])
         changes = result["aligned_regions"][0]["instruction_diff"]
         self.assertTrue(any(change["operation"] == "unavailable_target_identity" for change in changes))
+        self.assertEqual(result["readable_diff"], [])
+        self.assertEqual(result["readable_diff_total_lines"], 0)
+        self.assertTrue(result["comparison_warnings"])
 
     def test_helper_identity_rechecked_after_body_reads(self):
         artifact = self.artifact("release", ["bl 0x{helper:x}", "b.ne 0x{start:x}"])
@@ -384,6 +413,22 @@ class ReleaseDiagnosticsTests(unittest.TestCase):
         self.assertTrue(any(change["operation"] == "unavailable_target_identity"
                             for region in result["aligned_regions"] for change in region["instruction_diff"]))
 
+    def test_partial_dwarf_bounds_do_not_hide_duplicate_native_names(self):
+        baseline = self.artifact("partial-base", ["bl 0x{helper:x}", "b.ne 0x{start:x}"],
+                                 dwarf_bounds=True)
+        candidate = self.artifact("partial-candidate", ["bl 0x{nested:x}", "b.ne 0x{start:x}"],
+                                  dwarf_bounds=True, relocation=0x200000)
+        for artifact, omitted in ((baseline, 128), (candidate, 64)):
+            artifact["symbols"][128] = "helper"
+            artifact["missing_dwarf_bounds"] = {omitted}
+            self.save(artifact)
+        result = self.compare(baseline, candidate)
+        self.assertTrue(result["available"], result["unavailable_reason"])
+        for side in ("baseline", "candidate"):
+            self.assertFalse(result[side]["instructions"][0]["target_comparison_available"])
+        self.assertTrue(any(change["operation"] == "unavailable_target_identity"
+                            for region in result["aligned_regions"] for change in region["instruction_diff"]))
+
     def test_identical_indirect_calls_do_not_claim_equal_target_identity(self):
         for architecture, isa, call, branch in (
             ("arm64", "aarch64", "blr x8", "b.ne 0x{start:x}"),
@@ -401,6 +446,8 @@ class ReleaseDiagnosticsTests(unittest.TestCase):
                 self.assertTrue(any(change["operation"] == "unavailable_target_identity"
                                     for region in result["aligned_regions"]
                                     for change in region["instruction_diff"]))
+                self.assertEqual(result["readable_diff"], [])
+                self.assertTrue(result["comparison_warnings"])
 
     def test_native_entry_does_not_bypass_ambiguous_local_dwarf_target(self):
         frames = {4: [{"FunctionName": "inner", "FileName": str(self.source), "Line": 12, "Column": 1}]}

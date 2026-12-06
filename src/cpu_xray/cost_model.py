@@ -556,6 +556,14 @@ def render_synthesis_dossier(
     except (ValueError, OSError) as exc:
         chunk_error = str(exc)
 
+    if chunk and chunk.language == "zig":
+        return "\n\n".join([
+            f"=== CPU X-RAY ZIG SOURCE CONTEXT: `{function_name}` ===",
+            "Synthetic Zig compiler analysis is unavailable. Build using the project's toolchain "
+            "with full DWARF; capture discover --instructions and supply --sampled-profile "
+            "for verified release instructions, inline chains and CFG analysis.",
+            *([chunk.assembled_prompt_chunk] if include_extracted_chunk else []),
+        ])
     ws_kb = working_set_kb
     if ws_kb is None:
         if chunk and chunk.table_footprints:

@@ -474,7 +474,7 @@ def _load_slide(mapping: PerfMapping, metadata) -> int | None:
 # and Zig's lib/std.
 _LIBRARY_SOURCE_RE = re.compile(
     r"(^/rustc/[0-9a-f]{7,}/library/|/lib/rustlib/src/rust/library/|/include/c\+\+/|/c\+\+/v1/|"
-    r"/lib/zig/std/|/zig[^/]*/lib/std/)"
+    r"/lib/zig/std/|/\.?zig[^/]*/lib/std/)"
 )
 
 
@@ -509,6 +509,17 @@ def _python_file(name: str) -> str | None:
 
 def _is_library_source(path: str | None) -> bool:
     return bool(path) and bool(_LIBRARY_SOURCE_RE.search(path))
+
+
+def _inline_project_index(chain) -> int:
+    """First proven project frame after an inline toolchain-library prefix."""
+    skip = 0
+    while skip < len(chain) - 1 and _is_library_source(chain[skip].file):
+        skip += 1
+    if skip and chain[skip].file and chain[skip].file != "??" and chain[skip].line > 0:
+        if not _is_library_source(chain[skip].file):
+            return skip
+    return 0
 
 
 def _symbolize(path: str, addresses: set[int]) -> dict[int, list]:
@@ -660,14 +671,9 @@ def hotspots_from_samples(
                 # that inlined them, at that frame's call-site line, and keep
                 # the helper as a detail. Only inline frames fold; a physical
                 # (non-inlined) library function stays its own row.
-                skip = 0
-                if not stack and len(chain) > 1:
-                    while skip < len(chain) - 1 and _is_library_source(chain[skip].file):
-                        skip += 1
-                    if skip and _is_library_source(chain[skip].file):
-                        skip = 0
-                    if skip:
-                        via = chain[0].function
+                skip = _inline_project_index(chain) if not stack else 0
+                if skip:
+                    via = chain[0].function
                 for inline_index, item in enumerate(chain[skip:], skip):
                     location = f"{Path(item.file).name}:{item.line}" if item.file and item.line > 0 else None
                     stack.append((item.function, Path(info[0]).name, location,

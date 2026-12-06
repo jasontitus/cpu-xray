@@ -16,6 +16,7 @@ _LIMITATIONS = [
     "Decoder-declared architectural reads include value-independent operations; zero idioms, renaming, and execution-port behavior are not modeled.",
     "Calls, indirect transfers, conditional/variable-width writes, SIMD lane accesses, scalable vectors, and unreviewed opcodes fail closed.",
     "AArch64 NZCV reads are tracked as one architectural register, not condition-specific individual flag bits.",
+    "AArch64 conditional compares retain all decoder-declared possible inputs; no condition truth or selected NZCV value is inferred.",
     "FP control/status dependencies omitted by decoder metadata remain unproven; affected instructions explicitly make complete chain confidence partial.",
     "Current source/build correspondence and complete DWARF inline ancestry are not inferred.",
 ]
@@ -43,7 +44,7 @@ CMOVA CMOVAE CMOVB CMOVBE CMOVE CMOVNE CMOVG CMOVGE CMOVL CMOVLE CMOVO CMOVNO CM
 JMP JA JAE JB JBE JE JNE JG JGE JL JLE JO JNO JP JNP JS JNS JRCXZ JECXZ""".split()
 _X86_CMOV = [name for name in _X86 if name.startswith("CMOV")]
 _X86_SHIFT_FLAGS = ["SHL", "SHR", "SAR", "ROL", "ROR"]
-_ARM = """ADD ADDS ADC ADCS SUB SUBS SBC SBCS NEG NEGS NGC NGCS CMP CMN
+_ARM = """ADD ADDS ADC ADCS SUB SUBS SBC SBCS NEG NEGS NGC NGCS CMP CMN CCMP CCMN
 AND ANDS ORR ORN EOR EON BIC BICS TST MOV MOVZ MOVN MOVK MVN
 MUL MADD MSUB MNEG SMULL UMULL SMADDL UMADDL SMSUBL UMSUBL
 SDIV UDIV LSL LSR ASR ROR EXTR CLZ CLS RBIT REV REV16 REV32
@@ -130,6 +131,21 @@ def _accesses(insn, isa, cs, constants, aliases):
     access = [op.access for op in operands]
     adjustments = []
     unproven = []
+    if isa == "aarch64" and insn.id in (constants.ARM64_INS_CCMP, constants.ARM64_INS_CCMN):
+        # Both outcomes define all NZCV bits: either the comparison result or
+        # the immediate fallback. The old flags select that outcome; operand
+        # reads remain conservative even when the condition could be false.
+        # Accept only decoder-backed accesses, never infer a missing flag read.
+        types = [op.type for op in operands]
+        if types not in ([cs.CS_OP_REG, cs.CS_OP_REG, cs.CS_OP_IMM],
+                         [cs.CS_OP_REG, cs.CS_OP_IMM, cs.CS_OP_IMM]):
+            raise ValueError("Unsupported conditional compare operand form")
+        if (not insn.update_flags or constants.ARM64_REG_NZCV not in reads
+                or constants.ARM64_REG_NZCV not in writes):
+            raise ValueError("Decoder omitted conditional compare NZCV read/write effects")
+        if any(op.type == cs.CS_OP_REG and (mode != cs.CS_AC_READ or op.reg not in reads)
+               for op, mode in zip(operands, access)):
+            raise ValueError("Decoder omitted conditional compare source read")
     if isa == "aarch64" and insn.id in (constants.ARM64_INS_TBL, constants.ARM64_INS_TBX):
         if not 3 <= len(operands) <= 6 or any(op.type != cs.CS_OP_REG for op in operands):
             raise ValueError("Unsupported table lookup operand form")

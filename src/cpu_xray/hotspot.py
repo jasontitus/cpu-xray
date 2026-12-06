@@ -1073,7 +1073,7 @@ def _scan_c_items_linear(
 
 
 def index_source_tree(source_root: str | Path) -> list[SourceItem]:
-    """Index functions, structs, and `const`/`#define` definitions across a Rust or C/C++ directory or single file."""
+    """Index Rust/C/C++ declarations and supported top-level Zig functions."""
     root = Path(source_root).resolve()
     files: list[Path] = []
     header_context_files: list[Path] = []
@@ -1086,10 +1086,10 @@ def index_source_tree(source_root: str | Path) -> list[SourceItem]:
                     if hp != root:
                         header_context_files.append(hp)
     else:
-        for ext in ("*.rs", "*.c", "*.cc", "*.cpp", "*.h", "*.hpp"):
+        for ext in ("*.rs", "*.c", "*.cc", "*.cpp", "*.h", "*.hpp", "*.zig"):
             for fp in sorted(root.rglob(ext)):
                 parts = set(fp.parts)
-                if any(skip in parts for skip in ("target", "target-stats", ".git", "node_modules", "tests", "examples", "programs", "ossfuzz")):
+                if any(skip in parts for skip in ("target", "target-stats", ".git", ".zig-cache", ".zig-toolchain", "zig-out", "node_modules", "tests", "examples", "programs", "ossfuzz")):
                     continue
                 files.append(fp)
 
@@ -1100,6 +1100,10 @@ def index_source_tree(source_root: str | Path) -> list[SourceItem]:
     file_texts: dict[Path, str] = {}
     all_scan_files = header_context_files + [f for f in files if f not in header_context_files]
     for fp in all_scan_files:
+        if fp.suffix == ".zig":
+            from .zig_source import index_zig_source
+            items.extend(index_zig_source(fp))
+            continue
         try:
             txt = fp.read_text(encoding="utf-8", errors="ignore")
         except OSError:
@@ -1380,7 +1384,9 @@ def discover_static_candidates(
     """Rank functions statically by loop/indexing intensity, optionally restricted to `--entry` call-graph reachability."""
     items = index_source_tree(source_root)
     all_fns = [it for it in items if it.kind == "fn"]
-    warnings: list[str] = []
+    warnings: list[str] = [
+        "AMDAHL_UNAVAILABLE: static source scores are heuristics, not measured CPU-work shares."
+    ]
 
     if entry_fn:
         bare_entry = short_symbol_leaf(entry_fn)
@@ -1420,7 +1426,6 @@ def discover_static_candidates(
     entries: list[HotspotEntry] = []
     for idx, fn in enumerate(fns[:top_k], start=1):
         pct = fn.static_score / tot * 100.0
-        s15, s20, smax = _compute_amdahl(fn.static_score / tot)
         rel_loc = f"{Path(fn.file_path).name}:{fn.start_line}"
         entries.append(
             HotspotEntry(
@@ -1435,9 +1440,9 @@ def discover_static_candidates(
                 inclusive_weight=fn.static_score,
                 top_caller=entry_fn or "(static_unfiltered)",
                 source_location=rel_loc,
-                amdahl_speedup_if_1_5x=s15,
-                amdahl_speedup_if_2_0x=s20,
-                amdahl_max_ceiling=smax,
+                amdahl_speedup_if_1_5x=None,
+                amdahl_speedup_if_2_0x=None,
+                amdahl_max_ceiling=None,
             )
         )
     mode_tag = f"static_entry:{entry_fn}" if entry_fn else "static_scan"
@@ -1524,6 +1529,26 @@ def extract_optimization_chunk(
 ) -> ExtractedChunk:
     """Extract a self-contained LLM optimization chunk (`fn` + `#[inline]` helpers + structs + table footprints)."""
     root = Path(source_root).resolve()
+    is_zig = root.suffix == ".zig"
+    if root.is_dir() and not (compile_commands or translation_unit):
+        has_zig = any(
+            not {".git", ".zig-cache", ".zig-toolchain", "zig-out", "node_modules"}.intersection(p.relative_to(root).parts)
+            for p in root.rglob("*.zig")
+        )
+        if has_zig:
+            other_languages = any(
+                p.suffix in C_SUFFIXES or p.suffix == ".rs"
+                for p in root.rglob("*") if p.is_file()
+                and not {".git", ".zig-cache", ".zig-toolchain", "zig-out", "node_modules", "target"}.intersection(p.relative_to(root).parts)
+            )
+            if other_languages:
+                raise ValueError("Mixed Zig source tree requires an explicit source file")
+            is_zig = True
+    if is_zig:
+        if compile_commands or translation_unit or extra_cflags:
+            raise ValueError("C compilation options do not apply to Zig source extraction")
+        from .zig_source import extract_zig_chunk
+        return extract_zig_chunk(root, target)
     location_file: str | None = None
     location_line = 0
     explicit_location = False

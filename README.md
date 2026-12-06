@@ -2,7 +2,7 @@
 
 **Outer-Layer Hotspot & Chunk Extraction, Static LLVM-IR / ASM / `llvm-mca` Forensics, 5-Regime Multi-CPU Cache/Latency/SIMD Cost Modeling, Palindromic ABBA PMU Profiling & Canary-Guarded Differential Verification.**
 
-Inspired by [`metal-xray`](https://github.com/jasontitus/metal-xray), `cpu-xray` bridges real-world multi-file CPU codebases (Rust crates like [`lz4r`](https://github.com/jasontitus/lz4r), C, and C++) and LLM-driven or human low-level optimization across **Apple Silicon** (`M1` – `M5` P/E cores), **x86-64** (`Intel Kaby Lake / Skylake`, `AMD Zen 4 / Zen 5`), and **Server ARM64** (`Neoverse V2`).
+Inspired by [`metal-xray`](https://github.com/jasontitus/metal-xray), `cpu-xray` connects real workloads in Rust, C, C++, Zig, and Python to performance evidence across **Apple Silicon**, **x86-64**, and **Server ARM64**. Language support differs: Rust/C/C++ have synthetic compiler analysis; Zig uses verified release artifacts; Python supports Linux perf maps or explicitly instrumented function profiling.
 
 - **[Architecture & Live `lz4r` Walkthrough](docs/ARCHITECTURE_AND_LZ4R_WALKTHROUGH.md)** — How the outer-to-inner funnel works and live measurements on `lz4r`.
 - **[LLM Harness Integration Guide](docs/LLM_HARNESS_GUIDE.md)** — End-to-end Python loop (`discover` -> `extract-chunk` -> `turn1` -> `diff-test`/`abba` -> `turn2`) and telemetry reference.
@@ -23,6 +23,7 @@ Unlike GPU kernels (which are already isolated `kernel void` shaders with explic
   - Counts Rust fixed-array parameters as well as struct-backed tables, including lengths such as `[u32; 1 << HASH_LOG]`. These are static size estimates, not measured hot working sets; use `--working-set-kb` when workload residency differs.
   - Live sampling accepts `--warmup-seconds` to exclude known startup; hardware counters still cover a separate whole-process execution. Amdahl estimates use exclusive work and retain system time in the denominator even when system rows are hidden.
   - Opt-in `discover --instructions` records raw Time Profiler PCs and resolves them to exact matching release-artifact instructions, object addresses after ASLR correction, and every available DWARF inline frame. Default discovery remains `/usr/bin/sample` stack sampling.
+  - Static source scores and instrumented Python profiles never produce Amdahl speedup estimates. `discover --python-profile` identifies Python functions and callers using the application's interpreter. Backend provenance distinguishes `cProfile` on CPython 3.9–3.11 from thread-local stdlib `profile` on newer/other interpreters; unavailable caller-edge timings remain null.
 - **`ir_asm_analyzer.py` — Compiler IR, Vectorization Remarks & `llvm-mca` Simulator:**
   - Compiles Rust crates/files (`rustc -C opt-level=3 -C remark=loop-vectorize --emit=llvm-ir,asm`) or C/C++ (`clang -O3 -Rpass=loop-vectorize -Rpass-missed=loop-vectorize`), or disassembles symbols from existing Mach-O/ELF binaries.
   - Dossier codegen is synthetic and reports compiler/target provenance; it is not automatically the workload's release/LTO binary. Unknown symbols and unsupported targets are unavailable evidence, not zero-cost winners.
@@ -34,6 +35,7 @@ Unlike GPU kernels (which are already isolated `kernel void` shaders with explic
   - `max_simd_bits` describes the whole function; `loop_max_simd_bits` describes only IR natural loops. Prologue vectors do not establish loop vectorization. MCA reports the selected region: `cfg_cycle`, `cfg_cycle_with_calls`, `straight_line_function`, `loop_cluster_fallback`, or `straight_line_fallback`. Only call-free CFG cycles qualify as loop-cost evidence; complete straight-line functions qualify only as nonloop block costs. Fallbacks and cycles with removed calls remain diagnostic.
   - `analyze` and `dossier --phase turn2/full` accept `--sampled-profile profile.json` from `discover --instructions --json`. This selects a sample-weighted CFG cycle from the verified retained release binary, without recompiling or transplanting addresses onto synthetic assembly. SHA-256/UUID/ISA, exact PCs, function bounds, and debug identity are checked. JSON records cycle addresses, weight, and search limits. Sampled PCs do not establish branch-edge frequencies or an executed path; call-containing cycles remain unrankable. IR metrics are unavailable in this mode, and its MCA-only cycle cost is not whole-function throughput.
     x86 `LOOP`-family cycles retain their counter-updating instructions and remain unrankable. Omitting these instructions would incorrectly remove architectural state changes, not just branch costs.
+    Mach-O binaries without `LC_FUNCTION_STARTS` can recover explicit concrete subprogram bounds from matching DWARF `low_pc`/`high_pc`. Bounds must be nonoverlapping and inside executable sections; inline-only DIEs, missing ends, unsupported range lists and neighboring symbols do not establish function boundaries. Reports retain bound-recovery provenance.
 - **`cost_model.py` — 5-Regime CPU Physics & Two-Phase LLM Prompting:**
   - Models working-set capacity tiers (`L1D_RESIDENT`, `L2_RESIDENT`, `L3_OR_SLC_RESIDENT`, `DRAM_SPILL`) and proposes five bottleneck hypotheses. Cache latencies and branch probabilities are assumptions, not observed miss rates.
   - Emits **Turn-1 Guardrails** (~115 tokens), **Turn-2 Surgical Forensics** (~230 tokens), and **Full Multi-CPU Dossiers**.
@@ -64,6 +66,8 @@ Requires macOS or Linux with Clang (`/usr/bin/clang`) and Python 3.9+. Rust anal
 | CPU time without a PMU (most VMs) | — | `task-clock` + `wait4` user/sys/RSS, reported as advisory `cpu_time_evidence` in `abba` (never acceptance) |
 | Verified optimization acceptance / `--apply-winner` | Requires valid PMU/residency evidence and all acceptance gates | Same gates; passes only on hosts that expose a hardware PMU |
 | Live stack sampling / exact-PC capture | Requires macOS sampling tools / Xcode | `perf record` (DWARF or frame-pointer call graphs), `perf.data` import, ELF/GNU build-id identity |
+| Python function attribution | `discover --python-profile`: instrumented main-thread CPU time | Same portable mode, or CPython ≥3.12 perf maps when supported |
+| Zig source / release analysis | Top-level source excerpts; matching optimized Mach-O + DWARF | Top-level source excerpts; matching optimized ELF + build-id + DWARF |
 | Deterministic instruction / simulated branch & cache counts | — | `simulate` (Valgrind Cachegrind); diagnostic only, no AVX-512 |
 
 Energy and unavailable memory-probe cycle latencies are nullable: unavailable telemetry is not a measured zero. Wall-time memory latency remains usable without PMU cycles. A CPU profile is a static model, not a promise that the host exposes counters. Unknown CPU names are errors; use a listed ID or explicit alias.
@@ -88,6 +92,22 @@ cpu-xray host-status --mem-probe --max-kb 65536
 
 # 2. Outer Layer Step 1: Profile a live workload (PMU IPC + P-core % + DWARF lines + Amdahl leverage)
 cpu-xray discover --cwd ../lz4r -- ../lz4r/target/release/lz4r-bench spin ../lz4r/testdata/silesia/dickens 9 1 1
+
+#    Python on macOS or without usable perf maps: explicit instrumented diagnostic.
+#    Use the application's interpreter/venv, not cpu-xray's Python.
+cpu-xray discover --python-profile --python-timeout 30 --json -- .venv/bin/python script.py
+#    Times target execution/imports, not interpreter/profiler setup or shutdown.
+#    No native PCs, PMU attribution, or Amdahl estimates; worker threads/children
+#    are excluded. Instrumentation changes cost: benchmark changes separately.
+
+#    Zig: build optimized code with full DWARF using the project's own toolchain.
+#    Keep its matching dSYM (macOS) or build-id/debug file (Linux).
+cpu-xray discover --instructions --seconds 1 --json -- ./zig-out/bin/workload fixed-work > zig-profile.json
+cpu-xray analyze-simd --sampled-profile zig-profile.json --source src/work.zig --function work.scan --cpu local
+#    extract-chunk supports exact top-level Zig names or file:line. Imports,
+#    comptime evaluation, nested/generic declarations and synthetic Zig compilation
+#    are not supported. Zig prompts/autotuning/source replacement are rejected;
+#    source-only excerpts are not spliceable.
 
 #    Or profile / ABBA-test ANY C/C++ library API expression directly with zero boilerplate (`c-harness`):
 #    - Discover mode (profiles exact single-threaded API path + corpus):
