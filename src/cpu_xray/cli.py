@@ -404,6 +404,36 @@ def cmd_abba(args: argparse.Namespace) -> int:
     return 0 if res.ok else 2
 
 
+def cmd_experiment(args: argparse.Namespace) -> int:
+    from .experiments import run_experiment_matrix
+
+    report = run_experiment_matrix(args.manifest, args.output)
+    print(json.dumps(report, indent=2))
+    return 0 if report["status"] == "completed" else 2
+
+
+def cmd_compare_release(args: argparse.Namespace) -> int:
+    from .release_compare import compare_release_profiles
+
+    report = compare_release_profiles(
+        args.baseline, args.candidate, args.function, args.source,
+        resolve_cpu_profile(args.cpu).isa,
+    )
+    print(json.dumps(report, indent=2))
+    return 0 if report["available"] else 2
+
+
+def cmd_analyze_helpers(args: argparse.Namespace) -> int:
+    from .release_compare import analyze_blocking_helpers
+
+    report = analyze_blocking_helpers(
+        args.sampled_profile, args.function, args.source,
+        resolve_cpu_profile(args.cpu).isa,
+    )
+    print(json.dumps(report, indent=2))
+    return 0 if report["available"] else 2
+
+
 def cmd_prompt(args: argparse.Namespace) -> int:
     cpus = [c.strip() for c in args.cpus.split(",") if c.strip()]
     prompt = build_llm_optimization_prompt(
@@ -621,6 +651,26 @@ def build_parser() -> argparse.ArgumentParser:
     pab.add_argument("--base-label", default="baseline")
     pab.add_argument("--cand-label", default="candidate")
     pab.set_defaults(func=cmd_abba)
+
+    pexp = sub.add_parser("experiment", help="Freeze artifacts and screen a corpus matrix, then independently confirm one winner")
+    pexp.add_argument("manifest", help="Version-1 JSON manifest; paths are relative to this file")
+    pexp.add_argument("--output", required=True, help="New persistent bundle directory (existing paths rejected)")
+    pexp.set_defaults(func=cmd_experiment)
+
+    pcompare = sub.add_parser("compare-release", help="Compare independently verified release instructions and inline regions")
+    pcompare.add_argument("--baseline", required=True, help="Baseline discover --instructions JSON")
+    pcompare.add_argument("--candidate", required=True, help="Candidate discover --instructions JSON")
+    pcompare.add_argument("--source", required=True)
+    pcompare.add_argument("--function", required=True, help="Exact common function/specialization identity")
+    pcompare.add_argument("--cpu", default="local")
+    pcompare.set_defaults(func=cmd_compare_release)
+
+    phelpers = sub.add_parser("analyze-helpers", help="Inspect verified blocking callees separately, without inferred call costs")
+    phelpers.add_argument("--sampled-profile", required=True, help="discover --instructions JSON")
+    phelpers.add_argument("--source", required=True)
+    phelpers.add_argument("--function", required=True)
+    phelpers.add_argument("--cpu", default="local")
+    phelpers.set_defaults(func=cmd_analyze_helpers)
 
     ppr = sub.add_parser("prompt", help="Emit complete Turn-1 LLM optimization prompt (dossier + chunk + `tuning` output contract)")
     ppr.add_argument("source", help="Source file or crate directory")

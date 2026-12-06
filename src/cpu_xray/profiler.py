@@ -6,10 +6,12 @@ import json
 import math
 import os
 from pathlib import Path
+import random
 import shutil
 import signal
 import statistics
 import subprocess
+import sys
 import time
 from typing import Any
 
@@ -142,6 +144,37 @@ class ABBAResult:
     quiet_for_timing: bool = False
     fixed_work: bool = False
     controls: list[ABBAResult] = field(default_factory=list)
+    uncertainty: dict[str, Any] = field(default_factory=dict)
+
+    def compute_uncertainty(self) -> dict[str, Any]:
+        """Refresh paired-round diagnostics without changing the existing acceptance gates.
+
+        Each alternating ABBA/BAAB block contributes log(gmean(A) / gmean(B)).
+        A percentile bootstrap resamples whole rounds, using the same round draws
+        for wall time and cycles: 10,000 draws, local Random(0), linearly interpolated
+        2.5/97.5 percentiles in log space, then exponentiation. At least five complete
+        rounds are required; no incomplete or malformed block is silently dropped.
+
+        These are marginal, approximate intervals, not simultaneous coverage or
+        proof of causality. They assume independent, representative rounds; ABBA
+        pairing does not remove serial dependence or arbitrary within-round drift.
+        Five rounds provide particularly weak tail information, and a degenerate
+        interval only reflects observed variation. Candidate selection requires
+        separate confirmation; these intervals have no multiple-selection correction.
+        """
+        self.uncertainty = _paired_round_uncertainty(self)
+        if self.uncertainty["wall"] is None and self.uncertainty["cycles"] is None:
+            return self.uncertainty
+        limitations = (
+            "PAIRED_UNCERTAINTY: Approximate 95% marginal bootstrap intervals; small "
+            "samples have weak tail coverage, and zero observed spread is not certainty.",
+            "PAIRED_UNCERTAINTY: Assumes independent representative rounds; pairing "
+            "does not eliminate serial dependence or arbitrary within-round drift.",
+            "PAIRED_UNCERTAINTY: No multiple-selection correction; selecting among "
+            "candidates requires a separate confirmation run and existing acceptance gates.",
+        )
+        self.warnings.extend(warning for warning in limitations if warning not in self.warnings)
+        return self.uncertainty
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -162,6 +195,138 @@ def accepts_optimization(result: ABBAResult | None, *, parity_passed: bool) -> b
         and 0.0 <= result.noise_cv_pct <= 8.0
         and result.quiet_for_timing
     )
+
+
+def _positive_finite(value: Any) -> bool:
+    return (
+        type(value) in (int, float) and value > 0
+        and (type(value) is int or math.isfinite(value))
+    )
+
+
+def _log_ratio(numerator: int | float, denominator: int | float) -> float:
+    # Dividing first preserves small relative differences that disappear when
+    # subtracting rounded logs of large counters. Fall back to log differences
+    # when the quotient overflows or loses precision in the subnormal range.
+    try:
+        ratio = numerator / denominator
+    except OverflowError:
+        pass
+    else:
+        if sys.float_info.min <= ratio <= sys.float_info.max:
+            return math.log(ratio)
+    return math.log(numerator) - math.log(denominator)
+
+
+def _paired_round_uncertainty(result: ABBAResult) -> dict[str, Any]:
+    count = len(result.samples) // 4
+    diagnostic: dict[str, Any] = {
+        "method": "paired_round_percentile_bootstrap",
+        "confidence_level": 0.95,
+        "rounds": count,
+        "available": False,
+        "reason": None,
+        "wall": None,
+        "cycles": None,
+    }
+    if (len(result.samples) % 4 or type(result.rounds) is not int
+            or result.rounds != count):
+        diagnostic["reason"] = "Incomplete blocks or round count does not match the recorded samples."
+        return diagnostic
+    if result.ok is not True:
+        diagnostic["reason"] = "Comparison did not complete successfully."
+        return diagnostic
+    if count < 5:
+        diagnostic["reason"] = "At least 5 complete paired rounds are required."
+        return diagnostic
+    for index, sample in enumerate(result.samples):
+        baseline = (index % 4 in (0, 3)) == (index // 4 % 2 == 0)
+        expected_label = result.baseline_label if baseline else result.candidate_label
+        if (not isinstance(sample, ExecSample) or sample.label != expected_label
+                or sample.exit_code != 0 or sample.timed_out or sample.error):
+            diagnostic["reason"] = "Invalid sample execution or sample order is not alternating ABBA/BAAB."
+            return diagnostic
+
+    reasons: list[str] = []
+    logs: dict[str, list[float]] = {}
+    for metric, attribute in (("wall", "wall_ms"), ("cycles", "cycles")):
+        if metric == "cycles" and (
+            result.pmu_ok is not True or any(sample.pmu_ok is not True for sample in result.samples)
+        ):
+            reasons.append("cycles: PMU evidence is unavailable.")
+            continue
+        if any(not _positive_finite(getattr(sample, attribute, None)) for sample in result.samples):
+            reasons.append(f"{metric}: all samples must be finite positive numbers.")
+            continue
+        if metric == "cycles" and any(
+            not _positive_finite(sample.instructions) for sample in result.samples
+        ):
+            reasons.append("cycles: invalid PMU instruction samples.")
+            continue
+        round_logs = []
+        for start in range(0, len(result.samples), 4):
+            outer, inner = (0, 3), (1, 2)
+            baseline, candidate = (outer, inner) if start // 4 % 2 == 0 else (inner, outer)
+            round_logs.append(math.fsum(
+                _log_ratio(getattr(result.samples[start + a], attribute),
+                           getattr(result.samples[start + b], attribute))
+                for a, b in zip(baseline, candidate)
+            ) / 2)
+        logs[metric] = round_logs
+
+    if logs:
+        rng = random.Random(0)
+        bootstraps: dict[str, list[float]] = {metric: [] for metric in logs}
+        for _ in range(10000):
+            indices = [int(rng.random() * count) for _ in range(count)]
+            for metric, values in logs.items():
+                bootstraps[metric].append(math.fsum(values[index] for index in indices) / count)
+        for metric, values in logs.items():
+            draws = bootstraps[metric]
+            draws.sort()
+
+            def percentile(fraction: float) -> float:
+                position = fraction * (len(draws) - 1)
+                low = int(position)
+                return draws[low] + (draws[low + 1] - draws[low]) * (position - low)
+
+            try:
+                interval = {
+                    "ratio": math.exp(math.fsum(values) / count),
+                    "lower": math.exp(percentile(0.025)),
+                    "upper": math.exp(percentile(0.975)),
+                }
+            except OverflowError:
+                reasons.append(f"{metric}: ratio or interval is not representable as a finite positive number.")
+                continue
+            if not all(_positive_finite(value) for value in interval.values()):
+                reasons.append(f"{metric}: ratio or interval is not representable as a finite positive number.")
+                continue
+            diagnostic[metric] = interval
+    diagnostic["available"] = diagnostic["wall"] is not None and diagnostic["cycles"] is not None
+    diagnostic["reason"] = " ".join(reasons) or None
+    return diagnostic
+
+
+def uncertainty_supports_gain(result: ABBAResult) -> bool:
+    """Additional evidence gate, never a substitute for accepts_optimization or confirmation."""
+    diagnostic = result.uncertainty
+    if (result.ok is not True or result.pmu_ok is not True or not isinstance(diagnostic, dict)
+            or diagnostic.get("available") is not True
+            or diagnostic.get("method") != "paired_round_percentile_bootstrap"
+            or diagnostic.get("confidence_level") != 0.95
+            or type(diagnostic.get("rounds")) is not int
+            or diagnostic["rounds"] < 5 or diagnostic["rounds"] != result.rounds):
+        return False
+    for metric in ("wall", "cycles"):
+        interval = diagnostic.get(metric)
+        if not isinstance(interval, dict):
+            return False
+        if not all(_positive_finite(interval.get(key)) for key in ("ratio", "lower", "upper")):
+            return False
+        if not 1 < interval["lower"] <= interval["ratio"] <= interval["upper"]:
+            return False
+    return True
 
 
 def _exec_runner(cmd: list[str], timeout_s: float, *, cwd: str | Path | None = None,
@@ -265,7 +430,7 @@ def run_abba_comparison(
 
     def failed(samples: list[ExecSample], completed_rounds: int, warning: str,
                verdict: str = "EXEC_FAILED") -> ABBAResult:
-        return ABBAResult(
+        result = ABBAResult(
             ok=False, rounds=completed_rounds, baseline_label=baseline_label,
             candidate_label=candidate_label, baseline_median_ms=0.0,
             candidate_median_ms=0.0, wall_speedup=0.0, cycle_reduction_ratio=0.0,
@@ -275,6 +440,8 @@ def run_abba_comparison(
             warnings=warnings + [warning], samples=samples, fixed_work=fixed_work,
             controls=controls,
         )
+        result.compute_uncertainty()
+        return result
 
     deadline = time.monotonic() + wait_quiet_s
     host = query_host_status(deadline=deadline) if wait_quiet_s else query_host_status()
@@ -438,4 +605,5 @@ def run_abba_comparison(
     if control and not run_control("after"):
         result.ok = False
         result.verdict = "CONTROL_FAILED"
+    result.compute_uncertainty()
     return result

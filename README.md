@@ -145,6 +145,83 @@ python3 benchmarks/run_llm_optimize.py ../lz4r/crates/lz4r-core/src --function i
   --model deepseek-ai/DeepSeek-V4.1-Flash-1017 --project-root ../lz4r --test-cmd "cargo test -p lz4r-core --quiet"
 ```
 
+### Durable experiments and release diagnostics
+
+`experiment` freezes executables, source snapshots, inputs, optional DWARF and
+sampled profiles in a new bundle. Relative manifest paths resolve from the
+manifest's directory. It saves verification progress, measurements and raw A/A
+controls in `results.json`, including evidence subsequently rejected by integrity
+checks. Such rows have `integrity_verified: false`; failed bundles never name an
+accepted candidate. Executable invocation basenames are preserved.
+
+```json
+{
+  "version": 1,
+  "fixed_work": true,
+  "rounds": 5,
+  "confirmation_rounds": 5,
+  "wait_quiet_seconds": 30,
+  "timeout_seconds": 10,
+  "baseline": {
+    "binary": "baseline/bench",
+    "sources": ["baseline/codec.rs", "Cargo.toml"],
+    "profile": "baseline/profile.json"
+  },
+  "candidates": [{
+    "id": "short-copy",
+    "hypothesis": "A shorter disjoint copy reduces memory traffic without extra hot-path branches.",
+    "binary": "candidate/bench",
+    "sources": ["candidate/codec.rs", "Cargo.toml"],
+    "profile": "candidate/profile.json"
+  }],
+  "cases": [{
+    "id": "xml-fixed",
+    "input": "xml-1m",
+    "args": ["work", "{input}", "9", "1000", "1"],
+    "verify_args": ["work", "{input}", "9", "1", "1"],
+    "parity_pattern": "^work .* xxh32=[0-9a-f]+"
+  }]
+}
+```
+
+Add cases for other corpora, sizes and API modes. `verify_args` must run a
+benchmark mode that checks output correctness itself; stdout matching is only
+additional parity evidence. Without `parity_pattern`, complete stdout must match.
+Commands are trusted, run directly without a shell, and must perform equal fixed
+work. Use self-contained binaries or preserve their runtime libraries. `profile`
+is optional; `debug_file` can instead preserve a standalone DWARF file. These
+fields are mutually exclusive: a profile retains its declared DWARF, not an
+unchecked replacement. Candidate and case IDs are case-insensitively unique.
+
+```bash
+cpu-xray experiment experiment.json --output results/short-copy
+cpu-xray compare-release --baseline baseline/profile.json --candidate candidate/profile.json \
+  --source src/codec.rs --function 'codec::decode::<true>' --cpu local
+cpu-xray analyze-helpers --sampled-profile baseline/profile.json \
+  --source src/codec.rs --function 'codec::decode::<true>' --cpu local
+```
+
+The matrix always uses A/A controls. A candidate must have at least one verified
+gain, with both paired wall/cycle lower bounds above 1, and no case below the
+0.98 nonregression floor (including interval lower bounds). Equal-case geometric
+wall and cycle ratios must both exceed 1. The best eligible candidate by
+equal-case geometric mean wall ratio is selected **before** a fresh
+confirmation of every case. Failed confirmation never triggers selection of
+another candidate. A completed matrix can legitimately have no accepted winner.
+Frozen files are hash-checked around measurements; bundles are never overwritten.
+
+ABBA JSON includes paired-round 95% uncertainty estimates when at least five
+complete rounds are available. These do not replace existing single-comparison
+gates and are not protection against systematic bias or multiple-candidate
+selection. Matrix confirmation is independent of screening; no retry-until-pass.
+
+Release comparison aligns verified code by inline identity rather than assuming
+addresses match across builds. Stack traffic is not automatically a spill, SIMD
+is not automatically a copy, and code changes are not causal speedup evidence.
+Helper analysis keeps each callee's own samples separate from caller heat and
+does not turn calls into a whole-loop MCA estimate.
+
+
 ### Build-aware C/C++ extraction
 
 Use a source translation unit, not a directory-wide guess, when extracting C or
