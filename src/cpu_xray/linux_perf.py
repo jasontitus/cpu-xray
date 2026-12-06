@@ -37,7 +37,7 @@ from typing import Any, Iterable
 from .hotspot import HotspotEntry, HotspotReport, _compute_amdahl, demangle_symbols, short_symbol_leaf
 from .profiler import exec_with_counters
 from .sampled_code import (
-    NativeCaller, _read_image, _symbolized_frames, read_artifact_identity, resolve_sampled_code,
+    BUILD_ID_MISSING_MESSAGE, NativeCaller, _read_image, _symbolized_frames, read_artifact_identity, resolve_sampled_code,
 )
 
 PERF_DATA_MAGIC = b"PERFILE2"
@@ -176,6 +176,7 @@ def record_command(
     warmup_seconds: float = 0.0,
     frequency: int = 1999,
     call_graph: str = "dwarf",
+    env: dict[str, str] | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
     """Launch `argv` under `perf record`; stop recording after warmup + seconds.
 
@@ -189,12 +190,12 @@ def record_command(
         raise RuntimeError("Linux `perf` not found; install linux-tools (perf) or set CPU_XRAY_PERF")
     caps = perf_capabilities(perf)
     command = [perf, "record", "-q", "-e", caps["event"], "-F", str(frequency), "-o", str(output)]
-    if call_graph == "dwarf":
+    if call_graph in ("dwarf", "auto"):
         command += ["--call-graph", "dwarf,16384"]
     elif call_graph == "fp":
         command += ["-g"]
     elif call_graph != "none":
-        raise ValueError("call_graph must be dwarf, fp or none")
+        raise ValueError("call_graph must be auto, dwarf, fp or none")
     if warmup_seconds > 0:
         command += ["--delay", str(max(1, int(round(warmup_seconds * 1000))))]
     command += ["--", *argv]
@@ -202,7 +203,7 @@ def record_command(
     started = time.monotonic()
     proc = subprocess.Popen(command, cwd=str(cwd) if cwd is not None else None,
                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
-                            start_new_session=True)
+                            start_new_session=True, env={**os.environ, **env} if env else None)
     interrupted = False
     try:
         try:
@@ -409,6 +410,13 @@ class _MappingIndex:
         return best
 
 
+def _is_file_backed(path: str) -> bool:
+    """A mapping backed by a regular file (not //anon, [heap], memfd or a JIT perf map)."""
+    return (path.startswith("/") and not path.startswith("//") and not path.startswith("/memfd:")
+            and not path.endswith(" (deleted)") and not re.fullmatch(r"/tmp/perf-\d+\.map", path)
+            and os.path.isfile(path))
+
+
 def _object_address(mapping: PerfMapping, metadata, ip: int) -> int | None:
     """Convert a runtime PC to the image's link-time virtual address via PT_LOAD."""
     file_offset = ip - mapping.start + mapping.pgoff
@@ -441,6 +449,37 @@ def _load_slide(mapping: PerfMapping, metadata) -> int | None:
 # ---------------------------------------------------------------------------
 # DWARF inline expansion
 # ---------------------------------------------------------------------------
+
+# Source trees of toolchain-shipped libraries whose inlined helpers fold into
+# the project frame that inlined them: Rust core/alloc/std (remapped to
+# /rustc/<commit>/library or a rustup src component), libstdc++/libc++ headers,
+# and Zig's lib/std.
+_LIBRARY_SOURCE_RE = re.compile(
+    r"(^/rustc/[0-9a-f]{7,}/library/|/lib/rustlib/src/rust/library/|/include/c\+\+/|/c\+\+/v1/|"
+    r"/lib/zig/std/|/zig[^/]*/lib/std/)"
+)
+
+
+# CPython's bytecode loop: time "in" it is the Python function's own bytecode.
+_INTERPRETER_LOOP = {"_PyEval_EvalFrameDefault": "(bytecode)", "_PyEval_EvalFrame": "(bytecode)"}
+
+
+def _python_function(name: str) -> str:
+    """`py::Class.method:/path/file.py` -> `Class.method` (perf-map frame)."""
+    body = name[4:]
+    function, sep, _ = body.rpartition(":")
+    return function if sep else body
+
+
+def _python_file(name: str) -> str | None:
+    body = name[4:]
+    _, sep, path = body.rpartition(":")
+    return Path(path).name if sep and path else None
+
+
+def _is_library_source(path: str | None) -> bool:
+    return bool(path) and bool(_LIBRARY_SOURCE_RE.search(path))
+
 
 def _symbolize(path: str, addresses: set[int]) -> dict[int, list]:
     """Return llvm-symbolizer inline chains (innermost first) per object address."""
@@ -489,6 +528,7 @@ def hotspots_from_samples(
     *,
     top_k: int = 12,
     include_system: bool = False,
+    recorded_ids: dict[str, str] | None = None,
 ) -> tuple[list[HotspotEntry], float, list[str]]:
     """Rank innermost (inline-expanded) source functions by exclusive on-CPU time.
 
@@ -510,13 +550,31 @@ def hotspots_from_samples(
 
     def metadata_for(path: str):
         if path not in metadata_cache:
+            metadata = None
             try:
                 with open(path, "rb") as stream:
-                    head = stream.read(4)
-                    metadata_cache[path] = _read_image(stream, "x86_64" if os.uname().machine == "x86_64" else "arm64") \
-                        if head == b"\x7fELF" else None
-            except (OSError, ValueError):
-                metadata_cache[path] = None
+                    if stream.read(4) == b"\x7fELF":
+                        # Function-level attribution does not claim artifact
+                        # identity, so an image without a build-id (Zig's
+                        # default) is read, with a warning.
+                        metadata = _read_image(stream, "x86_64" if os.uname().machine == "x86_64" else "arm64",
+                                               require_build_id=False)
+            except (OSError, ValueError) as error:
+                warnings.append(f"IMAGE_UNREADABLE({Path(path).name}): {error}; its frames keep perf symbols "
+                                "without source lines.")
+            if metadata is not None:
+                recorded = (recorded_ids or {}).get(path)
+                if not metadata.image_uuid:
+                    warnings.append(
+                        f"BUILD_ID_MISSING({Path(path).name}): source lines assume the file on disk is the binary "
+                        "that ran; rebuilding it after the capture silently misattributes samples. "
+                        f"{BUILD_ID_MISSING_MESSAGE.split('; ', 1)[1].capitalize()}.")
+                elif recorded and recorded != metadata.image_uuid:
+                    warnings.append(f"ARTIFACT_IDENTITY_MISMATCH({Path(path).name}): perf recorded build-id "
+                                    f"{recorded} but the file on disk is {metadata.image_uuid}; its frames keep perf "
+                                    "symbols without DWARF source lines.")
+                    metadata = None
+            metadata_cache[path] = metadata
         return metadata_cache[path]
 
     for sample in samples:
@@ -527,7 +585,7 @@ def hotspots_from_samples(
             if key in resolved_frames:
                 continue
             resolved_frames[key] = None
-            if mapping is None or not mapping.path.startswith("/"):
+            if mapping is None or not _is_file_backed(mapping.path):
                 continue
             metadata = metadata_for(mapping.path)
             if metadata is None:
@@ -550,11 +608,14 @@ def hotspots_from_samples(
     callers: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
     locations: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
     offsets: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
+    helpers: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
     binaries: dict[str, str] = {}
     threads = set()
+    python_weight = 0.0
     for sample in samples:
         threads.add((sample.pid, sample.tid))
         stack: list[tuple[str, str, str | None, str | None]] = []  # (function, dso, location, offset)
+        library_leaf = None
         for depth, frame in enumerate(sample.frames):
             info = resolved_frames.get(frame_keys[(id(sample), depth)])
             chain = None
@@ -563,26 +624,57 @@ def hotspots_from_samples(
                 lookup = address - 1 if is_return and address > 0 else address
                 chain = chains.get(path, {}).get(lookup) or chains.get(path, {}).get(address)
             if chain:
-                for inline_index, item in enumerate(chain):
+                # Inlined toolchain-library helpers (`<u64>::swap_bytes`,
+                # `std::vector::operator[]`, `mem.readInt`) are not actionable
+                # on their own: charge them to the innermost project frame
+                # that inlined them, at that frame's call-site line, and keep
+                # the helper as a detail. Only inline frames fold; a physical
+                # (non-inlined) library function stays its own row.
+                skip = 0
+                if not stack and len(chain) > 1:
+                    while skip < len(chain) - 1 and _is_library_source(chain[skip].file):
+                        skip += 1
+                    if skip and _is_library_source(chain[skip].file):
+                        skip = 0
+                    if skip:
+                        via = chain[0].function
+                for inline_index, item in enumerate(chain[skip:], skip):
                     location = f"{Path(item.file).name}:{item.line}" if item.file and item.line > 0 else None
                     stack.append((item.function, Path(info[0]).name, location,
                                   f"+{hex(info[1])}" if inline_index == len(chain) - 1 else None))
+                if skip:
+                    library_leaf = via
             else:
                 name = frame.symbol if frame.symbol and frame.symbol != "[unknown]" else f"[{Path(frame.dso).name or 'unknown'}]"
                 stack.append((name, Path(frame.dso).name if frame.dso else "?", None, None))
         if not stack:
             continue
         weight = weight_of[id(sample)]
-        leaf, leaf_bin, leaf_loc, _ = stack[0]
+        python_frames = [index for index, item in enumerate(stack) if item[0].startswith("py::")]
+        if python_frames:
+            # Interpreted code: charge the innermost Python function (perf map
+            # frame) and keep the native code it was running as detail; the
+            # caller is the next Python frame, not the interpreter loop.
+            python_weight += weight
+            first = python_frames[0]
+            leaf, leaf_bin, _, _ = stack[first]
+            leaf_loc = _python_file(leaf)
+            library_leaf = (_INTERPRETER_LOOP.get(stack[0][0], stack[0][0]) if first > 0 else None)
+            caller = stack[python_frames[1]][0] if len(python_frames) > 1 else "(root)"
+        else:
+            leaf, leaf_bin, leaf_loc, _ = stack[0]
+            caller = stack[1][0] if len(stack) > 1 else "(root)"
         exclusive[leaf] += weight
         binaries.setdefault(leaf, leaf_bin)
         if leaf_loc:
             locations[leaf][leaf_loc] += weight
+        if library_leaf:
+            helpers[leaf][library_leaf] += weight
         for function, _, _, offset in stack:
             if offset:
                 offsets[function][offset] += weight
                 break
-        callers[leaf][stack[1][0] if len(stack) > 1 else "(root)"] += weight
+        callers[leaf][caller] += weight
         for function in {item[0] for item in stack}:
             inclusive[function] += weight
             binaries.setdefault(function, next(item[1] for item in stack if item[0] == function))
@@ -594,7 +686,12 @@ def hotspots_from_samples(
     def is_system(function: str) -> bool:
         return bool(_SYSTEM_DSO_RE.match(binaries.get(function, ""))) or binaries.get(function, "").startswith("[")
 
-    demangled = demangle_symbols(list(set(exclusive) | set(inclusive)))
+    demangled = demangle_symbols([name for name in set(exclusive) | set(inclusive) if not name.startswith("py::")])
+    demangled.update({name: _python_function(name) for name in set(exclusive) | set(inclusive) | set(
+        caller for counter in callers.values() for caller in counter) if name.startswith("py::")})
+    if python_weight and total:
+        warnings.append(f"PYTHON_ATTRIBUTION: {100 * python_weight / total:.1f}% of samples were inside Python "
+                        "functions; their exclusive share includes the native code they called (listed per row).")
     ranked = [name for name, _ in exclusive.most_common() if include_system or not is_system(name)][:top_k]
     entries = []
     for rank, name in enumerate(ranked, 1):
@@ -612,6 +709,10 @@ def hotspots_from_samples(
             top_caller=demangled.get(caller, caller),
             source_location=locations[name].most_common(1)[0][0] if locations[name] else None,
             hot_offsets=[offset for offset, _ in offsets[name].most_common(4)],
+            inlined_library_helpers=[
+                {"function": demangled.get(helper, helper), "exclusive_pct": round(100 * value / total, 2)}
+                for helper, value in helpers[name].most_common(3)
+            ] if total else [],
             amdahl_speedup_if_1_5x=s15, amdahl_speedup_if_2_0x=s20, amdahl_max_ceiling=smax,
         ))
     hidden = sum(weight for name, weight in exclusive.items() if not include_system and is_system(name))
@@ -619,6 +720,40 @@ def hotspots_from_samples(
         warnings.append(f"SYSTEM_FRAMES_HIDDEN: {100 * hidden / total:.1f}% of samples are in kernel/libc/loader "
                         "frames (kept in the denominator; use --include-system to list them).")
     return entries, total, warnings
+
+
+_PYTHON_RE = re.compile(r"python(?:\d+(?:\.\d+)*)?t?(?:-dbg)?$")
+
+
+def python_perf_support(argv: list[str], cwd: str | Path | None = None) -> dict[str, Any] | None:
+    """CPython target detection for perf-map (`-X perf`) profiling.
+
+    Returns None for non-Python targets, else {"version", "perf_maps"}. The
+    perf trampoline exists from CPython 3.12 on Linux when built with it.
+    """
+    if not argv or not _PYTHON_RE.fullmatch(Path(argv[0]).name):
+        return None
+    try:
+        result = subprocess.run(
+            [argv[0], "-c", "import sys, sysconfig; print(sys.implementation.name, *sys.version_info[:2], "
+                            "sysconfig.get_config_var('PY_HAVE_PERF_TRAMPOLINE') or 0)"],
+            cwd=str(cwd) if cwd is not None else None, capture_output=True, text=True, timeout=20)
+        name, major, minor, trampoline = result.stdout.split()
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    supported = name == "cpython" and (int(major), int(minor)) >= (3, 12) and trampoline not in ("0", "None")
+    return {"version": f"{major}.{minor}", "implementation": name, "perf_maps": supported}
+
+
+def _remove_perf_maps(samples: list[PerfSample], started: float) -> None:
+    """Delete /tmp/perf-<pid>.map files the profiled interpreter left behind."""
+    for pid in {sample.pid for sample in samples}:
+        path = Path(f"/tmp/perf-{pid}.map")
+        try:
+            if path.is_file() and path.stat().st_mtime >= started - 1:
+                path.unlink()
+        except OSError:
+            pass
 
 
 def discover_hotspots_perf(
@@ -629,10 +764,16 @@ def discover_hotspots_perf(
     top_k: int = 12,
     include_system: bool = False,
     warmup_seconds: float = 0.0,
-    call_graph: str = "dwarf",
+    call_graph: str = "auto",
     trace_output: str | Path | None = None,
 ) -> HotspotReport:
-    """Linux equivalent of `/usr/bin/sample` discovery, using `perf record`."""
+    """Linux equivalent of `/usr/bin/sample` discovery, using `perf record`.
+
+    A CPython >= 3.12 target is profiled with perf maps (`PYTHONPERFSUPPORT=1`,
+    the `-X perf` trampoline) so samples resolve to Python functions; `auto`
+    unwinding then uses frame pointers, which walk through the trampolines
+    where DWARF unwinding stops.
+    """
     if not math.isfinite(warmup_seconds) or warmup_seconds < 0:
         raise ValueError("warmup_seconds must be finite and nonnegative")
     warnings = ["COUNTER_SCOPE: counters cover a separate whole-process run, not the sampled interval."]
@@ -648,11 +789,31 @@ def discover_hotspots_perf(
                              exec_counters=counters, warnings=warnings)
     if trace_output is not None and Path(trace_output).exists():
         raise ValueError("trace_output already exists; refusing to overwrite it")
+    resolved = _resolve_argv(argv, cwd)
+    python = python_perf_support(resolved, cwd)
+    env = None
+    if python is not None and python["perf_maps"]:
+        env = {"PYTHONPERFSUPPORT": "1"}
+        if call_graph == "auto":
+            call_graph = "fp"
+        elif call_graph == "dwarf":
+            warnings.append("PYTHON_DWARF_UNWIND: DWARF unwinding stops at CPython's perf trampolines, so Python "
+                            "callers and inclusive shares are incomplete; omit --call-graph to use frame pointers.")
+        warnings.append(f"PYTHON_PERF_MAPS: CPython {python['version']} ran with perf maps (-X perf); samples are "
+                        "attributed to the innermost Python function, with the native code it was running listed "
+                        "as detail. Perf maps resolve functions, not lines.")
+    elif python is not None:
+        warnings.append(f"PYTHON_PERF_MAPS_UNAVAILABLE: {python['implementation']} {python['version']} has no perf "
+                        "trampoline (CPython >= 3.12 on Linux); samples show interpreter C functions, not Python "
+                        "functions.")
+    if call_graph == "auto":
+        call_graph = "dwarf"
+    started = time.time()
     with tempfile.TemporaryDirectory(prefix="cpu-xray-perf-") as temporary:
         data = Path(trace_output).resolve() if trace_output is not None else Path(temporary) / "perf.data"
         caps, record_warnings = record_command(
-            _resolve_argv(argv, cwd), data, cwd=cwd, sample_seconds=sample_seconds,
-            warmup_seconds=warmup_seconds, call_graph=call_graph)
+            resolved, data, cwd=cwd, sample_seconds=sample_seconds,
+            warmup_seconds=warmup_seconds, call_graph=call_graph, env=env)
         warnings.extend(record_warnings)
         script = None
         if data.exists():
@@ -666,17 +827,27 @@ def discover_hotspots_perf(
             return HotspotReport(mode="counters_only", total_weight=0.0, weight_unit="samples",
                                  exec_counters=counters, warnings=warnings)
         samples, mappings = parse_perf_script(script)
-    report = _report_from_samples(samples, mappings, caps["event"], top_k=top_k, include_system=include_system)
+        recorded_ids = recorded_build_ids(data)
+        if env is not None:
+            if trace_output is None:
+                _remove_perf_maps(samples, started)
+            else:
+                warnings.append("PYTHON_PERF_MAPS_KEPT: the saved capture resolves Python functions through "
+                                "/tmp/perf-<pid>.map; keep those files to re-import it.")
+    report = _report_from_samples(samples, mappings, caps["event"], top_k=top_k, include_system=include_system,
+                                  recorded_ids=recorded_ids)
     report.exec_counters = counters
     report.warnings = warnings + report.warnings
-    if call_graph == "fp":
+    if call_graph == "fp" and env is None:
         report.warnings.append("CALLCHAIN_FRAME_POINTERS: frame-pointer unwinding is incomplete for code built "
                                "without -fno-omit-frame-pointer; inclusive shares may be understated.")
     return report
 
 
-def _report_from_samples(samples, mappings, event: str, *, top_k: int, include_system: bool) -> HotspotReport:
-    entries, total, warnings = hotspots_from_samples(samples, mappings, top_k=top_k, include_system=include_system)
+def _report_from_samples(samples, mappings, event: str, *, top_k: int, include_system: bool,
+                         recorded_ids: dict[str, str] | None = None) -> HotspotReport:
+    entries, total, warnings = hotspots_from_samples(samples, mappings, top_k=top_k, include_system=include_system,
+                                                     recorded_ids=recorded_ids)
     if len(samples) < 200:
         warnings.append(f"INSUFFICIENT_SAMPLES: {len(samples)} samples; use a longer-lived workload or more seconds.")
     unit = "ns" if event.startswith(("cpu-clock", "task-clock")) else "events"
@@ -690,7 +861,8 @@ def parse_perf_hotspots(data: str | Path, *, top_k: int = 12, include_system: bo
     samples, mappings = parse_perf_script(run_perf_script(Path(data)))
     samples = _window(samples, warmup_seconds, sample_seconds, already_delayed=False)
     event = samples[0].event if samples else "unknown"
-    return _report_from_samples(samples, mappings, event, top_k=top_k, include_system=include_system)
+    return _report_from_samples(samples, mappings, event, top_k=top_k, include_system=include_system,
+                                recorded_ids=recorded_build_ids(Path(data)))
 
 
 def _resolve_argv(argv: list[str], cwd: str | Path | None) -> list[str]:

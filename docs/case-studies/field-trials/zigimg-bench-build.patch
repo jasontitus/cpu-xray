@@ -1,0 +1,23 @@
+diff --git a/build.zig b/build.zig
+index db15f27..38c6b52 100644
+--- a/build.zig
++++ b/build.zig
+@@ -13,6 +13,18 @@ pub fn build(b: *std.Build) void {
+ 
+     zigimg_module.addImport("zigimg", zigimg_module);
+ 
++    const bench_exe = b.addExecutable(.{
++        .name = "zigimg-bench",
++        .root_module = b.createModule(.{
++            .root_source_file = b.path("bench/main.zig"),
++            .target = target,
++            .optimize = optimize,
++            .imports = &.{.{ .name = "zigimg", .module = zigimg_module }},
++        }),
++    });
++    bench_exe.build_id = .fast;
++    b.installArtifact(bench_exe);
++
+     const test_filters = b.option([]const []const u8, "test-filter", "Skip tests that do not match any filter") orelse &[0][]const u8{};
+ 
+     const zigimg_build_test = b.addTest(.{

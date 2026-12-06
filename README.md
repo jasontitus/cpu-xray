@@ -535,10 +535,31 @@ unavailable. Missing/ambiguous unwind or call-boundary evidence stays explicit.
 (`CPU_XRAY_PERF`, `PATH`, then versioned `/usr/lib/linux-tools*/perf`, because
 distribution wrappers refuse unmatched kernels), samples `cycles` when the PMU
 allows it and otherwise the `cpu-clock` software timer (reported as
-`SAMPLING_EVENT_CPU_CLOCK`). DWARF unwinding (`--call-graph dwarf`, default)
-recovers callers in frame-pointer-less release builds; `fp` and `none` are
-cheaper. Inline frames come from `llvm-symbolizer`, so hotspot rows name the
+`SAMPLING_EVENT_CPU_CLOCK`). DWARF unwinding (`--call-graph auto`, default:
+`dwarf`) recovers callers in frame-pointer-less release builds; `fp` and `none`
+are cheaper. Inline frames come from `llvm-symbolizer`, so hotspot rows name the
 innermost inlined function and its source line.
+
+- **Rust, C++ and Zig:** inlined toolchain-library helpers (Rust
+  `core`/`alloc`/`std` under `/rustc/<commit>/library`, libstdc++/libc++
+  headers, Zig `lib/std`) are charged to the project function that inlined
+  them, at its call-site line, and listed as `incl. inlined …` on that row. A
+  hot `<u64>::swap_bytes` therefore appears as the decoder that called it. A
+  library function that was *not* inlined, or a chain made only of library
+  frames, keeps its own row.
+- **Python:** a CPython ≥ 3.12 target (`discover -- python3 app.py`) runs with
+  perf maps (`PYTHONPERFSUPPORT=1`, the `-X perf` trampoline) and, under
+  `auto`, frame-pointer unwinding, which walks through the trampolines where
+  DWARF unwinding stops. Each sample is charged to the innermost *Python*
+  function; the native code it was running (`(bytecode)` for the interpreter
+  loop, `sre_ucs1_match` for regex, the allocator, …) is listed under
+  `running:`. Perf maps resolve functions and files, not lines. The
+  `/tmp/perf-<pid>.map` files are removed after analysis unless
+  `--trace-output` keeps the capture, which needs them to re-import.
+- **Zig:** executables have no GNU build-id unless asked for
+  (`exe.build_id = .fast;` in `build.zig`). Function hotspots still resolve
+  source lines, with `BUILD_ID_MISSING` (the file on disk is assumed to be the
+  one that ran); `--instructions` and the SIMD reports require the build-id.
 
 ```bash
 # Function/line hotspots; keep perf.data for later re-import.
@@ -554,13 +575,34 @@ cpu-xray simulate -- ./bench fixed-work-args
 cpu-xray simulate --base "./base args" --cand "./cand args"
 ```
 
-ELF images are identified by their GNU build-id (binaries without one are
-rejected). `PERF_RECORD_MMAP2` events and `PT_LOAD` segments give the load slide;
+ELF images are identified by their GNU build-id (`--instructions` rejects
+binaries without one). When a saved `perf.data` recorded a build-id that no
+longer matches the file on disk (it was rebuilt), function hotspots keep perf
+symbols for that image and report `ARTIFACT_IDENTITY_MISMATCH` instead of
+attributing samples to the new build's lines. `PERF_RECORD_MMAP2` events and `PT_LOAD` segments give the load slide;
 debug files are taken from `--debug-file` or `/usr/lib/debug/.build-id/`.
 Instruction import refuses captures in which several processes executed the
 artifact. Recognized Intel server cores (Sapphire/Emerald Rapids, by CPUID
 family/model) resolve `--cpu local` to a microarchitecture-level model whose
 core count and cache sizes are overlaid from sysfs; unknown CPUs still fail closed.
+
+`analyze-simd` recognises two scalar shapes that SIMD or a different
+algorithm usually beats:
+
+- **Small-table lookups.** A load through `base + index` whose index was loaded
+  from a byte, masked below 256, or zero-extended from a byte register: base64
+  and hex coding, character classes. When the sampled code has no vector
+  instructions, `simd_byte_table_lookup` proposes `pshufb`/`vpermb` (x86) or
+  `tbl` (NEON) lookups. Indexing a row by a loop counter (`row[x]`) does not
+  count.
+- **Table recurrences.** The loaded entry is combined into the register the
+  index came from (byte-at-a-time CRC, table-driven hashes).
+  `simd_table_recurrence` proposes slicing-by-N or carry-less-multiply/CRC
+  instructions.
+
+Both are straight-line pattern matches, not dataflow proofs. Because timer
+samples skid past slow loads, a lookup's categories attach to the next sampled
+instruction within two positions.
 
 Cachegrind counts are exact instructions but **modeled** caches and branch
 predictors (no prefetchers, no TAGE-class predictor, no timing). They help on
@@ -584,6 +626,17 @@ candidate removed work; they never substitute for release timing.
   time, and weigh them against the instruction delta.
 - Pin multi-threaded workloads to a CPU *set* (`--pin-cpu 2,3`): one CPU
   serializes helper threads (zstd's async-I/O writer) and distorts timing.
+- Without a PMU, `abba --control` judges its A/A runs on CPU time: a control
+  passes when its paired 95% interval contains 1.0, and its half-width is
+  reported as the resolution. The candidate is then measured, and
+  `cpu_time_evidence` carries the controls. The verdict is still advisory
+  (`HARDWARE_EVIDENCE_UNAVAILABLE`). When a paired interval exists it decides
+  the CPU-time verdict: a large regression with a high pooled CV is reported
+  as `CPU_TIME_REGRESSION`, not `CPU_TIME_NOISY`.
+- Valgrind cannot run AVX-512. Toolchains that target the native CPU (Zig's
+  default, `-march=native`, `target-cpu=native`) fail under `simulate` with
+  SIGILL; build a second copy for `x86-64-v3` to simulate it, and time the
+  native build.
 
 Sampling identifies where execution was observed, **not causal cache-miss, branch-mispredict, or stall-event counts**. PMU counters cover a separate whole-process run, not the sampled interval. Keep the target alive through warmup plus capture; Time Profiler can stop the target at its time limit, so inspect capture/exit warnings rather than treating a saved trace as proof of successful workload completion.
 

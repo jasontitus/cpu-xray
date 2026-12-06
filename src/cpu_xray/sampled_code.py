@@ -139,7 +139,14 @@ def normalize_image_id(value: Any) -> str:
 _ELF_MACHINES = {62: "x86_64", 183: "arm64"}
 
 
-def _read_elf(stream: BinaryIO, architecture: str, *, debug_artifact: bool = False) -> _MachO:
+BUILD_ID_MISSING_MESSAGE = (
+    "ELF GNU build-id note is missing; link with a build-id to make identity verifiable "
+    "(C/C++/Rust: -Wl,--build-id; Zig: `exe.build_id = .fast` in build.zig or `--build-id=fast`)"
+)
+
+
+def _read_elf(stream: BinaryIO, architecture: str, *, debug_artifact: bool = False,
+              require_build_id: bool = True) -> _MachO:
     """Read a 64-bit ELF image's build-id, load layout, executable sections and functions."""
     stream.seek(0, 2)
     size = stream.tell()
@@ -231,8 +238,8 @@ def _read_elf(stream: BinaryIO, architecture: str, *, debug_artifact: bool = Fal
             cursor = desc_start + ((descsz + 3) & ~3)
         if build_id:
             break
-    if not build_id:
-        raise ValueError("ELF GNU build-id note is missing; link with --build-id to make identity verifiable")
+    if not build_id and require_build_id:
+        raise ValueError(BUILD_ID_MISSING_MESSAGE)
     function_starts: set[int] = set()
     table = symbol_tables.get(2) or symbol_tables.get(11)  # prefer .symtab over .dynsym
     if table is not None:
@@ -246,16 +253,22 @@ def _read_elf(stream: BinaryIO, architecture: str, *, debug_artifact: bool = Fal
                         function_starts.add(st_value)
     if not load_addresses:
         raise ValueError("ELF artifact has no PT_LOAD segments")
-    return _MachO(normalize_image_id(build_id), actual_arch, min(load_addresses) & ~0xFFF,
+    return _MachO(normalize_image_id(build_id) if build_id else "", actual_arch, min(load_addresses) & ~0xFFF,
                   sorted(executable_ranges), 0, size, section_names, sorted(function_starts),
                   format="elf", segments=sorted(segments))
 
 
-def _read_image(stream: BinaryIO, architecture: str, *, debug_artifact: bool = False) -> _MachO:
-    """Dispatch on file magic: ELF or (universal) Mach-O."""
+def _read_image(stream: BinaryIO, architecture: str, *, debug_artifact: bool = False,
+                require_build_id: bool = True) -> _MachO:
+    """Dispatch on file magic: ELF or (universal) Mach-O.
+
+    `require_build_id=False` admits ELF images without a GNU build-id (Zig's
+    default) for diagnostics that do not claim artifact identity; their
+    `uuid` is empty.
+    """
     stream.seek(0)
     if stream.read(4) == b"\x7fELF":
-        return _read_elf(stream, architecture, debug_artifact=debug_artifact)
+        return _read_elf(stream, architecture, debug_artifact=debug_artifact, require_build_id=require_build_id)
     return _read_macho(stream, architecture, debug_artifact=debug_artifact)
 
 

@@ -487,16 +487,6 @@ def _cpu_time_evidence(base: list[ExecSample], cand: list[ExecSample], *, fixed_
     c = statistics.median(s.task_clock_ms for s in cand)
     speedup = b / c if c > 0 else 0.0
     noise = max(cv([s.task_clock_ms for s in base]), cv([s.task_clock_ms for s in cand]))
-    if not fixed_work:
-        verdict = "FIXED_WORK_UNCONFIRMED"
-    elif noise > 8.0:
-        verdict = "CPU_TIME_NOISY"
-    elif speedup >= min_meaningful_speedup:
-        verdict = "CPU_TIME_FASTER"
-    elif speedup <= 1.0 / min_meaningful_speedup:
-        verdict = "CPU_TIME_REGRESSION"
-    else:
-        verdict = "CPU_TIME_NEAR_PARITY"
     log_ratios = []
     # Same block pairing as the hardware uncertainty: each round has two of each.
     for index in range(0, min(len(base), len(cand)) - 1, 2):
@@ -515,6 +505,33 @@ def _cpu_time_evidence(base: list[ExecSample], cand: list[ExecSample], *, fixed_
         lo = draws[int(0.025 * (len(draws) - 1))]
         hi = draws[int(0.975 * (len(draws) - 1))]
         interval = {"lower": math.exp(lo), "upper": math.exp(hi), "method": "paired_round_percentile_bootstrap"}
+    # The paired interval already absorbs drift shared by a round, so when it is
+    # available it decides: a high pooled CV must not hide an effect whose whole
+    # interval clears the threshold (or a regression whose interval is far below
+    # parity). Without an interval, fall back to the point estimate behind a
+    # coarse CV gate.
+    if not fixed_work:
+        verdict, basis = "FIXED_WORK_UNCONFIRMED", "none"
+    elif interval is not None:
+        basis = "paired_interval"
+        if interval["lower"] >= min_meaningful_speedup:
+            verdict = "CPU_TIME_FASTER"
+        elif interval["upper"] <= 1.0 / min_meaningful_speedup:
+            verdict = "CPU_TIME_REGRESSION"
+        elif interval["lower"] >= 1.0 / min_meaningful_speedup and interval["upper"] <= min_meaningful_speedup:
+            verdict = "CPU_TIME_NEAR_PARITY"
+        else:
+            verdict = "CPU_TIME_NOISY"
+    else:
+        basis = "point_estimate"
+        if noise > 8.0:
+            verdict = "CPU_TIME_NOISY"
+        elif speedup >= min_meaningful_speedup:
+            verdict = "CPU_TIME_FASTER"
+        elif speedup <= 1.0 / min_meaningful_speedup:
+            verdict = "CPU_TIME_REGRESSION"
+        else:
+            verdict = "CPU_TIME_NEAR_PARITY"
     return {
         "available": True,
         "metric": "task_clock_ms",
@@ -524,6 +541,7 @@ def _cpu_time_evidence(base: list[ExecSample], cand: list[ExecSample], *, fixed_
         "noise_cv_pct": noise,
         "speedup_95pct_interval": interval,
         "verdict": verdict,
+        "verdict_basis": basis,
         "advisory_only": True,
         "limitations": [
             "Software task-clock CPU time, not hardware cycles; frequency, SMT and hypervisor steal are not separated.",
@@ -596,6 +614,8 @@ def run_abba_comparison(
     if host.get("quiet_for_timing") is not True:
         warnings.append(f"HIGH_HOST_LOAD(loadavg_1m={host.get('loadavg_1m')})")
 
+    cpu_controls: dict[str, dict[str, Any]] = {}
+
     def run_control(phase: str) -> bool:
         result = run_abba_comparison(
             baseline_argv, baseline_argv, rounds=rounds, warmup=warmup, cwd=cwd,
@@ -610,6 +630,25 @@ def run_abba_comparison(
             and 0.98 <= result.wall_speedup <= 1.02
             and 0.98 <= result.cycle_reduction_ratio <= 1.02
         )
+        if not passed and result.ok and not result.pmu_ok and (result.cpu_time_evidence or {}).get("available"):
+            # No PMU (typical VM): the hardware A/A can never pass, but neither
+            # can the hardware verdict accept the candidate. Judge the A/A on
+            # its advisory CPU-time interval instead and keep measuring, so the
+            # candidate's CPU-time evidence carries a control result.
+            # The A/A passes when its paired interval contains 1.0 (no
+            # systematic bias between identical runs); its half-width is the
+            # resolution a candidate effect has to exceed.
+            evidence = result.cpu_time_evidence or {}
+            interval = evidence.get("speedup_95pct_interval") if evidence.get("available") else None
+            cpu_passed = bool(interval and interval["lower"] <= 1.0 <= interval["upper"])
+            cpu_controls[phase] = {
+                "passed": cpu_passed, "cpu_time_speedup": evidence.get("cpu_time_speedup"),
+                "speedup_95pct_interval": interval,
+                "resolution": max(interval["upper"] - 1.0, 1.0 - interval["lower"]) if interval else None,
+            }
+            warnings.append(f"AA_CONTROL_HARDWARE_UNAVAILABLE({phase}): no hardware counters; the A/A control "
+                            f"was judged on advisory CPU time only ({'passed' if cpu_passed else 'failed'}).")
+            return True
         if not passed:
             warnings.append(f"AA_CONTROL_FAILED({phase}, verdict={result.verdict}, "
                             f"wall={result.wall_speedup}, cycles={result.cycle_reduction_ratio}, "
@@ -738,5 +777,22 @@ def run_abba_comparison(
     if control and not run_control("after"):
         result.ok = False
         result.verdict = "CONTROL_FAILED"
+    if cpu_controls and result.pmu_ok:
+        # A CPU-time-only control cannot validate a hardware verdict.
+        result.ok = False
+        result.verdict = "CONTROL_FAILED"
+        result.warnings.append("AA_CONTROL_HARDWARE_UNAVAILABLE: hardware counters appeared after a CPU-time-only "
+                               "A/A control; the hardware verdict is not validated.")
+    if cpu_controls and result.cpu_time_evidence.get("available"):
+        result.cpu_time_evidence["aa_controls"] = cpu_controls
+        if not all(item["passed"] for item in cpu_controls.values()):
+            result.cpu_time_evidence["verdict"] = "CPU_TIME_CONTROL_FAILED"
+        else:
+            interval = result.cpu_time_evidence.get("speedup_95pct_interval")
+            resolution = max((item["resolution"] or 0.0) for item in cpu_controls.values())
+            # An effect inside the A/A's own spread is not distinguishable from it.
+            if interval and result.cpu_time_evidence["verdict"] in ("CPU_TIME_FASTER", "CPU_TIME_REGRESSION") \
+                    and 1.0 - resolution < interval["lower"] and interval["upper"] < 1.0 + resolution:
+                result.cpu_time_evidence["verdict"] = "CPU_TIME_WITHIN_CONTROL_NOISE"
     result.compute_uncertainty()
     return result

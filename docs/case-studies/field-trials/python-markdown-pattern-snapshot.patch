@@ -1,0 +1,18 @@
+--- a/markdown/treeprocessors.py
++++ b/markdown/treeprocessors.py
+@@ -131,10 +131,13 @@
+         """
+         if not isinstance(data, util.AtomicString):
+             startIndex = 0
+-            count = len(self.inlinePatterns)
++            # One sorted snapshot per call: indexing the Registry re-checks its
++            # sort order and key type on every loop iteration.
++            patterns = list(self.inlinePatterns)
++            count = len(patterns)
+             while patternIndex < count:
+                 data, matched, startIndex = self.__applyPattern(
+-                    self.inlinePatterns[patternIndex], data, patternIndex, startIndex
++                    patterns[patternIndex], data, patternIndex, startIndex
+                 )
+                 if not matched:
+                     patternIndex += 1

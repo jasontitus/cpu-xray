@@ -157,6 +157,12 @@ def simulate_command(argv: list[str], *, cwd: str | Path | None = None, top_k: i
         _, totals, functions, lines, descriptions = parse_cachegrind_output(output.read_text(errors="replace"))
     if result.returncode != 0:
         report.unavailable_reason = f"workload exited with code {result.returncode} under valgrind"
+        if result.returncode == -4 or "unhandled instruction" in result.stderr.lower() \
+                or "illegal opcode" in result.stderr.lower():
+            report.unavailable_reason += (
+                " (SIGILL / unhandled instruction: Valgrind cannot execute AVX-512. Rebuild for a "
+                "simulation target without it, e.g. C/C++ -march=x86-64-v3, Rust RUSTFLAGS='-C "
+                "target-cpu=x86-64-v3', Zig -Dcpu=x86_64_v3; time the native build separately)")
         report.warnings.append("Counts from a failed run are retained for diagnosis but are not comparable.")
     report.available = result.returncode == 0
     report.cache_config = descriptions
@@ -220,6 +226,16 @@ def compare_simulations(base: SimulationReport, cand: SimulationReport, *, top_k
     return result
 
 
+def _display_file(path: str) -> str:
+    """Short but unambiguous source name: `engine/general_purpose/mod.rs`,
+    with toolchain-library sources (Rust core/std, C++ STL, Zig std) marked."""
+    from .linux_perf import _is_library_source
+
+    parts = Path(os.path.normpath(path)).parts if path else ()
+    tail = "/".join(parts[-3:]) if parts else "?"
+    return f"[lib] {tail}" if _is_library_source(path) else tail
+
+
 def render_simulation(report: SimulationReport, *, top_k: int = 15) -> str:
     out = [f"=== CPU X-RAY CACHEGRIND SIMULATION: {' '.join(report.command)} ==="]
     if not report.available:
@@ -241,15 +257,53 @@ def render_simulation(report: SimulationReport, *, top_k: int = 15) -> str:
         for rank, row in enumerate(report.functions[:top_k], 1):
             out.append(f"| {rank} | {pct(row.derived.get('ir_share'))} | {row.events.get('Ir', 0):,} | "
                        f"{pct(row.derived.get('branch_mispredict_rate'))} | {pct(row.derived.get('d1_miss_rate'))} | "
-                       f"`{row.function}` | `{Path(row.file).name}` |")
+                       f"`{row.function}` | `{_display_file(row.file)}` |")
         for key, title in (("by_branch_mispredicts", "Source lines by simulated conditional mispredicts"),
                            ("by_d1_read_misses", "Source lines by simulated D1 read misses")):
             rows = report.lines.get(key, [])[:min(top_k, 8)]
             if rows:
                 out.append(f"\n{title}:")
                 for row in rows:
-                    out.append(f"  {Path(row.file).name}:{row.line} ({row.function}): Bcm={row.events.get('Bcm', 0):,}/"
+                    out.append(f"  {_display_file(row.file)}:{row.line} ({row.function}): Bcm={row.events.get('Bcm', 0):,}/"
                                f"Bc={row.events.get('Bc', 0):,}  D1mr={row.events.get('D1mr', 0):,}/"
                                f"Dr={row.events.get('Dr', 0):,}")
     out.append("\nLimitations: " + " ".join(report.limitations))
     return "\n".join(out)
+
+
+def render_comparison(result: dict[str, Any]) -> str:
+    """Human-readable `simulate --base/--cand` report."""
+    out = ["=== CPU X-RAY CACHEGRIND COMPARISON (candidate / baseline) ==="]
+    for side in ("baseline", "candidate"):
+        info = result.get(side, {})
+        out.append(f"{side.capitalize()}: {' '.join(info.get('command') or [])}")
+        if info.get("unavailable_reason"):
+            out.append(f"  UNAVAILABLE: {info['unavailable_reason']}")
+    if not result.get("available"):
+        return "\n".join(out)
+    base, cand = result["baseline"]["totals"], result["candidate"]["totals"]
+    ratios = result.get("ratios_cand_over_base", {})
+    labels = {"Ir": "instructions", "Dr": "data reads", "Dw": "data writes", "D1mr": "D1 read misses",
+              "DLmr": "LL read misses", "Bc": "cond. branches", "Bcm": "cond. mispredicts",
+              "Bi": "indirect branches", "Bim": "indirect mispredicts", "I1mr": "I1 misses"}
+    out.append("\n| Event | Baseline | Candidate | Cand/Base |")
+    out.append("|---|---:|---:|---:|")
+    for event, label in labels.items():
+        if event in base and event in cand:
+            ratio = ratios.get(event)
+            out.append(f"| {label} ({event}) | {base[event]:,} | {cand[event]:,} | "
+                       f"{f'{ratio:.3f}x' if ratio is not None else 'n/a'} |")
+    deltas = result.get("function_deltas") or []
+    if deltas:
+        out.append("\nLargest per-function instruction moves (physical function, inlined source file):")
+        out.append("| Ir delta | Bcm delta | D1mr delta | Function | File |")
+        out.append("|---:|---:|---:|---|---|")
+        for row in deltas:
+            out.append(f"| {row['ir_delta']:+,} | {row['bcm_delta']:+,} | {row['d1mr_delta']:+,} | "
+                       f"`{row['function']}` | `{row['file']}` |")
+        out.append(result.get("function_delta_scope", ""))
+        if any(not row.get("complete", True) for row in deltas):
+            out.append("Rows that appear in only one run usually mean inlining changed: compare totals, not single rows.")
+    out.append("\nLimitations: " + " ".join(result.get("limitations", [])))
+    return "\n".join(out)
+

@@ -201,7 +201,7 @@ class TestInstructionCLI(unittest.TestCase):
         self.assertEqual((status, error), (0, ""))
         acquire.assert_called_once_with(
             ["bench", "arg"], cwd=None, sample_seconds=1, top_k=10,
-            include_system=True, warmup_seconds=0.25, call_graph="dwarf", trace_output=None,
+            include_system=True, warmup_seconds=0.25, call_graph="auto", trace_output=None,
         )
         self.assertIn("mode=live_sample, total=7 samples", text)
         self.assertNotIn("Sampled release instructions", text)

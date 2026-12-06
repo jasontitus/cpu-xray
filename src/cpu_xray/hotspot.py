@@ -179,6 +179,10 @@ class HotspotEntry:
     top_caller: str
     source_location: str | None = None
     hot_offsets: list[str] = field(default_factory=list)
+    # Frames folded into this row: inlined toolchain-library helpers (Rust
+    # core/std, C++ STL, Zig std), or for a Python function the native code it
+    # was running ("(bytecode)" for the interpreter loop): [{function, exclusive_pct}].
+    inlined_library_helpers: list[dict[str, Any]] = field(default_factory=list)
     amdahl_speedup_if_1_5x: float | None = 1.0
     amdahl_speedup_if_2_0x: float | None = 1.0
     amdahl_max_ceiling: float | None = 1.0
@@ -571,7 +575,7 @@ def discover_hotspots_live(
     top_k: int = 12,
     include_system: bool = False,
     warmup_seconds: float = 0.0,
-    call_graph: str = "dwarf",
+    call_graph: str = "auto",
     trace_output: str | Path | None = None,
 ) -> HotspotReport:
     """Measure whole-process counters separately, then sample one PID after an explicit startup delay.

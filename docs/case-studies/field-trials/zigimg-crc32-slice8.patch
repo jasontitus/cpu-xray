@@ -1,0 +1,103 @@
+diff --git a/src/formats/png/reader.zig b/src/formats/png/reader.zig
+index 9e0a129..4528f6b 100644
+--- a/src/formats/png/reader.zig
++++ b/src/formats/png/reader.zig
+@@ -38,6 +38,71 @@ fn callChunkProcessors(processors: []ReaderProcessor, chunk_process_data: *Chunk
+     }
+ }
+ 
++// CRC-32 (ISO-HDLC, as std.hash.Crc32) with slicing-by-8 tables: eight
++// independent table lookups per 8 input bytes instead of a chain of eight
++// dependent byte steps. The state lives in a local so it stays in a register.
++const crc32_tables: [8][256]u32 = blk: {
++    @setEvalBranchQuota(200000);
++    var tables: [8][256]u32 = undefined;
++    for (0..256) |i| {
++        var c: u32 = @intCast(i);
++        for (0..8) |_| c = if (c & 1 != 0) (c >> 1) ^ 0xEDB88320 else c >> 1;
++        tables[0][i] = c;
++    }
++    for (0..256) |i| {
++        var c = tables[0][i];
++        for (1..8) |t| {
++            c = tables[0][c & 0xff] ^ (c >> 8);
++            tables[t][i] = c;
++        }
++    }
++    break :blk tables;
++};
++
++const Crc32Slice8 = struct {
++    crc: u32 = 0xffffffff,
++
++    fn init() Crc32Slice8 {
++        return .{};
++    }
++
++    fn update(self: *Crc32Slice8, bytes: []const u8) void {
++        var c = self.crc;
++        var i: usize = 0;
++        while (i + 8 <= bytes.len) : (i += 8) {
++            const lo = c ^ std.mem.readInt(u32, bytes[i..][0..4], .little);
++            const hi = std.mem.readInt(u32, bytes[i + 4 ..][0..4], .little);
++            c = crc32_tables[7][lo & 0xff] ^ crc32_tables[6][(lo >> 8) & 0xff] ^
++                crc32_tables[5][(lo >> 16) & 0xff] ^ crc32_tables[4][lo >> 24] ^
++                crc32_tables[3][hi & 0xff] ^ crc32_tables[2][(hi >> 8) & 0xff] ^
++                crc32_tables[1][(hi >> 16) & 0xff] ^ crc32_tables[0][hi >> 24];
++        }
++        while (i < bytes.len) : (i += 1) {
++            c = crc32_tables[0][(c ^ bytes[i]) & 0xff] ^ (c >> 8);
++        }
++        self.crc = c;
++    }
++
++    fn final(self: Crc32Slice8) u32 {
++        return ~self.crc;
++    }
++};
++
++test "Crc32Slice8 matches std.hash.Crc32 for all lengths and splits" {
++    var data: [300]u8 = undefined;
++    for (&data, 0..) |*b, i| b.* = @truncate(i *% 131 +% 7);
++    for (0..data.len) |len| {
++        const expected = std.hash.Crc32.hash(data[0..len]);
++        var one = Crc32Slice8.init();
++        one.update(data[0..len]);
++        try std.testing.expectEqual(expected, one.final());
++        var split = Crc32Slice8.init();
++        split.update(data[0 .. len / 3]);
++        split.update(data[len / 3 .. len]);
++        try std.testing.expectEqual(expected, split.final());
++    }
++}
++
+ // Provides reader interface for Zlib stream that knows to read consecutive IDAT chunks.
+ // The way Zlib is currently implemented it very often reads a byte at a time which is
+ // slow so we also provide buffering here. We can't used BufferedReader because we need
+@@ -48,7 +113,7 @@ const IDatChunksReader = struct {
+     processors: []ReaderProcessor = &.{},
+     chunk_process_data: *ChunkProcessData = undefined,
+     remaining_chunk_length: u32 = 0,
+-    crc: std.hash.Crc32 = undefined,
++    crc: Crc32Slice8 = undefined,
+     reader: std.Io.Reader = undefined,
+ 
+     const vtable: std.Io.Reader.VTable = .{
+@@ -60,7 +125,7 @@ const IDatChunksReader = struct {
+         self.processors = processors;
+         self.chunk_process_data = chunk_process_data;
+         self.remaining_chunk_length = chunk_process_data.chunk_length;
+-        self.crc = std.hash.Crc32.init();
++        self.crc = Crc32Slice8.init();
+         self.crc.update(png.Chunks.IDAT.name);
+ 
+         self.reader = .{
+@@ -107,7 +172,7 @@ const IDatChunksReader = struct {
+                 return std.Io.Reader.StreamError.ReadFailed;
+             };
+ 
+-            self.crc = std.hash.Crc32.init();
++            self.crc = Crc32Slice8.init();
+             self.crc.update(png.Chunks.IDAT.name);
+ 
+             // Try to load the next IDAT chunk

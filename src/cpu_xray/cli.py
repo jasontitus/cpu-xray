@@ -127,7 +127,7 @@ def cmd_discover(args: argparse.Namespace) -> int:
             top_k=args.top,
             trace_output=args.trace_output,
             debug_file=args.debug_file,
-            call_graph=args.call_graph,
+            call_graph="dwarf" if args.call_graph == "auto" else args.call_graph,
         )
     elif cmd_argv:
         rep = discover_hotspots_live(
@@ -158,9 +158,15 @@ def cmd_discover(args: argparse.Namespace) -> int:
     if rep.exec_counters:
         ec = rep.exec_counters
         pcore = f"{ec.pcore_cycle_share * 100:.1f}%" if ec.pcore_cycle_share is not None else "unavailable"
+        if ec.cycles > 0 and ec.instructions > 0:
+            hardware = f"cycles={ec.cycles:,} | instructions={ec.instructions:,} | IPC={ec.ipc:.3f}"
+        else:
+            hardware = "cycles=unavailable | instructions=unavailable | IPC=unavailable"
+        cpu_time = getattr(ec, "task_clock_ms", None)
+        cpu_text = f" | cpu_time={cpu_time:.2f}ms (task-clock)" if cpu_time else ""
         lines.append(
-            f"Whole-Process PMU Telemetry: wall={ec.wall_ms:.2f}ms | cycles={ec.cycles:,} | "
-            f"instructions={ec.instructions:,} | IPC={ec.ipc:.3f} | P-core={pcore} | peak_rss={ec.peak_rss_mb:.1f}MB"
+            f"Whole-Process PMU Telemetry: wall={ec.wall_ms:.2f}ms | {hardware}{cpu_text} | "
+            f"P-core={pcore} | peak_rss={ec.peak_rss_mb:.1f}MB"
         )
     if rep.bottleneck_shares:
         bs = ", ".join(f"{k}={v:.1f}%" for k, v in rep.bottleneck_shares.items())
@@ -172,9 +178,13 @@ def cmd_discover(args: argparse.Namespace) -> int:
         loc = h.source_location or (" ".join(h.hot_offsets[:2]) if h.hot_offsets else "-")
         amdahl = f"{h.amdahl_speedup_if_2_0x:.3f}x" if h.amdahl_speedup_if_2_0x is not None else "unavailable"
         ceiling = f"{h.amdahl_max_ceiling:.2f}x" if h.amdahl_max_ceiling is not None else "unavailable"
+        helpers = getattr(h, "inlined_library_helpers", None) or []
+        label = "<br>running: " if getattr(h, "symbol", "").startswith("py::") else "<br>incl. inlined "
+        via = (label + ", ".join(f"`{item['function']}` {item['exclusive_pct']:.1f}%"
+                                 for item in helpers[:2])) if helpers else ""
         lines.append(
             f"| {h.rank} | {h.exclusive_pct:.1f}% | {h.inclusive_pct:.1f}% | "
-            f"{amdahl} ({ceiling}) | `{h.demangled}` | `{loc}` | `{h.top_caller}` |"
+            f"{amdahl} ({ceiling}) | `{h.demangled}`{via} | `{loc}` | `{h.top_caller}` |"
         )
     code = rep.sampled_code
     if code is not None:
@@ -438,7 +448,7 @@ def cmd_abba(args: argparse.Namespace) -> int:
 
 
 def cmd_simulate(args: argparse.Namespace) -> int:
-    from .cachegrind import compare_simulations, render_simulation, simulate_command
+    from .cachegrind import compare_simulations, render_comparison, render_simulation, simulate_command
 
     cmd_argv = list(args.command or [])
     if cmd_argv and cmd_argv[0] == "--":
@@ -453,7 +463,7 @@ def cmd_simulate(args: argparse.Namespace) -> int:
         base = simulate_command(shlex.split(args.base), cwd=args.cwd, top_k=args.top)
         cand = simulate_command(shlex.split(args.cand), cwd=args.cwd, top_k=args.top)
         result = compare_simulations(base, cand, top_k=args.top)
-        print(json.dumps(result, indent=2))
+        print(json.dumps(result, indent=2) if args.json else render_comparison(result))
         return 0 if result["available"] else 2
     if not cmd_argv:
         print("Error: provide `-- <fixed-work command>` or --base/--cand.", file=sys.stderr)
@@ -735,8 +745,9 @@ def build_parser() -> argparse.ArgumentParser:
     pdisc.add_argument("--binary", default=None, help="Matching release Mach-O/ELF artifact for --trace --instructions (UUID/build-id and architecture must match)")
     pdisc.add_argument("--debug-file", default=None, help="Matching DWARF file, .dSYM bundle or ELF .debug file for live/saved --instructions; UUID/build-id and architecture must match")
     pdisc.add_argument("--trace-output", default=None, help="Save the live capture (.trace bundle on macOS, perf.data on Linux)")
-    pdisc.add_argument("--call-graph", choices=("dwarf", "fp", "none"), default="dwarf",
-                       help="Linux perf unwinding for inclusive shares and native callers (default: dwarf)")
+    pdisc.add_argument("--call-graph", choices=("auto", "dwarf", "fp", "none"), default="auto",
+                       help="Linux perf unwinding for inclusive shares and native callers (default auto: dwarf, "
+                            "or frame pointers for a CPython >= 3.12 target profiled through perf maps)")
     pdisc.add_argument("--cwd", default=None, help="Working directory for live target command")
     pdisc.add_argument("--seconds", type=_positive_int, default=None,
                        help="Sampling duration in seconds (default 1; a perf.data import is analyzed whole unless given)")
@@ -822,7 +833,7 @@ def build_parser() -> argparse.ArgumentParser:
     psim.add_argument("--cand", default=None, help="Candidate fixed-work command for a count comparison")
     psim.add_argument("--cwd", default=None, help="Working directory")
     psim.add_argument("--top", type=_positive_int, default=15, help="Rows per ranking")
-    psim.add_argument("--json", action="store_true", help="Emit JSON for a single simulation")
+    psim.add_argument("--json", action="store_true", help="Emit JSON")
     psim.add_argument("command", nargs=argparse.REMAINDER, help="Fixed-work command after `--`")
     psim.set_defaults(func=cmd_simulate)
 

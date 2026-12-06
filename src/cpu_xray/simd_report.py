@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from .cpu_profiles import CPUProfile
-from .simd import classify_instruction, recommend_simd, summarize_instructions
+from .simd import classify_instruction, lookup_categories, recommend_simd, summarize_instructions
 
 
 _LIMITATIONS = [
@@ -17,6 +17,8 @@ _LIMITATIONS = [
     "Current source/build correspondence and complete DWARF inline ancestry are unverified; caller contexts are not added to leaf heat.",
     "CPU profiles are static models, not proof of host extensions or executable compatibility; no local SIMD timing is performed.",
     "Missing samples do not prove cold code; recommendations use only positively sampled decoded instructions.",
+    "Table-lookup categories found in the contiguous enclosure attach to the first sampled PC at or up to two "
+    "instructions after the lookup (timer-sample skid); they are pattern matches, not dataflow proofs.",
 ]
 _KINDS = ("vector", "scalar_fp", "mask", "transfer", "scalar", "unknown")
 
@@ -58,13 +60,29 @@ def analyze_simd_profile(profile_path: str | Path, function_name: str,
         scalable_weights = []
         hot = []
         texts = []
+        extra_categories: list[list[str]] = []
         decoded_addresses = {item.address for item in body}
+        # Def-use look-back needs the contiguous body, not the gappy sampled PCs.
+        # Timer samples skid past long-latency loads onto the next instructions,
+        # so a lookup's categories attach to the first sampled PC at or within
+        # two instructions after it.
+        lookups: dict[int, list[str]] = {}
+        for position, categories in lookup_categories([item.text for item in body], cpu.isa).items():
+            for candidate in body[position:position + 3]:
+                site = artifact.sites.get(candidate.address)
+                if site is not None and site["sample_weight"] > 0:
+                    merged = lookups.setdefault(candidate.address, [])
+                    merged.extend(category for category in categories if category not in merged)
+                    break
         for item in body:
             site = artifact.sites.get(item.address)
             if site is None or site["sample_weight"] <= 0:
                 continue
             weight = site["sample_weight"]
             classification = classify_instruction(item.text, cpu.isa)
+            extra = lookups.get(item.address, [])
+            classification["categories"] = classification["categories"] + extra
+            extra_categories.append(extra)
             weights[classification["kind"]].append(weight)
             if classification["family"]:
                 family_weights.setdefault(classification["family"], []).append(weight)
@@ -87,7 +105,7 @@ def analyze_simd_profile(profile_path: str | Path, function_name: str,
         kind_weights = {kind: math.fsum(values) for kind, values in weights.items()}
         own_weight = math.fsum(kind_weights.values())
         mapped_weight = math.fsum(item["sample_weight"] for item in hot)
-        sampled_summary = summarize_instructions(texts, cpu.isa)
+        sampled_summary = summarize_instructions(texts, cpu.isa, extra_categories=extra_categories)
         sampled_summary.update({
             "scope": "unique_positively_sampled_decoded_leaf_pcs_in_native_enclosure",
             "instruction_count_meaning": "unique decoded sampled PCs, not dynamic executions",
