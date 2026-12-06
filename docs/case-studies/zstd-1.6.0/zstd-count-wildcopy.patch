@@ -1,0 +1,55 @@
+diff --git a/lib/common/zstd_internal.h b/lib/common/zstd_internal.h
+index 86a0fc5..f239ad6 100644
+--- a/lib/common/zstd_internal.h
++++ b/lib/common/zstd_internal.h
+@@ -229,16 +229,21 @@ void ZSTD_wildcopy(void* dst, const void* src, size_t length, ZSTD_overlap_e con
+         } while (op < oend);
+     } else {
+         assert(diff >= WILDCOPY_VECLEN || diff <= -WILDCOPY_VECLEN);
+-        /* Separate out the first COPY16() call because the copy length is
++        /* Separate out the first 32 bytes because the copy length is
+          * almost certain to be short, so the branches have different
+-         * probabilities. Since it is almost certain to be short, only do
+-         * one COPY16() in the first call. Then, do two calls per loop since
+-         * at that point it is more likely to have a high trip count.
++         * probabilities. Copying 32 rather than 16 bytes up front makes the
++         * early exit cover the common 17..32-byte matches, which otherwise
++         * mispredict, for one extra 16-byte load/store. The worst-case
++         * over-write past `length` is unchanged (<= 31 bytes, or exactly
++         * WILDCOPY_OVERLENGTH when length == 0, as documented above).
++         * Then, do two calls per loop since at that point it is more likely
++         * to have a high trip count.
+          */
+         ZSTD_copy16(op, ip);
+-        if (16 >= length) return;
+-        op += 16;
+-        ip += 16;
++        ZSTD_copy16(op + 16, ip + 16);
++        if (32 >= length) return;
++        op += 32;
++        ip += 32;
+         do {
+             COPY16(op, ip);
+             COPY16(op, ip);
+diff --git a/lib/compress/zstd_compress_internal.h b/lib/compress/zstd_compress_internal.h
+index beb0ab7..edcbde2 100644
+--- a/lib/compress/zstd_compress_internal.h
++++ b/lib/compress/zstd_compress_internal.h
+@@ -889,6 +889,17 @@ MEM_STATIC size_t ZSTD_count(const BYTE* pIn, const BYTE* pMatch, const BYTE* co
+         { size_t const diff = MEM_readST(pMatch) ^ MEM_readST(pIn);
+           if (diff) return ZSTD_NbCommonBytes(diff); }
+         pIn+=sizeof(size_t); pMatch+=sizeof(size_t);
++#if defined(ZSTD_ARCH_X86_SSE2)
++        /* Matches longer than one word tend to be long: continue 16 bytes per
++         * step. pIn + 16 <= pInLimit bounds both loads as the scalar loop does. */
++        while (pInLimit - pIn >= 16) {
++            __m128i const in = _mm_loadu_si128((const __m128i*)(const void*)pIn);
++            __m128i const match = _mm_loadu_si128((const __m128i*)(const void*)pMatch);
++            U32 const neq = (U32)_mm_movemask_epi8(_mm_cmpeq_epi8(in, match)) ^ 0xFFFFu;
++            if (neq) return (size_t)(pIn - pStart) + ZSTD_countTrailingZeros32(neq);
++            pIn += 16; pMatch += 16;
++        }
++#endif
+         while (pIn < pInLoopLimit) {
+             size_t const diff = MEM_readST(pMatch) ^ MEM_readST(pIn);
+             if (!diff) { pIn+=sizeof(size_t); pMatch+=sizeof(size_t); continue; }

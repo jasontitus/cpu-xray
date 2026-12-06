@@ -507,6 +507,24 @@ predictors (no prefetchers, no TAGE-class predictor, no timing). They help on
 PMU-less hosts to locate mispredict- and miss-heavy lines and to check whether a
 candidate removed work; they never substitute for release timing.
 
+**Measuring small effects on a shared VM** (lessons from optimizing zstd on a
+4-vCPU KVM guest without a PMU):
+
+- Identical binaries varied 17% in *user CPU time* run to run: contention on the
+  physical host is not visible as steal time and task-clock cannot remove it.
+  Back-to-back pairs (as `abba` runs them) cancel slow drift; expect roughly
+  ±1.5% 95% intervals only after a few hundred pairs.
+- Code placement alone moved zstd level-3 compression by ±2.7% when the same
+  library was linked at a different address. A single-build A/B result smaller
+  than that is not attributable to the change. Measure both link orders (or
+  several builds) and compare against an A/A of the same layout procedure.
+- Cachegrind's predictor overstated a branchless rewrite: simulated
+  mispredicts fell 40%, but the 22% extra instructions made decoding 8%
+  slower on hardware. Treat `simulate` mispredict savings as a hypothesis to
+  time, and weigh them against the instruction delta.
+- Pin multi-threaded workloads to a CPU *set* (`--pin-cpu 2,3`): one CPU
+  serializes helper threads (zstd's async-I/O writer) and distorts timing.
+
 Sampling identifies where execution was observed, **not causal cache-miss, branch-mispredict, or stall-event counts**. PMU counters cover a separate whole-process run, not the sampled interval. Keep the target alive through warmup plus capture; Time Profiler can stop the target at its time limit, so inspect capture/exit warnings rather than treating a saved trace as proof of successful workload completion.
 
 ---
