@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from cpu_xray import cli
 from cpu_xray.experiments import run_experiment_matrix
-from cpu_xray.profiler import ABBAResult
+from cpu_xray.profiler import ABBAResult, ExecSample
 
 
 def measurement(ratio=1.05, lower=1.03, verdict="VERIFIED_FASTER"):
@@ -61,6 +61,29 @@ class ExperimentTests(unittest.TestCase):
     def run_matrix(self):
         self.manifest.write_text(json.dumps(self.spec))
         return run_experiment_matrix(self.manifest, self.bundle)
+
+    def test_attested_work_reports_measured_cost_without_changing_selection(self):
+        self.spec["cases"][0]["work"] = {"bytes_per_operation": 10, "operations": 20}
+        measured = measurement()
+        measured.samples = [
+            ExecSample(label=role, exit_code=0, wall_ms=2, cycles=cycles,
+                       instructions=8000, ipc=2, pcore_cycle_share=1,
+                       energy_mj=None, peak_rss_mb=1, pmu_ok=True)
+            for role, cycles in (("baseline", 4000), ("candidate", 2000))
+        ]
+        self.run_abba.return_value = measured
+        report = self.run_matrix()
+        self.assertEqual(report["accepted_candidate"], "candidate")
+        metrics = report["confirmation"][0]["normalized_work"]
+        self.assertEqual(metrics["roles"]["baseline"]["median"]["cycles_per_byte"], 20)
+        self.assertEqual(metrics["roles"]["candidate"]["median"]["cycles_per_byte"], 10)
+
+    def test_invalid_work_fails_before_running_workload(self):
+        self.spec["cases"][0]["work"] = {"bytes_per_operation": 10, "operations": 0}
+        with self.assertRaises(ValueError):
+            self.run_matrix()
+        self.run_abba.assert_not_called()
+        self.assertFalse(self.bundle.exists())
 
     def test_winner_is_frozen_then_independently_confirmed(self):
         self.spec["cases"].append({**self.spec["cases"][0], "id": "second"})

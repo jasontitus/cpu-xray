@@ -12,6 +12,9 @@ license = {text = "MIT"}
 authors = [{name = "Jason Titus"}]
 dependencies = []
 
+[project.optional-dependencies]
+dependencies = ["capstone>=5,<6"]
+
 [project.scripts]
 cpu-xray = "cpu_xray.cli:main"
 
@@ -19,4 +22,4 @@ cpu-xray = "cpu_xray.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-cpu_xray = ["native/*.c"]
+cpu_xray = ["native/*.c", "native/*.h"]

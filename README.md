@@ -221,6 +221,125 @@ is not automatically a copy, and code changes are not causal speedup evidence.
 Helper analysis keeps each callee's own samples separate from caller heat and
 does not turn calls into a whole-loop MCA estimate.
 
+### Evidence-driven optimization search
+
+Instruction presence proposes a question; it does not establish a bottleneck.
+Collect workload distributions and run a preregistered diagnostic probe before
+promoting a hypothesis into a production candidate:
+
+```bash
+cpu-xray workload input.json --block-size 64 > workload.json
+cpu-xray workload instrumented-counters.json --format telemetry > telemetry.json
+cpu-xray probe probe.json --output results/probe
+cpu-xray rank-hypotheses search.json > ranked.json
+```
+
+JSON workload analysis is streaming lexical evidence, not JSON validation or a
+simulation of a particular parser. It distinguishes punctuation outside strings,
+escapes, ASCII blocks and tails. Parser-specific structural indexes, allocations,
+copies, passes, or LZ4 match lengths/search depths belong in instrumented
+telemetry, collected separately from release acceptance timing.
+
+Instrumented telemetry uses `version: 1`, `provenance` entries for `source`,
+`workload` and `artifact` (each `{path, sha256}`), `counters` mapping names to
+`{value, unit}`, and `histograms` mapping names to `{unit, bins: [{value, count}]}`.
+Paths resolve relative to the telemetry file. Counts are nonnegative integers.
+These are diagnostic observations, not inferred causal stalls.
+
+Probe manifests declare `version: 1`, `fixed_work: true`, a `fingerprint` with
+`cpu`, `platform`, `compiler` and `workload` strings, a
+`hypothesis: {id, statement, family}`, and
+`prediction: {metric: "cycles", direction: "decrease", threshold: 0.02}`.
+The independent variable is `{name, kind, baseline, intervention}`, with kind
+`code`, `setup` or `input`. `baseline` and `intervention` artifacts contain
+`binary` and `sources`; cases contain `id`, `input`, `args`, `intervention_args`,
+`work` and `intervention_work`. Both work objects declare
+`{bytes_per_operation, operations}` and must match. Changed-input experiments
+cannot compare cycles. Use at least five `rounds`; A/A controls, raw samples and
+paired uncertainty are retained. Supported/refuted/inconclusive probe outcomes
+are never production-optimization acceptance.
+
+A ranking manifest contains `scope` (the four fingerprint strings), `proposals`,
+and optional `telemetry`, `probes`, `history` lists of report paths.
+Each proposal supplies `id`, `family`, `hypothesis` and explicit
+`evidence: [{source, id, reason}]` references. For imported telemetry, `id` is its
+`provenance.import.sha256`; lexical reports use `provenance.workload.sha256`.
+Telemetry references also name a numeric `metric` (for example
+`counters.allocations.value`) and a `minimum` threshold. Families include redundant passes,
+allocation, copying, layout and algorithmic work as well as SIMD/dependencies.
+For a multi-input or API-specific search, add `workload_inputs` (unique input
+SHA-256 strings) to the scope. Keep `workload` as the fingerprint of the complete
+API/mode/arguments/work-count/corpus description, not merely an input hash.
+Wrap telemetry as `{scope: <matching scope>, report: <unchanged imported report>}`.
+Membership alone cannot transfer observations between APIs. This binding is
+caller-attested; it is not release-timing proof. Bare telemetry retains the
+single-input form where `scope.workload` equals the input SHA-256.
+History imports frozen `experiment` results; only matching fingerprints transfer.
+Missing provenance remains excluded, not guessed or turned into a global blacklist.
+For new experiment matrices, record `fingerprint` in the manifest.
+Ranking output includes history entries and exclusion reasons, including IDs
+usable in explicit history evidence references.
+
+#### Work-normalized costs and explicit regions
+
+Add `work: {"bytes_per_operation": 631515, "operations": 1500}` to an experiment
+case, or pass `--bytes-per-operation 631515 --operations 1500 --fixed-work` to
+`abba`. Reports retain sample and median cycles/byte, instructions/byte and costs
+per operation. Zero-byte inputs have unavailable per-byte costs. Whole-process
+numbers still include setup, verification and teardown; work counts are explicit
+attestations. Normalization does not alter acceptance gates.
+
+For separate diagnostic regions, include the installed
+`cpu_xray/native/cpu_xray_region.h` in a C/C++ harness:
+
+```c
+cpu_xray_region_snapshot start = cpu_xray_region_begin();
+/* Execute the fixed operation count. */
+if (!cpu_xray_region_end(start, bytes_per_operation, operations, stdout)) return 1;
+```
+
+Run `cpu-xray measure-region -- ./instrumented-bench args`.
+Region reports separate boundary measurements from process totals. macOS process
+PMU deltas are supplied when available; other platforms supply wall time only.
+Counters cover all process threads and include boundary-read overhead. These
+instrumented runs are diagnostic, not a substitute for release ABBA acceptance.
+
+#### Dependencies and measured control flow
+
+```bash
+pip install 'cpu-xray[dependencies]'
+cpu-xray analyze-dependencies --sampled-profile release.json \
+  --source src/kernel.cpp --function 'exact::kernel' --cpu local
+llvm-profdata merge -sparse run.profraw -o run.profdata
+llvm-cov export ./instrumented-bench -instr-profile=run.profdata > coverage.json
+cpu-xray import-control-flow coverage.json --source ./src \
+  --artifact ./instrumented-bench --workload input.json
+```
+
+Dependency analysis uses decoder metadata on verified release instructions,
+including aliases, flags and supported loop-carried register dependencies.
+Unknown semantics prevent complete-chain claims; memory alias dependencies and
+measured latency remain unavailable. A selected CFG cycle is not an observed path.
+Coverage import retains diagnostic branch/region coordinates and counts; source
+and instrumented-artifact provenance do not establish release CFG correspondence.
+
+`cpu-xray evaluate-search evaluation.json --output results/evaluation` compares
+caller-declared held-out fixes/regressions with retained experiment outcomes. It
+rejects ranking-history/holdout overlap and reports confirmed wins per attempted
+candidate, false recommendations, escaped regressions and measured gains. Labels
+are evaluation evidence, never inputs to hypothesis ranking. Their predeclaration
+is caller-asserted: this command does not verify that labels preceded measurements.
+The evaluation manifest has `version: 1`, `ranking_history` report paths,
+`holdout: [{id, label, candidate, result}]` (`label` is `fix` or `regression`),
+`recommendations` listing holdout IDs, and `search_budget: {max_candidates}`.
+Every screened candidate in included result bundles needs a label;
+the attempt denominator cannot omit failed candidates. Existing result bundles
+must include matching fingerprint provenance.
+Overlap detection includes actual input digests and declared corpus membership,
+not only whole-workload fingerprints. Repeated executions retain distinct run
+identities; copied results are deduplicated. Ranking reloads history bundles
+rather than trusting supplied outcome summaries.
+
 ### SIMD diagnostics and recommendations
 
 `analyze` and `dossier` classify function-wide assembly by SIMD family, fixed

@@ -17,9 +17,11 @@ import shutil
 import statistics
 import subprocess
 from typing import Any
+from uuid import uuid4
 
 from . import __version__
 from .profiler import _exec_runner, accepts_optimization, run_abba_comparison, uncertainty_supports_gain
+from .work_metrics import normalize_comparison, validate_work
 
 
 def _digest(path: Path) -> str:
@@ -95,6 +97,8 @@ def run_experiment_matrix(manifest_path: str | Path, bundle_path: str | Path) ->
         case_ids.append(_name(case.get("id")))
         _argv(case.get("args"), "args")
         _argv(case.get("verify_args"), "verify_args")
+        if "work" in case:
+            validate_work(case["work"])
         if "parity_pattern" in case:
             if not isinstance(case["parity_pattern"], str) or not case["parity_pattern"]:
                 raise ValueError("parity_pattern must be a nonempty regex")
@@ -105,7 +109,7 @@ def run_experiment_matrix(manifest_path: str | Path, bundle_path: str | Path) ->
     root.mkdir(parents=True, exist_ok=False)
     records: list[dict[str, Any]] = []
     report: dict[str, Any] = {
-        "version": 1, "status": "freezing", "manifest": spec, "files": records,
+        "version": 1, "run_id": str(uuid4()), "status": "freezing", "manifest": spec, "files": records,
         "screening": [], "selected_candidate": None, "confirmation": [], "accepted_candidate": None,
         "environment": {"cpu_xray_version": __version__, "platform": platform.platform(),
                         "machine": platform.machine(), "python": platform.python_version()},
@@ -217,6 +221,8 @@ def run_experiment_matrix(manifest_path: str | Path, bundle_path: str | Path) ->
                 control=True,
             )
             row["measurement"] = result.to_dict()
+            if "work" in case:
+                row["normalized_work"] = normalize_comparison(row["measurement"], case["work"])
             # Keep measurements even when the post-run integrity check rejects them.
             _save(result_path, report)
             intact()

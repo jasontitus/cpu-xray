@@ -389,6 +389,13 @@ def cmd_abba(args: argparse.Namespace) -> int:
     cand_argv = shlex.split(args.cand)
     if not base_argv or not cand_argv:
         raise ValueError("--base and --cand must each contain an executable command")
+    from .work_metrics import normalize_comparison, validate_work
+    work = None
+    if args.bytes_per_operation is not None or args.operations is not None:
+        if not args.fixed_work:
+            raise ValueError("Work normalization requires --fixed-work")
+        work = validate_work({"bytes_per_operation": args.bytes_per_operation,
+                              "operations": args.operations})
     res = run_abba_comparison(
         base_argv,
         cand_argv,
@@ -400,7 +407,10 @@ def cmd_abba(args: argparse.Namespace) -> int:
         wait_quiet_s=args.wait_quiet_seconds,
         control=args.control,
     )
-    print(json.dumps(res.to_dict(), indent=2))
+    report = res.to_dict()
+    if work is not None:
+        report["normalized_work"] = normalize_comparison(report, work)
+    print(json.dumps(report, indent=2))
     return 0 if res.ok else 2
 
 
@@ -441,6 +451,75 @@ def cmd_analyze_simd(args: argparse.Namespace) -> int:
         args.sampled_profile, args.function, args.source, resolve_cpu_profile(args.cpu),
     )
     print(json.dumps(report, indent=2))
+    return 0 if report["available"] else 2
+
+
+def cmd_workload(args: argparse.Namespace) -> int:
+    from .workload import analyze_workload, import_telemetry
+    report = (import_telemetry(args.input) if args.format == "telemetry"
+              else analyze_workload(args.input, format=args.format, block_size=args.block_size))
+    print(json.dumps(report, indent=2, allow_nan=False))
+    return 0
+
+
+def cmd_control_flow(args: argparse.Namespace) -> int:
+    from .control_flow import import_control_flow
+    report = import_control_flow(args.input, source=args.source,
+                                 artifact=args.artifact, workload=args.workload)
+    print(json.dumps(report, indent=2, allow_nan=False))
+    return 0
+
+
+def cmd_dependencies(args: argparse.Namespace) -> int:
+    from .dependencies import analyze_dependencies
+    report = analyze_dependencies(args.sampled_profile, args.function, args.source,
+                                  resolve_cpu_profile(args.cpu).isa)
+    print(json.dumps(report, indent=2, allow_nan=False))
+    return 0 if report["available"] else 2
+
+
+def cmd_probe(args: argparse.Namespace) -> int:
+    from .hypotheses import run_probe_manifest
+    report = run_probe_manifest(args.manifest, args.output)
+    print(json.dumps(report, indent=2, allow_nan=False))
+    return 0 if report.get("status") == "completed" else 2
+
+
+def cmd_rank_hypotheses(args: argparse.Namespace) -> int:
+    from .hypotheses import load_experiment_history, rank_hypotheses
+    path = Path(args.manifest).resolve()
+    spec = json.loads(path.read_text())
+    if not isinstance(spec, dict) or not isinstance(spec.get("scope"), dict) or not isinstance(spec.get("proposals"), list):
+        raise ValueError("Ranking manifest requires scope and proposals")
+    def paths(key: str) -> list[Path]:
+        values = spec.get(key, [])
+        if not isinstance(values, list) or any(not isinstance(value, str) for value in values):
+            raise ValueError(f"{key} must contain file paths")
+        return [(path.parent / value).resolve() for value in values]
+    history = load_experiment_history(paths("history"), spec["scope"])
+    report = rank_hypotheses(spec["proposals"], scope=spec["scope"],
+                             telemetry=[json.loads(p.read_text()) for p in paths("telemetry")],
+                             probes=[json.loads(p.read_text()) for p in paths("probes")],
+                             history=history)
+    report["history"] = history
+    print(json.dumps(report, indent=2, allow_nan=False))
+    return 0
+
+
+def cmd_evaluate_search(args: argparse.Namespace) -> int:
+    from .hypotheses import evaluate_search
+    report = evaluate_search(args.manifest, args.output)
+    print(json.dumps(report, indent=2, allow_nan=False))
+    return 0 if report.get("status") == "completed" else 2
+
+
+def cmd_measure_region(args: argparse.Namespace) -> int:
+    from .work_metrics import measure_regions
+    command = list(args.command)
+    if command and command[0] == "--":
+        command.pop(0)
+    report = measure_regions(command, cwd=args.cwd, timeout_s=args.timeout_seconds)
+    print(json.dumps(report, indent=2, allow_nan=False))
     return 0 if report["available"] else 2
 
 
@@ -660,6 +739,10 @@ def build_parser() -> argparse.ArgumentParser:
     pab.add_argument("--cwd", default=None, help="Working directory")
     pab.add_argument("--base-label", default="baseline")
     pab.add_argument("--cand-label", default="candidate")
+    pab.add_argument("--bytes-per-operation", type=_nonnegative_int, default=None,
+                     help="Attested input bytes per operation; requires --operations and --fixed-work")
+    pab.add_argument("--operations", type=_positive_int, default=None,
+                     help="Attested fixed operation count for whole-process normalization")
     pab.set_defaults(func=cmd_abba)
 
     pexp = sub.add_parser("experiment", help="Freeze artifacts and screen a corpus matrix, then independently confirm one winner")
@@ -688,6 +771,46 @@ def build_parser() -> argparse.ArgumentParser:
     psimd.add_argument("--function", required=True, help="Exact sampled function or inline identity")
     psimd.add_argument("--cpu", default="local", help="Same-ISA CPU model; not a runtime feature-support check")
     psimd.set_defaults(func=cmd_analyze_simd)
+
+    pwork = sub.add_parser("workload", help="Collect lexical input distributions or import instrumented telemetry")
+    pwork.add_argument("input")
+    pwork.add_argument("--format", choices=["json", "telemetry"], default="json")
+    pwork.add_argument("--block-size", type=_positive_int, default=64)
+    pwork.set_defaults(func=cmd_workload)
+
+    pflow = sub.add_parser("import-control-flow", help="Import diagnostic LLVM coverage branch/region counts")
+    pflow.add_argument("input", help="llvm-cov export JSON from an instrumented build")
+    pflow.add_argument("--source", required=True)
+    pflow.add_argument("--artifact", required=True, help="Instrumented executable, not a release-profile substitute")
+    pflow.add_argument("--workload", required=True)
+    pflow.set_defaults(func=cmd_control_flow)
+
+    pdeps = sub.add_parser("analyze-dependencies", help="Decode verified release register and loop-carried dependencies")
+    pdeps.add_argument("--sampled-profile", required=True)
+    pdeps.add_argument("--source", required=True)
+    pdeps.add_argument("--function", required=True)
+    pdeps.add_argument("--cpu", default="local")
+    pdeps.set_defaults(func=cmd_dependencies)
+
+    pprobe = sub.add_parser("probe", help="Run preregistered bottleneck-discriminating experiments")
+    pprobe.add_argument("manifest")
+    pprobe.add_argument("--output", required=True, help="New evidence bundle directory")
+    pprobe.set_defaults(func=cmd_probe)
+
+    prank = sub.add_parser("rank-hypotheses", help="Rank explicit hypotheses using scoped telemetry, probes and history")
+    prank.add_argument("manifest", help="JSON with scope, proposals and telemetry/probes/history file paths")
+    prank.set_defaults(func=cmd_rank_hypotheses)
+
+    peval = sub.add_parser("evaluate-search", help="Evaluate search outcomes against held-out fixes and regressions")
+    peval.add_argument("manifest")
+    peval.add_argument("--output", required=True)
+    peval.set_defaults(func=cmd_evaluate_search)
+
+    pregion = sub.add_parser("measure-region", help="Measure workload-defined regions separately from whole-process setup")
+    pregion.add_argument("--cwd", default=None)
+    pregion.add_argument("--timeout-seconds", type=_positive_float, default=60)
+    pregion.add_argument("command", nargs=argparse.REMAINDER)
+    pregion.set_defaults(func=cmd_measure_region)
 
     ppr = sub.add_parser("prompt", help="Emit complete Turn-1 LLM optimization prompt (dossier + chunk + `tuning` output contract)")
     ppr.add_argument("source", help="Source file or crate directory")
