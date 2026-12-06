@@ -376,6 +376,66 @@ analysis is static only; AVX-512 execution needs compatible x86 hardware and
 OS-enabled state, plus correct runtime dispatch. Existing Linux live-sampling
 and hardware-acceptance limitations still apply.
 
+To connect sampled release hotspots, decoder-backed dependencies and workload
+distributions into conditional SIMD experiments:
+
+```bash
+cpu-xray review-simd --sampled-profile profile.json \
+  --source src/kernel.cpp --function 'exact::kernel' --cpu local \
+  --workload corpus.json --workload-format json --workload-domain json-strings
+```
+
+`--workload` is required. Its format is `json` (default, lexical input statistics)
+or `telemetry` (imported instrumented observations). The domain is `bytes`
+(default), `json-strings` or `json-structurals`: choosing one attests that the
+input evidence applies to the target; it does **not** verify runtime
+correspondence, parser behavior or JSON validity. Keep telemetry separate from
+release timing.
+
+The JSON review reports provenance, conditional recommendations, blockers and
+limitations; unavailable reviews exit with status 2. Recommendations cite release
+addresses/sample weights, workload metrics and dependency caveats, not measured
+gains. PC heat, lexical statistics and CPU models establish neither causality nor
+speedup. Absence of a decoded RAW chain is not proof of independence: source-level
+independence and memory-aliasing proofs are still required. Unsupported dependency
+semantics remain unavailable, including EVEX and SVE; this is not complete
+architecture support.
+
+Install the optional decoder with `pip install 'cpu-xray[dependencies]'`.
+Eligible experiments include scalar-loop batching, simpler short-string paths,
+vector-domain shuffle/extraction changes and delayed or independent reductions.
+Generic telemetry is retained for inspection, but its arbitrary counter names
+and units do not automatically enable distribution-driven recommendations.
+
+Before acceptance, test correctness against the baseline, including empty/short
+inputs, vector tails, bounds, numerical semantics and runtime-dispatch parity.
+Freeze artifacts, reprofile rebuilt candidates and benchmark equal fixed work on
+representative inputs using controlled ABBA with A/A controls and a quiet host.
+Require the existing hardware-counter/residency acceptance gates, not a static
+recommendation or a wall-only result.
+
+#### Measured recommendation limits
+
+On Apple M2 Max, three SIMD string-scanner experiments against simdjson revision
+`8ba57202f3` failed the Twitter full-DOM screening workload (1,200 fixed-work
+repetitions per invocation):
+
+| Candidate | Throughput change versus baseline |
+| --- | ---: |
+| Fused mask | −2.21% |
+| Fused index | −2.83% |
+| Narrow 8-byte path | −8.70% |
+
+These quiet-host, A/A-controlled ABBA runs had minimum P-core residency above
+98% and noise CV below 1.51%. All three candidates were rejected; no simdjson
+optimization was retained and no broader-corpus confirmation was warranted.
+This is evidence that plausible SIMD recommendations can regress, not evidence
+that the search is exhaustive or that SIMD cannot help.
+
+For lz4r, the release review identified the scalar common-prefix comparison as
+a conditional batching candidate. That recommendation is not a measured gain:
+safe wider comparisons still require implementation, first-mismatch/tail/overlap
+checks, release-codegen inspection and controlled benchmarking.
 
 ### Build-aware C/C++ extraction
 

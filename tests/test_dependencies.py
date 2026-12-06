@@ -162,6 +162,16 @@ class DependencyTests(unittest.TestCase):
         self.edge(edges, 0x1000, 0x1000, "v26", high=64, distance=1)
         self.assertEqual(records[0]["writes"], [dep._span("v26", 0, 128)])
 
+    def test_movi_kills_old_vector_and_shrn_reads_full_source(self):
+        records, edges, _, _ = self.cycle(["80e7024f", "01840c0f", "2100261e"], "aarch64")
+        self.assertEqual(records[0]["reads"], [])
+        self.assertEqual(records[0]["writes"], [dep._span("v0", 0, 128)])
+        self.edge(edges, 0x1000, 0x1004, "v0", high=128)
+        self.edge(edges, 0x1004, 0x1008, "v1", high=32)
+        self.assertEqual(records[1]["writes"], [dep._span("v1", 0, 128)])
+        _, inplace, _, _ = self.cycle(["21840c0f"], "aarch64")
+        self.edge(inplace, 0x1000, 0x1000, "v1", high=128, distance=1)
+
     def test_tbl_does_not_read_old_destination_but_tbx_does(self):
         records, edges, _, _ = self.cycle(["2000024e"], "aarch64")
         self.assertEqual(records[0]["explicit_reads"], ["v1", "v2"])

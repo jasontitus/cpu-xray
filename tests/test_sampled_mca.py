@@ -111,6 +111,28 @@ class SampledRegionTests(unittest.TestCase):
         self.assertEqual(len(region.asm_lines), 16)
         self.assertNotIn("next_function", "\n".join(region.asm_lines))
 
+    def test_nested_template_annotations_preserve_mca_operands_and_cfg_targets(self):
+        self.instructions = [
+            "adrp x11, 0x10003e000 <table<outer<int>>::data+0x98c0>",
+            "add x0, x0, #1",
+            f"b.ne 0x{START:x} <kernel<vector<int>, 4>+0x10>",
+            "ret",
+        ]
+        self.save_profile()
+        region = self.select()
+        self.assertTrue(region.available, region.unavailable_reason)
+        self.assertEqual(region.loop_insns, ["\tadrp x11, #249856", "\tadd x0, x0, #1"])
+        self.assertEqual(region.provenance["mca_pc_relative_relocations"][0]["original"], "adrp x11, 0x10003e000")
+        self.assertEqual(region.provenance["selected_addresses"], [hex(START + 4 * i) for i in range(3)])
+
+    def test_pc_relative_addresses_keep_negative_byte_and_page_displacements(self):
+        self.instructions = [f"adr x0, 0x{START - 16:x}", f"adrp x1, 0x{TEXT:x}",
+                             f"b.ne 0x{START:x}", "ret"]
+        self.save_profile()
+        region = self.select()
+        self.assertTrue(region.available, region.unavailable_reason)
+        self.assertEqual(region.loop_insns, ["\tadr x0, #-16", "\tadrp x1, #-4096"])
+
     def test_heat_not_instruction_count_selects_shorter_cycle(self):
         self.instructions = ["add x0, x0, #1", "mul x1, x1, x2", "eor x2, x2, x3",
                              f"b.ne 0x{START:x}", "add x4, x4, #1", f"b.ne 0x{START + 16:x}", "ret"]

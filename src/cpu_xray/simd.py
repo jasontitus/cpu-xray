@@ -47,7 +47,7 @@ _ARM_REDUCTION = set("addv saddlv uaddlv smaxv sminv umaxv uminv fmaxv fminv fma
 _ARM_CONVERT = set("scvtf ucvtf fcvt fcvtas fcvtau fcvtms fcvtmu fcvtns fcvtnu fcvtps fcvtpu fcvtzs fcvtzu fcvtn fcvtn2 fcvtl fcvtl2 fcvtxn fcvtxn2 xtn xtn2 sqxtn sqxtn2 uqxtn uqxtn2 sqxtun sqxtun2 frinta frinti frintm frintn frintp frintx frintz".split())
 _ARM_PREDICATE = set("ptrue ptrues pfalse whilelo whilels whilelt whilele whilehi whilehs whilegt whilege ptest pfirst pnext brka brkb brkn brkpa brkpb brkas brkbs brkns cntp rdffr wrffr setffr".split())
 _ARM_MEMORY = re.compile(r"(?:ld[1-4](?:r|rb|rh|rw|rd|b|h|w|d|sb|sh|sw)?|st[1-4][bhwd]?|ldff1[bhwd]|ldnf1[bhwd]|ldr|ldur|ldp|ldnp|str|stur|stp|stnp)$")
-_ARM_SCALAR = set("mov movz movn movk adr adrp add adds sub subs mul madd msub smull umull sdiv udiv and ands orr orn eor eon bic bics lsl lsr asr ror cmp cmn tst csel csinc csinv csneg cset csetm clz cls rbit rev rev16 rev32 ubfx sbfx bfi bfxil ubfiz sbfiz sxtb sxth sxtw uxtb uxth nop ret br bl blr cbz cbnz tbz tbnz b svc dmb dsb isb prfm".split())
+_ARM_SCALAR = set("mov movz movn movk adr adrp add adds sub subs neg negs ngc ngcs mul madd msub smull umull sdiv udiv and ands orr orn eor eon bic bics lsl lsr asr ror cmp cmn tst csel csinc csinv csneg cset csetm clz cls rbit rev rev16 rev32 ubfx sbfx bfi bfxil ubfiz sbfiz sxtb sxth sxtw uxtb uxth nop ret br bl blr cbz cbnz tbz tbnz b svc dmb dsb isb prfm".split())
 _X86_SCALAR = re.compile(r"(?:mov(?:abs|sx|sxd|zx)?|lea|add|adc|sub|sbb|imul|mul|idiv|div|inc|dec|neg|not|and|or|xor|cmp|test|shl|shr|sal|sar|rol|ror|shld|shrd|push|pop|call|ret|nop|xchg|bsf|bsr|tzcnt|lzcnt|popcnt|bt|bts|btr|btc)(?:[bwlq])?$|j[a-z]+$|cmov[a-z]+$|set[a-z]+$|(?:leave|endbr64|endbr32|pause|cld|std|ud2)$")
 _X86_FP = re.compile(r"(?:(?:add|sub|mul|div|min|max|sqrt|rsqrt|rcp|round|rndscale|reduce|scalef|getexp|getmant|fixupimm|range|cmp|comi|ucomi)(?:ss|sd|sh)|(?:fmadd|fmsub|fnmadd|fnmsub)(?:132|213|231)(?:ss|sd|sh)|cvt(?:t)?(?:ss2sd|sd2ss|ss2si|sd2si|si2ss|si2sd)(?:l|q)?)$")
 _X86_PACKED_ARITH = re.compile(r"(?:(?:add|sub|mul|div|min|max|sqrt|rsqrt|rcp|round|rndscale|reduce|scalef|getexp|getmant|fixupimm|range|addsub)(?:ps|pd|ph)|(?:fmadd|fmsub|fnmadd|fnmsub|fmaddsub|fmsubadd)(?:132|213|231)(?:ps|pd|ph)|p(?:add|sub)(?:[bwdq]|s[bw]|us[bw])|p(?:mul(?:lw|hw|huw|ld|dq|udq|hrsw)|madd(?:wd|ubsw)|avg[bw]|abs[bwdq]|sign[bwd]|min[su][bwdq]|max[su][bwdq]|sad[bw]|sll[wdq]|srl[wdq]|sra[wdq]|sllv[dq]|srlv[dq]|srav[dq]|rolv?[dq]|rorv?[dq]|dpbusds?|dpwssds?|madd52[lh]uq)|popcnt[bwdq]|plzcnt[dq])$")
@@ -246,6 +246,10 @@ def _arm(mnemonic: str, operands: str) -> dict:
         if match:
             widths.append(int(match[1]) * _ELEMENT_BITS[match[2]])
     width = None if scalable else max(widths, default=0) or None
+    # Apple's mnemonic suffix names SHRN's destination, omitting its 128-bit
+    # source arrangement. GNU/Capstone spell both; report the same operand width.
+    if base == "shrn" and suffix in {"8b", "4h", "2s"} and not scalable:
+        width = 128
     family = "sve" if scalable else "neon"
     memory = _memory_categories(operands, True, base)
     if memory:
@@ -271,11 +275,11 @@ def _arm(mnemonic: str, operands: str) -> dict:
             return _result("transfer", family if vector_data else None,
                            width, scalable, categories)
         return _result("scalar", categories=memory)
-    if base in {"mov", "fmov", "umov", "smov", "ins"} and regs:
+    if base in {"mov", "movi", "mvni", "fmov", "umov", "smov", "ins"} and regs:
         categories = ["transfer"]
         if base in {"fmov", "umov", "smov", "mov"} and re.fullmatch(r"[wx](?:[0-9]|[12][0-9]|30|zr)", _operands(operands)[0]):
             categories.append("register_extract")
-        if base == "mov" and vectors and (scalable or width is not None):
+        if base in {"mov", "movi", "mvni"} and vectors and (scalable or width is not None):
             categories.append("vector_transfer")
         if width is None and not scalable:
             lane_widths = [_ELEMENT_BITS[reg[3][-1]] for reg in regs if reg[3]]

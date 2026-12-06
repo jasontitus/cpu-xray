@@ -33,6 +33,16 @@ class TestSIMDClassification(unittest.TestCase):
                 self.assertIsNone(result["family"])
                 self.assertEqual(summarize_instructions([text], "aarch64")["max_vector_bits"], 0)
 
+    def test_arm_integer_negation_is_scalar_not_unknown_or_packed(self):
+        for text in ("neg x6, x15", "negs w0, w1", "ngc x0, x1", "ngcs w0, w1"):
+            with self.subTest(text=text):
+                result = classify_instruction(text, "aarch64")
+                self.assertEqual(result["kind"], "scalar")
+                self.assertIsNone(result["width_bits"])
+        for text in ("neg v0.16b, v1.16b", "neg.16b v0, v1"):
+            result = classify_instruction(text, "aarch64")
+            self.assertEqual((result["kind"], result["width_bits"]), ("vector", 128))
+
     def test_neon_gnu_and_apple_arrangements(self):
         for text, width, category in (
             ("add v0.16b, v1.16b, v2.16b", 128, "arithmetic"),
@@ -50,6 +60,17 @@ class TestSIMDClassification(unittest.TestCase):
                 self.assertEqual((result["kind"], result["family"], result["width_bits"]),
                                  ("vector", "neon", width))
                 self.assertIn(category, result["categories"])
+
+    def test_neon_narrowing_and_immediate_moves_agree_across_disassemblers(self):
+        for apple, gnu, kind in (
+                ("shrn.8b v2, v2, #4", "shrn v2.8b, v2.8h, #4", "vector"),
+                ("shrn.4h v2, v2, #8", "shrn v2.4h, v2.4s, #8", "vector"),
+                ("shrn.2s v2, v2, #16", "shrn v2.2s, v2.2d, #16", "vector"),
+                ("movi.16b v0, #0x5c", "movi v0.16b, #0x5c", "transfer")):
+            with self.subTest(apple=apple):
+                a, b = (classify_instruction(text, "aarch64") for text in (apple, gnu))
+                self.assertEqual(a, b)
+                self.assertEqual((a["kind"], a["width_bits"]), (kind, 128))
 
     def test_neon_memory_is_transfer_not_arithmetic(self):
         for text, category in (("ldr q0, [x0]", "load"), ("stp q0, q1, [sp, #32]", "store"),

@@ -454,6 +454,18 @@ def cmd_analyze_simd(args: argparse.Namespace) -> int:
     return 0 if report["available"] else 2
 
 
+def cmd_review_simd(args: argparse.Namespace) -> int:
+    from .simd_review import review_simd
+
+    report = review_simd(
+        args.sampled_profile, args.function, args.source, resolve_cpu_profile(args.cpu),
+        workload_path=args.workload, workload_format=args.workload_format,
+        workload_domain=args.workload_domain,
+    )
+    print(json.dumps(report, indent=2, allow_nan=False))
+    return 0 if report["available"] else 2
+
+
 def cmd_workload(args: argparse.Namespace) -> int:
     from .workload import analyze_workload, import_telemetry
     report = (import_telemetry(args.input) if args.format == "telemetry"
@@ -771,6 +783,17 @@ def build_parser() -> argparse.ArgumentParser:
     psimd.add_argument("--function", required=True, help="Exact sampled function or inline identity")
     psimd.add_argument("--cpu", default="local", help="Same-ISA CPU model; not a runtime feature-support check")
     psimd.set_defaults(func=cmd_analyze_simd)
+
+    preview = sub.add_parser("review-simd", help="Review release SIMD, dependencies and workload evidence as conditional experiments")
+    preview.add_argument("--sampled-profile", required=True, help="discover --instructions JSON with retained binary and DWARF")
+    preview.add_argument("--source", required=True)
+    preview.add_argument("--function", required=True, help="Exact sampled function or inline identity")
+    preview.add_argument("--cpu", default="local", help="Same-ISA CPU model; not a runtime feature-support check")
+    preview.add_argument("--workload", required=True, help="Input corpus or telemetry attested by the caller to apply to this target")
+    preview.add_argument("--workload-format", choices=["json", "telemetry"], default="json")
+    preview.add_argument("--workload-domain", choices=["bytes", "json-strings", "json-structurals"], default="bytes",
+                         help="Caller-attested association to the target, not verified runtime correspondence")
+    preview.set_defaults(func=cmd_review_simd)
 
     pwork = sub.add_parser("workload", help="Collect lexical input distributions or import instrumented telemetry")
     pwork.add_argument("input")

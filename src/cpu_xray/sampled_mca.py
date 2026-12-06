@@ -88,7 +88,8 @@ def _sha256(path: Path) -> str:
 
 
 def _clean(text: str) -> str:
-    text = re.sub(r"\s*<[^>]*>", "", text)
+    # Demangled annotations may contain nested C++ template brackets.
+    text = re.sub(r"\s+<.*>", "", text)
     return re.sub(r"(?:;.*|//.*|\s+#\s+.*)$", "", text).strip()
 
 
@@ -608,6 +609,7 @@ def select_sampled_region(profile_path: str | Path, function_name: str, source_p
         calls = []
         call_sites = []
         counter_branches = []
+        pc_relocations = []
         for item, instruction in zip(chosen, cleaned):
             flow = _flow(instruction)
             op, _ = _split_instruction(instruction)
@@ -623,6 +625,17 @@ def select_sampled_region(profile_path: str | Path, function_name: str, source_p
                         "target_symbol": symbols.get(target) if target is not None and target in instructions else None,
                     })
             elif not flow:
+                if isa == "aarch64" and op in ("adr", "adrp"):
+                    # Disassemblers print absolute targets. MCA assembles at a
+                    # different PC: retain the original encodable displacement.
+                    _, operands = _split_instruction(instruction)
+                    destination, target = operands.rsplit(",", 1)
+                    if re.fullmatch(r"\s*0x[0-9a-fA-F]+\s*", target):
+                        base = item.address & ~0xfff if op == "adrp" else item.address
+                        normalized = f"{op} {destination.strip()}, #{int(target, 16) - base}"
+                        pc_relocations.append({"address": hex(item.address), "original": instruction,
+                                               "mca_instruction": normalized})
+                        instruction = normalized
                 payload.extend(_sanitize_mca_insns([instruction]))
         if not payload:
             raise ValueError("Sampled cycle has no MCA instruction payload")
@@ -649,6 +662,7 @@ def select_sampled_region(profile_path: str | Path, function_name: str, source_p
             "call_sites": call_sites,
             "counter_branch_addresses": counter_branches,
             "mca_control_flow_policy": "ordinary branches omitted; calls and counter-updating branches retained and unsupported; no branch-edge frequencies inferred",
+            "mca_pc_relative_relocations": pc_relocations,
             "rankable": not calls and not counter_branches,
         })
         result.available = True
