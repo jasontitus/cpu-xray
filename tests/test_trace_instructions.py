@@ -231,7 +231,8 @@ class TestInstructionTrace(unittest.TestCase):
                         return SimpleNamespace(returncode=54, stderr="")
                     raise subprocess.TimeoutExpired(argv, 15)
                 partial = HotspotReport(mode="xctrace:instructions", total_weight=17, weight_unit="samples")
-                with patch("cpu_xray.trace_instructions.exec_with_counters", return_value=counters), \
+                with patch("cpu_xray.trace_instructions.platform.system", return_value="Darwin"), \
+                     patch("cpu_xray.trace_instructions.exec_with_counters", return_value=counters), \
                      patch("cpu_xray.trace_instructions.subprocess.run", side_effect=run), \
                      patch("cpu_xray.trace_instructions.parse_instruction_trace", return_value=partial) as parse:
                     report = discover_hot_instructions_live(["/tmp/bench"], debug_file="/symbols/bench.dSYM")

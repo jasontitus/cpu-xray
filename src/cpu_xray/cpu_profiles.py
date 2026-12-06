@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, fields, replace
 import platform
 import subprocess
+from pathlib import Path
 from typing import Any
 
 
@@ -41,16 +42,23 @@ class CPUProfile:
     specification_fields: tuple[str, ...] = ()
     sources: tuple[str, ...] = ()
     model_notes: tuple[str, ...] = ()
+    # Fields read from the running host (Linux sysfs topology/cache sizes) when a
+    # microarchitecture-level profile is resolved as `local`. Never product specs.
+    host_measured_fields: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
         identity = {"cpu_id", "display_name", "isa", "uarch_family", "llvm_mtriple",
-                    "llvm_mcpu", "specification_fields", "sources", "model_notes"}
+                    "llvm_mcpu", "specification_fields", "sources", "model_notes",
+                    "host_measured_fields"}
         data["provenance"] = {
-            "kind": "static_model_not_host_measurement",
+            "kind": "static_model_not_host_measurement" if not self.host_measured_fields
+            else "static_model_with_host_topology",
             "specification_fields": list(self.specification_fields),
+            "host_measured_fields": list(self.host_measured_fields),
             "assumed_fields": [f.name for f in fields(self)
-                               if f.name not in identity and f.name not in self.specification_fields],
+                               if f.name not in identity and f.name not in self.specification_fields
+                               and f.name not in self.host_measured_fields],
             "sources": list(self.sources),
             "limitations": list(self.model_notes),
         }
@@ -361,6 +369,57 @@ CPU_PROFILES: dict[str, CPUProfile] = {
     ),
 }
 
+# Microarchitecture-level server profiles. Core counts and cache capacities vary
+# by SKU (and by VM shape), so they are overlaid from host sysfs when resolved as
+# `local`; the values here are placeholders for explicit cross-target analysis.
+CPU_PROFILES["intel_sapphirerapids"] = CPUProfile(
+    cpu_id="intel_sapphirerapids",
+    display_name="Intel Xeon Scalable 4th Gen (Sapphire Rapids, Golden Cove cores)",
+    isa="x86_64",
+    uarch_family="intel_golden_cove_server",
+    llvm_mtriple="x86_64-unknown-linux-gnu",
+    llvm_mcpu="sapphirerapids",
+    p_cores=56,
+    e_cores=0,
+    decode_width=6,
+    rob_entries=512,
+    simd_width_bits=512,
+    simd_pipes=2,
+    simd_extensions=("AVX2", "AVX512F", "AVX512BW", "AVX512VBMI", "AVX512VBMI2", "AVX512FP16",
+                     "BMI2", "GFNI", "VPCLMULQDQ", "AMX"),
+    l1i_kb=32,
+    l1d_kb=48,
+    l2_kb=2048,
+    l3_or_slc_mb=105.0,
+    cache_line_bytes=64,
+    mshrs_per_core=16,
+    loads_per_cycle=3.0,
+    stores_per_cycle=2.0,
+    l1d_latency_cycles=5.0,
+    l2_latency_cycles=16.0,
+    l3_slc_latency_cycles=110.0,
+    dram_latency_ns=110.0,
+    single_core_bw_gbs=20.0,
+    package_dram_bw_gbs=307.0,
+    branch_mispredict_cycles=17.0,
+    peak_ghz=3.8,
+    model_notes=(
+        "Microarchitecture-level model selected by CPUID family/model, not by product SKU.",
+        "Mesh L3 and DRAM latencies, bandwidths and peak clock are unverified model assumptions.",
+        "512-bit operations issue on two vector pipes (ports 0+1 fused and 5); narrower vectors use three.",
+    ),
+)
+CPU_PROFILES["intel_emeraldrapids"] = replace(
+    CPU_PROFILES["intel_sapphirerapids"],
+    cpu_id="intel_emeraldrapids",
+    display_name="Intel Xeon Scalable 5th Gen (Emerald Rapids, Raptor Cove cores)",
+    uarch_family="intel_raptor_cove_server",
+    llvm_mcpu="emeraldrapids",
+    p_cores=64,
+    l3_or_slc_mb=320.0,
+    peak_ghz=3.9,
+)
+
 # Graviton4 shares the core target, not Grace's socket topology or memory system.
 CPU_PROFILES["graviton4"] = replace(
     CPU_PROFILES["neoverse_v2"],
@@ -397,7 +456,94 @@ HOST_ALIASES: dict[str, str] = {
     "zen5": "amd_zen5",
     "graviton4": "graviton4",
     "grace": "neoverse_v2",
+    "spr": "intel_sapphirerapids",
+    "sapphirerapids": "intel_sapphirerapids",
+    "emr": "intel_emeraldrapids",
+    "emeraldrapids": "intel_emeraldrapids",
 }
+
+# (vendor_id, cpu family, model) -> microarchitecture profile. Matched only on
+# exact CPUID identity; unknown models stay unsupported rather than guessed.
+_LINUX_UARCH_MODELS: dict[tuple[str, int, int], str] = {
+    ("GenuineIntel", 6, 143): "intel_sapphirerapids",
+    ("GenuineIntel", 6, 207): "intel_emeraldrapids",
+}
+_UARCH_LEVEL_PROFILES = frozenset(_LINUX_UARCH_MODELS.values())
+
+
+def _linux_cpuinfo() -> dict[str, str]:
+    """First processor block of /proc/cpuinfo, keys lower-cased."""
+    info: dict[str, str] = {}
+    with open("/proc/cpuinfo", encoding="utf-8") as f:
+        for line in f:
+            if not line.strip():
+                if info:
+                    break
+                continue
+            key, sep, value = line.partition(":")
+            if sep:
+                info.setdefault(key.strip().lower(), value.strip())
+    return info
+
+
+def _sysfs_int(path: Path) -> int | None:
+    try:
+        return int(path.read_text().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def _sysfs_cache_kb(cpu_dir: Path, level: int, kind: str | None) -> int | None:
+    for index in sorted(cpu_dir.glob("cache/index*")):
+        if _sysfs_int(index / "level") != level:
+            continue
+        try:
+            cache_type = (index / "type").read_text().strip()
+            size = (index / "size").read_text().strip()
+        except OSError:
+            continue
+        if kind is not None and cache_type not in (kind, "Unified"):
+            continue
+        multiplier = {"K": 1, "M": 1024, "G": 1024 * 1024}.get(size[-1:].upper())
+        try:
+            return int(size[:-1]) * multiplier if multiplier else int(size) // 1024
+        except ValueError:
+            return None
+    return None
+
+
+def _overlay_host_topology(profile: CPUProfile, sysfs_root: Path = Path("/sys/devices/system/cpu")) -> CPUProfile:
+    """Replace SKU-dependent fields with this host's sysfs values where readable."""
+    updates: dict[str, Any] = {}
+    cpu0 = sysfs_root / "cpu0"
+    for field_name, level, kind in (("l1i_kb", 1, "Instruction"), ("l1d_kb", 1, "Data"), ("l2_kb", 2, None)):
+        value = _sysfs_cache_kb(cpu0, level, kind)
+        if value:
+            updates[field_name] = value
+    l3 = _sysfs_cache_kb(cpu0, 3, None)
+    if l3:
+        updates["l3_or_slc_mb"] = round(l3 / 1024.0, 3)
+    line = _sysfs_int(cpu0 / "cache" / "index0" / "coherency_line_size")
+    if line:
+        updates["cache_line_bytes"] = line
+    cores = set()
+    for cpu in sysfs_root.glob("cpu[0-9]*"):
+        package = _sysfs_int(cpu / "topology" / "physical_package_id")
+        core = _sysfs_int(cpu / "topology" / "core_id")
+        if package is not None and core is not None:
+            cores.add((package, core))
+    if cores:
+        updates["p_cores"] = len(cores)
+        updates["e_cores"] = 0
+    if not updates:
+        return profile
+    return replace(
+        profile,
+        **updates,
+        host_measured_fields=tuple(sorted(updates)),
+        model_notes=(*profile.model_notes,
+                     "Core count and cache capacities were read from this host's sysfs (VM shapes may differ from bare-metal SKUs)."),
+    )
 
 
 def detect_local_cpu_id() -> str:
@@ -421,14 +567,16 @@ def detect_local_cpu_id() -> str:
             return apple_products[brand]
     elif sysname == "linux":
         try:
-            with open("/proc/cpuinfo", encoding="utf-8") as f:
-                for line in f:
-                    key, sep, value = line.partition(":")
-                    if sep and key.strip().lower() in ("model name", "hardware"):
-                        brand = value.strip().lower()
-                        break
+            cpuinfo = _linux_cpuinfo()
         except OSError as exc:
             raise ValueError(f"Cannot detect local CPU profile: {exc}") from exc
+        brand = (cpuinfo.get("model name") or cpuinfo.get("hardware") or "").lower()
+        try:
+            identity = (cpuinfo.get("vendor_id", ""), int(cpuinfo.get("cpu family", "")), int(cpuinfo.get("model", "")))
+        except ValueError:
+            identity = None
+        if identity in _LINUX_UARCH_MODELS:
+            return _LINUX_UARCH_MODELS[identity]
     products = {
         "amd ryzen 7 7700x 8-core processor": "amd_zen4",
         "amd ryzen 7 9700x 8-core processor": "amd_zen5",
@@ -441,12 +589,20 @@ def detect_local_cpu_id() -> str:
     raise ValueError(f"Unsupported local CPU {brand or 'unknown'!r}; select an explicit CPU model")
 
 
+def _local_profile() -> CPUProfile:
+    cpu_id = detect_local_cpu_id()
+    profile = CPU_PROFILES[cpu_id]
+    if cpu_id in _UARCH_LEVEL_PROFILES and platform.system().lower() == "linux":
+        profile = _overlay_host_topology(profile)
+    return profile
+
+
 def resolve_cpu_profile(name_or_host: str | None = None) -> CPUProfile:
     if name_or_host is None:
-        return CPU_PROFILES[detect_local_cpu_id()]
+        return _local_profile()
     key = name_or_host.strip().lower()
     if key in ("auto", "local", "host"):
-        return CPU_PROFILES[detect_local_cpu_id()]
+        return _local_profile()
     if key in CPU_PROFILES:
         return CPU_PROFILES[key]
     if key in HOST_ALIASES:

@@ -21,6 +21,7 @@ from dataclasses import asdict, dataclass, field
 import math
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import subprocess
@@ -570,8 +571,19 @@ def discover_hotspots_live(
     top_k: int = 12,
     include_system: bool = False,
     warmup_seconds: float = 0.0,
+    call_graph: str = "dwarf",
+    trace_output: str | Path | None = None,
 ) -> HotspotReport:
-    """Measure whole-process counters separately, then sample one PID after an explicit startup delay."""
+    """Measure whole-process counters separately, then sample one PID after an explicit startup delay.
+
+    On Linux the sampler is `perf record` (see `linux_perf.discover_hotspots_perf`).
+    """
+    if platform.system() == "Linux":
+        from .linux_perf import discover_hotspots_perf
+
+        return discover_hotspots_perf(argv, cwd=cwd, sample_seconds=sample_seconds, top_k=top_k,
+                                      include_system=include_system, warmup_seconds=warmup_seconds,
+                                      call_graph=call_graph, trace_output=trace_output)
     sample_seconds = max(1, int(sample_seconds))
     if not math.isfinite(warmup_seconds) or warmup_seconds < 0:
         raise ValueError("warmup_seconds must be finite and nonnegative")

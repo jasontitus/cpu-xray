@@ -20,7 +20,7 @@ from typing import Any
 from uuid import uuid4
 
 from . import __version__
-from .profiler import _exec_runner, accepts_optimization, run_abba_comparison, uncertainty_supports_gain
+from .profiler import _exec_runner, accepts_optimization, normalize_cpu_list, run_abba_comparison, uncertainty_supports_gain
 from .work_metrics import normalize_comparison, validate_work
 
 
@@ -77,6 +77,11 @@ def run_experiment_matrix(manifest_path: str | Path, bundle_path: str | Path) ->
     for name, value in (("timeout_seconds", timeout), ("wait_quiet_seconds", quiet_wait)):
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0 or (name == "timeout_seconds" and value == 0):
             raise ValueError(f"Invalid {name}")
+    pin_cpu = spec.get("pin_cpu")
+    try:
+        pin_cpu = normalize_cpu_list(pin_cpu)
+    except ValueError as exc:
+        raise ValueError(f"Invalid pin_cpu: {exc}") from exc
     candidate_ids = []
     for candidate in candidates:
         if not isinstance(candidate, dict):
@@ -218,7 +223,7 @@ def run_experiment_matrix(manifest_path: str | Path, bundle_path: str | Path) ->
             result = run_abba_comparison(
                 [str(base_binary), *args], [str(binary), *args], rounds=count,
                 cwd=root, fixed_work=True, timeout_s=timeout, wait_quiet_s=quiet_wait,
-                control=True,
+                control=True, pin_cpu=pin_cpu,
             )
             row["measurement"] = result.to_dict()
             if "work" in case:

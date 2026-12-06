@@ -33,6 +33,7 @@ from .hotspot import (
     parse_xctrace_bundle,
 )
 from .trace_instructions import discover_hot_instructions_live
+from .linux_perf import is_perf_data, parse_perf_hotspots, parse_perf_instruction_data
 from .ir_asm_analyzer import analyze_source_function
 from .profiler import accepts_optimization, query_host_status, run_abba_comparison, run_memory_hierarchy_probe
 from .source_edit import apply_source_replacement
@@ -64,6 +65,10 @@ def cmd_discover(args: argparse.Namespace) -> int:
     cmd_argv = list(args.command or [])
     if cmd_argv and cmd_argv[0] == "--":
         cmd_argv = cmd_argv[1:]
+    # A saved perf.data capture is analyzed whole unless --seconds is given.
+    import_seconds = args.seconds
+    if args.seconds is None:
+        args.seconds = 1
 
     error = ""
     if args.instructions:
@@ -74,22 +79,36 @@ def cmd_discover(args: argparse.Namespace) -> int:
         elif args.trace and not args.binary:
             error = "--trace with --instructions requires --binary for the matching release artifact."
         elif args.include_system:
-            error = "--include-system is only supported by default live stack sampling."
+            error = "--include-system is only supported by default live stack sampling or perf.data import."
     if args.binary and not (args.instructions and args.trace):
         error = "--binary requires --instructions and --trace."
     if args.debug_file is not None and not args.instructions:
         error = "--debug-file requires --instructions."
-    if args.trace_output and not (args.instructions and cmd_argv and not args.trace):
-        error = "--trace-output requires --instructions with a live command."
-    if args.include_system and (args.instructions or args.trace or args.source_dir or not cmd_argv):
-        error = "--include-system is only supported by default live stack sampling."
+    if args.trace_output and not (cmd_argv and not args.trace and (args.instructions or sys.platform.startswith("linux"))):
+        error = ("--trace-output requires a live command (with --instructions on macOS; "
+                 "Linux saves the perf.data capture for either mode).")
+    if args.include_system and (args.instructions or args.source_dir
+                                or (args.trace and not is_perf_data(args.trace))
+                                or not (cmd_argv or args.trace)):
+        error = "--include-system is only supported by default live stack sampling or perf.data import."
     if args.table is not None and (not args.trace or args.instructions):
         error = "--table is only supported by aggregate --trace import."
+    if args.table is not None and args.trace and is_perf_data(args.trace):
+        error = "--table applies to Instruments traces, not perf.data captures."
     if error:
         print(f"Error: {error}", file=sys.stderr)
         return 2
 
-    if args.trace:
+    if args.trace and is_perf_data(args.trace):
+        if args.instructions:
+            rep = parse_perf_instruction_data(
+                args.trace, args.binary, warmup_seconds=args.warmup_seconds,
+                sample_seconds=import_seconds, top_k=args.top, debug_file=args.debug_file,
+            )
+        else:
+            rep = parse_perf_hotspots(args.trace, top_k=args.top, include_system=args.include_system,
+                                      warmup_seconds=args.warmup_seconds, sample_seconds=import_seconds)
+    elif args.trace:
         if args.instructions:
             rep = parse_xctrace_bundle(
                 args.trace, table="auto", top_k=args.top,
@@ -108,6 +127,7 @@ def cmd_discover(args: argparse.Namespace) -> int:
             top_k=args.top,
             trace_output=args.trace_output,
             debug_file=args.debug_file,
+            call_graph=args.call_graph,
         )
     elif cmd_argv:
         rep = discover_hotspots_live(
@@ -117,6 +137,8 @@ def cmd_discover(args: argparse.Namespace) -> int:
             top_k=args.top,
             include_system=args.include_system,
             warmup_seconds=args.warmup_seconds,
+            call_graph=args.call_graph,
+            trace_output=args.trace_output,
         )
     elif args.source_dir:
         rep = discover_static_candidates(args.source_dir, top_k=args.top, entry_fn=args.entry or None)
@@ -406,12 +428,39 @@ def cmd_abba(args: argparse.Namespace) -> int:
         fixed_work=args.fixed_work,
         wait_quiet_s=args.wait_quiet_seconds,
         control=args.control,
+        pin_cpu=args.pin_cpu,
     )
     report = res.to_dict()
     if work is not None:
         report["normalized_work"] = normalize_comparison(report, work)
     print(json.dumps(report, indent=2))
     return 0 if res.ok else 2
+
+
+def cmd_simulate(args: argparse.Namespace) -> int:
+    from .cachegrind import compare_simulations, render_simulation, simulate_command
+
+    cmd_argv = list(args.command or [])
+    if cmd_argv and cmd_argv[0] == "--":
+        cmd_argv = cmd_argv[1:]
+    if bool(args.base) != bool(args.cand):
+        print("Error: --base and --cand must be given together.", file=sys.stderr)
+        return 2
+    if args.base and cmd_argv:
+        print("Error: use either `-- <cmd>` or --base/--cand, not both.", file=sys.stderr)
+        return 2
+    if args.base:
+        base = simulate_command(shlex.split(args.base), cwd=args.cwd, top_k=args.top)
+        cand = simulate_command(shlex.split(args.cand), cwd=args.cwd, top_k=args.top)
+        result = compare_simulations(base, cand, top_k=args.top)
+        print(json.dumps(result, indent=2))
+        return 0 if result["available"] else 2
+    if not cmd_argv:
+        print("Error: provide `-- <fixed-work command>` or --base/--cand.", file=sys.stderr)
+        return 2
+    report = simulate_command(cmd_argv, cwd=args.cwd, top_k=args.top)
+    print(json.dumps(report.to_dict(), indent=2) if args.json else render_simulation(report, top_k=args.top))
+    return 0 if report.available else 2
 
 
 def cmd_experiment(args: argparse.Namespace) -> int:
@@ -680,17 +729,20 @@ def build_parser() -> argparse.ArgumentParser:
     pdisc = sub.add_parser("discover", help="Outer Layer Step 1: Discover hot functions & Amdahl leverage from live command, `.trace`, or source tree")
     pdisc.add_argument("--source-dir", default="", help="Source directory for static candidate scan")
     pdisc.add_argument("--entry", default="", help="Optional entry API function name to restrict `--source-dir` static scan to reachable call graph")
-    pdisc.add_argument("--trace", default="", help="Path to Instruments `.trace` bundle")
+    pdisc.add_argument("--trace", default="", help="Path to an Instruments `.trace` bundle (macOS) or a `perf.data` capture (Linux)")
     pdisc.add_argument("--table", default=None, help="Aggregate trace schema (`auto`, `cpu-profile`, `time-profile`, `CountingModeSamples`); requires --trace without --instructions")
-    pdisc.add_argument("--instructions", action="store_true", help="Resolve raw Time Profiler sampled PCs to matching release instructions and DWARF inline chains")
-    pdisc.add_argument("--binary", default=None, help="Matching release Mach-O artifact for --trace --instructions (UUID and architecture must match)")
-    pdisc.add_argument("--debug-file", default=None, help="Matching DWARF file or .dSYM bundle for live/saved --instructions; UUID and architecture must match")
-    pdisc.add_argument("--trace-output", default=None, help="Save the live --instructions Time Profiler capture to this .trace bundle")
+    pdisc.add_argument("--instructions", action="store_true", help="Resolve raw sampled PCs (Time Profiler on macOS, perf on Linux) to matching release instructions and DWARF inline chains")
+    pdisc.add_argument("--binary", default=None, help="Matching release Mach-O/ELF artifact for --trace --instructions (UUID/build-id and architecture must match)")
+    pdisc.add_argument("--debug-file", default=None, help="Matching DWARF file, .dSYM bundle or ELF .debug file for live/saved --instructions; UUID/build-id and architecture must match")
+    pdisc.add_argument("--trace-output", default=None, help="Save the live capture (.trace bundle on macOS, perf.data on Linux)")
+    pdisc.add_argument("--call-graph", choices=("dwarf", "fp", "none"), default="dwarf",
+                       help="Linux perf unwinding for inclusive shares and native callers (default: dwarf)")
     pdisc.add_argument("--cwd", default=None, help="Working directory for live target command")
-    pdisc.add_argument("--seconds", type=_positive_int, default=1, help="Sampling duration in seconds")
+    pdisc.add_argument("--seconds", type=_positive_int, default=None,
+                       help="Sampling duration in seconds (default 1; a perf.data import is analyzed whole unless given)")
     pdisc.add_argument("--warmup-seconds", type=_nonnegative_float, default=0.0, help="Delay sampling until this many seconds after launching the target")
     pdisc.add_argument("--top", type=_positive_int, default=10, help="Number of top hotspots to report")
-    pdisc.add_argument("--include-system", action="store_true", help="Include dyld/libsystem frames")
+    pdisc.add_argument("--include-system", action="store_true", help="List dyld/libsystem (macOS) or kernel/libc/loader (Linux) frames; they always stay in the denominator")
     pdisc.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     pdisc.add_argument("command", nargs=argparse.REMAINDER, help="Live command after `--` (e.g. `-- ./lz4r-bench spin ...`)")
     pdisc.set_defaults(func=cmd_discover)
@@ -739,7 +791,7 @@ def build_parser() -> argparse.ArgumentParser:
     pt.set_defaults(func=cmd_diff_test)
 
     pab = sub.add_parser("abba", help="Compare equal fixed work using directly executed benchmark binaries",
-                         description="ABBA requires equal fixed iterations/inputs, not equal durations. Execute benchmark binaries directly, not shell wrappers that spawn children: counters cover only the direct child.")
+                         description="ABBA requires equal fixed iterations/inputs, not equal durations. Execute benchmark binaries directly, not shell wrappers that spawn children: macOS counters cover only the direct child; Linux perf_event counters inherit to descendants.")
     pab.add_argument("--base", required=True, help="Direct baseline binary command performing fixed work")
     pab.add_argument("--cand", required=True, help="Direct candidate binary command performing the same fixed work")
     pab.add_argument("--fixed-work", action="store_true", help="Confirm both commands perform equal fixed work (required for verification)")
@@ -749,6 +801,9 @@ def build_parser() -> argparse.ArgumentParser:
     pab.add_argument("--control", action="store_true",
                      help="Require baseline-vs-baseline A/A controls before and after comparison (needs --fixed-work)")
     pab.add_argument("--cwd", default=None, help="Working directory")
+    pab.add_argument("--pin-cpu", default=None, metavar="CPUS",
+                     help="Linux: bind every run to a logical CPU set, e.g. 2, 2,3 or 2-3 (sched_setaffinity), "
+                          "to reduce migration noise. Pin a set when the workload has helper threads.")
     pab.add_argument("--base-label", default="baseline")
     pab.add_argument("--cand-label", default="candidate")
     pab.add_argument("--bytes-per-operation", type=_nonnegative_int, default=None,
@@ -756,6 +811,20 @@ def build_parser() -> argparse.ArgumentParser:
     pab.add_argument("--operations", type=_positive_int, default=None,
                      help="Attested fixed operation count for whole-process normalization")
     pab.set_defaults(func=cmd_abba)
+
+    psim = sub.add_parser(
+        "simulate",
+        help="Exact instruction counts plus simulated branch/cache misses per function and line (Valgrind Cachegrind)",
+        description="Runs a FIXED-WORK command under Cachegrind. Useful where no hardware PMU is exposed (most VMs): "
+                    "instruction counts are exact; branch-predictor and cache results are simple models, not hardware "
+                    "events. Valgrind cannot run AVX-512 code. Diagnostic only, never release-timing acceptance.")
+    psim.add_argument("--base", default=None, help="Baseline fixed-work command for a count comparison")
+    psim.add_argument("--cand", default=None, help="Candidate fixed-work command for a count comparison")
+    psim.add_argument("--cwd", default=None, help="Working directory")
+    psim.add_argument("--top", type=_positive_int, default=15, help="Rows per ranking")
+    psim.add_argument("--json", action="store_true", help="Emit JSON for a single simulation")
+    psim.add_argument("command", nargs=argparse.REMAINDER, help="Fixed-work command after `--`")
+    psim.set_defaults(func=cmd_simulate)
 
     pexp = sub.add_parser("experiment", help="Freeze artifacts and screen a corpus matrix, then independently confirm one winner")
     pexp.add_argument("manifest", help="Version-1 JSON manifest; paths are relative to this file")
@@ -868,7 +937,7 @@ def build_parser() -> argparse.ArgumentParser:
         "c-harness",
         help="Zero-boilerplate C/C++ library call profiler, canary/roundtrip parity verifier & ABBA timer",
     )
-    pch.add_argument("sources", nargs="+", help="Baseline `.c`/`.cpp` implementation files (e.g. `../lz4/lib/lz4.c ../lz4/lib/lz4hc.c`)")
+    pch.add_argument("sources", nargs="+", help="Baseline `.c`/`.cpp` implementation files plus any `.S` assembly they need (e.g. `../lz4/lib/lz4.c ../lz4/lib/lz4hc.c`)")
     pch.add_argument("--call", required=True, help="C call expression over `(IN, IN_LEN, OUT, OUT_CAP)`, e.g. `LZ4_compress_HC((const char*)IN, (char*)OUT, (int)IN_LEN, (int)OUT_CAP, 1)`")
     pch.add_argument("--headers", default="", help="Comma-separated header names (auto-inferred from `.c` stems if omitted)")
     pch.add_argument("--include-dirs", default="", help="Comma-separated `-I` directories")

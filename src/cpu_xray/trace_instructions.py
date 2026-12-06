@@ -9,6 +9,7 @@ from __future__ import annotations
 import collections
 import math
 from pathlib import Path
+import platform
 import shutil
 import subprocess
 import tempfile
@@ -290,8 +291,16 @@ def parse_instruction_trace(trace_path, binary_path, *, warmup_seconds=0.0, samp
 
 def discover_hot_instructions_live(argv: list[str], *, cwd=None, sample_seconds=1,
                                    warmup_seconds=0.0, top_k=12, trace_output=None,
-                                   debug_file: str | Path | None = None) -> HotspotReport:
-    """Capture a launched process with Time Profiler; never sample a shell substitute."""
+                                   debug_file: str | Path | None = None,
+                                   call_graph: str = "dwarf") -> HotspotReport:
+    """Capture a launched process with Time Profiler (macOS) or perf (Linux); never sample a shell substitute."""
+    if platform.system() == "Linux":
+        from .linux_perf import discover_hot_instructions_perf
+
+        return discover_hot_instructions_perf(argv, cwd=cwd, sample_seconds=sample_seconds,
+                                              warmup_seconds=warmup_seconds, top_k=top_k,
+                                              trace_output=trace_output, debug_file=debug_file,
+                                              call_graph=call_graph)
     if not argv:
         raise ValueError("an executable command is required")
     if not math.isfinite(warmup_seconds) or warmup_seconds < 0:

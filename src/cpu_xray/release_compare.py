@@ -68,7 +68,7 @@ def _load(profile_path: str | Path, function_name: str, source_path: str | Path,
     provenance = region.provenance
     artifact = Path(provenance["artifact"])
     with artifact.open("rb") as stream:
-        metadata = sampled._read_macho(stream, provenance["architecture"])
+        metadata = sampled._read_image(stream, provenance["architecture"])
     if metadata.image_uuid != provenance["image_uuid"]:
         raise ValueError("Release Mach-O identity changed after selection")
     document = json.loads(profile.read_text(), object_pairs_hook=selection._unique_object,
