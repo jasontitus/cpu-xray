@@ -12,7 +12,7 @@ trial.
 |---|---|---|---|---|
 | [rust-base64](https://github.com/marshallpierce/rust-base64) 0.23.1+ | Rust | decode 64 KiB × 4000 | one validity check per 8 bytes | **1.14× faster** [1.096, 1.138] |
 | [zigimg](https://github.com/zigimg/zigimg) (Zig 0.17.1) | Zig | decode 1600×1200 PNG × 6 | slicing-by-8 IDAT CRC-32 | **1.09× faster** [1.068, 1.094], A/A passed |
-| [Python-Markdown](https://github.com/Python-Markdown/markdown) 3.11.4+ | Python 3.13 | render 400-section doc × 3 | snapshot inline-pattern registry | see below |
+| [Python-Markdown](https://github.com/Python-Markdown/markdown) 3.11.4+ | Python 3.13 | render 400-section doc × 3 | snapshot inline-pattern registry | **no resolvable change**: 1.009× [0.990, 1.047], A/A control failed |
 
 All candidates produce byte-identical output and pass the projects' own test
 suites (rust-base64: 285 tests; zigimg: 527 tests with the fixture suite;
@@ -148,7 +148,26 @@ iteration. `Registry.__getitem__` re-checks the sort order and key type on
 each call. The patch takes one sorted snapshot (`list(self.inlinePatterns)`)
 per call.
 
-PYTHON_RESULTS
+**Result.** 50 ABBA rounds with A/A controls, pinned to one CPU:
+
+| | CPU-time ratio | 95% paired interval |
+|---|---:|---|
+| A/A control before | 1.037 | [1.005, 1.061]: **failed** (excludes 1.0) |
+| Candidate vs baseline | 1.009 | [0.990, 1.047] |
+| A/A control after | 0.979 | [0.972, 1.012]: passed |
+
+Run-to-run variation was 14% (CPython in this VM). The before control
+found a 3.7% "difference" between two identical copies, so cpu-xray
+reported `CPU_TIME_CONTROL_FAILED` rather than a speedup. That is the
+right call: the candidate's interval spans 1.0, and any real gain is below
+what this host can resolve (about 3–6%, the controls' widths). The
+indexing overhead was real, but `Registry.__getitem__` was only 4.9% of
+the samples, and the snapshot removes part of that.
+
+This trial tested the profiler more than the optimization. Before the
+fix, `discover` could not name a single Python function. After it, the
+ranking pointed at the right code. The comparison then refused to claim a
+win that the noise could not support.
 
 ## What still limits cpu-xray here
 
