@@ -9,6 +9,7 @@ from pathlib import Path
 import random
 import shutil
 import signal
+import stat
 import statistics
 import subprocess
 import sys
@@ -345,7 +346,7 @@ def uncertainty_supports_gain(result: ABBAResult) -> bool:
 def _exec_runner(cmd: list[str], timeout_s: float, *, cwd: str | Path | None = None,
                  env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
     """Own and clean the workload group on completion, timeout, or interruption."""
-    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           text=True, start_new_session=True, cwd=cwd, env=env) as proc:
         try:
             stdout, stderr = proc.communicate(timeout=timeout_s)
@@ -388,6 +389,20 @@ def normalize_cpu_list(value: int | str | list[int] | None) -> str | None:
         raise ValueError("pin_cpu entries must be between 0 and 65535")
     return ",".join(str(cpu) for cpu in sorted(cpus))
 
+def safe_unlink_regular(path: str | Path) -> None:
+    """Unlink ``path`` ONLY if ``lstat`` proves it is a regular non-symlink file (TOCTOU-safe)."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(st.st_mode):
+        return
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        return
+
+
 
 def exec_with_counters(
     argv: list[str],
@@ -397,6 +412,8 @@ def exec_with_counters(
     stdout_path: str | Path | None = None,
     timeout_s: float = 60.0,
     pin_cpu: int | str | list[int] | None = None,
+    env: dict[str, str] | None = None,
+    clean_outputs: list[Path] | None = None,
 ) -> ExecSample:
     """Execute `argv` once under `cpu_runner exec` and return hardware PMU counters.
 
@@ -406,6 +423,9 @@ def exec_with_counters(
     helper threads: one CPU serializes them and distorts timing.
     """
     pin_cpu = normalize_cpu_list(pin_cpu)
+    if clean_outputs:
+        for out_p in clean_outputs:
+            safe_unlink_regular(out_p)
     try:
         runner = build_cpu_runner()
         cmd = [str(runner), "exec"]
@@ -417,7 +437,7 @@ def exec_with_counters(
             cmd.extend(["--pin-cpu", str(pin_cpu)])
         cmd.append("--")
         cmd.extend(argv)
-        proc = _exec_runner(cmd, timeout_s)
+        proc = _exec_runner(cmd, timeout_s, env=env)
     except subprocess.TimeoutExpired as exc:
         return ExecSample(
             label=label, exit_code=124, wall_ms=0.0, cycles=0, instructions=0,
@@ -565,6 +585,8 @@ def run_abba_comparison(
     wait_quiet_s: float = 0.0,
     control: bool = False,
     pin_cpu: int | str | list[int] | None = None,
+    env: dict[str, str] | None = None,
+    clean_outputs: list[Path] | None = None,
 ) -> ABBAResult:
     """Compare directly executed binaries; fixed_work attests equal iteration/input work, not equal time."""
     if not math.isfinite(wait_quiet_s) or wait_quiet_s < 0:
@@ -620,7 +642,8 @@ def run_abba_comparison(
         result = run_abba_comparison(
             baseline_argv, baseline_argv, rounds=rounds, warmup=warmup, cwd=cwd,
             baseline_label=f"{phase}_baseline_A", candidate_label=f"{phase}_baseline_B",
-            fixed_work=True, timeout_s=timeout_s, pin_cpu=pin_cpu,
+            fixed_work=True, timeout_s=timeout_s, pin_cpu=pin_cpu, env=env,
+            clean_outputs=clean_outputs,
         )
         controls.append(result)
         passed = (
@@ -664,7 +687,8 @@ def run_abba_comparison(
     if warmup:
         warmups: list[ExecSample] = []
         for label, argv in ((baseline_label, baseline_argv), (candidate_label, candidate_argv)):
-            sample = exec_with_counters(argv, label=f"{label}_warmup", cwd=cwd, timeout_s=timeout_s, pin_cpu=pin_cpu)
+            sample = exec_with_counters(argv, label=f"{label}_warmup", cwd=cwd, timeout_s=timeout_s,
+                                        pin_cpu=pin_cpu, env=env, clean_outputs=clean_outputs)
             warmups.append(sample)
             if sample.exit_code != 0:
                 return failed(warmups, 0, f"{sample.label}: {sample.error or f'exited with code {sample.exit_code}'}")
@@ -687,7 +711,8 @@ def run_abba_comparison(
              (candidate_label, candidate_argv, cand_samples)]
         )
         for lbl, argv, bucket in order:
-            s = exec_with_counters(argv, label=lbl, cwd=cwd, timeout_s=timeout_s, pin_cpu=pin_cpu)
+            s = exec_with_counters(argv, label=lbl, cwd=cwd, timeout_s=timeout_s,
+                                   pin_cpu=pin_cpu, env=env, clean_outputs=clean_outputs)
             samples.append(s)
             if s.exit_code != 0:
                 return failed(samples, r + 1, f"{lbl}: {s.error or f'exited with code {s.exit_code}'}")

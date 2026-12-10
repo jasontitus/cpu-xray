@@ -223,9 +223,10 @@ def _parse_records(stdout: str) -> list[dict[str, Any]]:
     return records
 
 
-def _run_process(command: list[str], timeout: float) -> tuple[subprocess.CompletedProcess[str] | None, str | None, str]:
+def _run_process(command: list[str], timeout: float, *,
+                 env: dict[str, str] | None = None) -> tuple[subprocess.CompletedProcess[str] | None, str | None, str]:
     try:
-        process = _exec_runner(command, timeout)
+        process = _exec_runner(command, timeout, env=env)
     except subprocess.TimeoutExpired:
         return None, "TIMEOUT", f"Process exceeded {timeout:g} seconds"
     except (OSError, UnicodeError) as exc:
@@ -233,8 +234,9 @@ def _run_process(command: list[str], timeout: float) -> tuple[subprocess.Complet
     return process, None, ""
 
 
-def _probe(binary: Path, args: list[str], timeout: float) -> tuple[list[dict[str, Any]], str | None, str]:
-    process, category, error = _run_process([str(binary), *args], timeout)
+def _probe(binary: Path, args: list[str], timeout: float, *,
+           env: dict[str, str] | None = None) -> tuple[list[dict[str, Any]], str | None, str]:
+    process, category, error = _run_process([str(binary), *args], timeout, env=env)
     if process is None:
         return [], category, error
     try:
@@ -258,6 +260,7 @@ def _exact_capacity_checks(
     base_bin: Path, cand_bin: Path, base_rows: list[dict[str, Any]], timeout: float,
     corpus: str | None = None, allow_different_output: bool = False,
     candidate_rows: list[dict[str, Any]] | None = None,
+    env: dict[str, str] | None = None,
 ) -> tuple[list[dict[str, Any]], str | None, str]:
     probes = []
     candidate_lengths = {r["case"]: r["ret"] for r in candidate_rows or []}
@@ -267,14 +270,14 @@ def _exact_capacity_checks(
         metadata = {"case": name, "capacity": capacity, "baseline_capacity": capacity,
                     "candidate_capacity": candidate_capacity}
         args = ["verify", name, str(capacity)] if corpus is None else ["verify", corpus, str(capacity), name]
-        base, category, error = _probe(base_bin, args, timeout)
+        base, category, error = _probe(base_bin, args, timeout, env=env)
         if category or base != [row]:
             probes.append(dict(metadata, available=False,
                                reason=category or "BASELINE_OUTPUT_CHANGED", detail=error,
                                warning="Baseline does not establish this capacity contract; candidate exact-capacity check unavailable."))
             continue
         args = ["verify", name, str(candidate_capacity)] if corpus is None else ["verify", corpus, str(candidate_capacity), name]
-        cand, category, error = _probe(cand_bin, args, timeout)
+        cand, category, error = _probe(cand_bin, args, timeout, env=env)
         matches = len(cand) == 1 and (allow_different_output or cand == base)
         probes.append(dict(metadata, available=True, passed=not category and matches))
         if category or not matches:

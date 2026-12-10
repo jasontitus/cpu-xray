@@ -17,7 +17,7 @@ import xml.etree.ElementTree as ET
 
 from .hotspot import HotspotEntry, HotspotReport, demangle_symbols, short_symbol_leaf
 from .linux_perf import _inline_project_index
-from .profiler import exec_with_counters
+from .profiler import exec_with_counters, safe_unlink_regular
 from .sampled_code import NativeCaller, read_artifact_identity, resolve_sampled_code
 
 
@@ -319,8 +319,10 @@ def parse_instruction_trace(trace_path, binary_path, *, warmup_seconds=0.0, samp
 
 def discover_hot_instructions_live(argv: list[str], *, cwd=None, sample_seconds=1,
                                    warmup_seconds=0.0, top_k=12, trace_output=None,
-                                   debug_file: str | Path | None = None,
-                                   call_graph: str = "dwarf") -> HotspotReport:
+                                  debug_file: str | Path | None = None,
+                                  call_graph: str = "dwarf",
+                                  clean_outputs: list[Path] | None = None,
+                                  timeout_s: float | None = None) -> HotspotReport:
     """Capture a launched process with Time Profiler (macOS) or perf (Linux); never sample a shell substitute."""
     if platform.system() == "Linux":
         from .linux_perf import discover_hot_instructions_perf
@@ -328,7 +330,8 @@ def discover_hot_instructions_live(argv: list[str], *, cwd=None, sample_seconds=
         return discover_hot_instructions_perf(argv, cwd=cwd, sample_seconds=sample_seconds,
                                               warmup_seconds=warmup_seconds, top_k=top_k,
                                               trace_output=trace_output, debug_file=debug_file,
-                                              call_graph=call_graph)
+                                              call_graph=call_graph, clean_outputs=clean_outputs,
+                                              timeout_s=timeout_s)
     if not argv:
         raise ValueError("an executable command is required")
     if not math.isfinite(warmup_seconds) or warmup_seconds < 0:
@@ -343,8 +346,10 @@ def discover_hot_instructions_live(argv: list[str], *, cwd=None, sample_seconds=
     command = [str(binary), *argv[1:]]
     if trace_output is not None and Path(trace_output).exists():
         raise ValueError("trace_output already exists; refusing to overwrite it")
+    probe_timeout = timeout_s if timeout_s is not None else max(30, warmup_seconds + sample_seconds + 10)
     counters = exec_with_counters(command, label="instruction_profile_probe", cwd=directory,
-                                  timeout_s=max(30, warmup_seconds + sample_seconds + 10))
+                                  timeout_s=probe_timeout,
+                                  clean_outputs=clean_outputs)
     if counters.exit_code:
         report = _unavailable(f"TARGET_FAILED: counter run exited with code {counters.exit_code}")
         report.exec_counters = counters
@@ -354,11 +359,14 @@ def discover_hot_instructions_live(argv: list[str], *, cwd=None, sample_seconds=
         duration = warmup_seconds + sample_seconds + 2  # allow recorder/launch startup before first periodic sample
         result = None
         failure = ""
+        if clean_outputs:
+            for out_p in clean_outputs:
+                safe_unlink_regular(out_p)
         try:
             result = subprocess.run(
                 ["xcrun", "xctrace", "record", "--template", "Time Profiler", "--time-limit", f"{duration:g}s",
                  "--output", str(trace), "--launch", "--", *command], cwd=str(directory),
-                capture_output=True, text=True, timeout=duration + 30,
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=duration + 30,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             failure = f"TRACE_CAPTURE_FAILED: {exc}"

@@ -7,6 +7,7 @@ Inspired by [`metal-xray`](https://github.com/jasontitus/metal-xray), `cpu-xray`
 - **[Architecture & Live `lz4r` Walkthrough](docs/ARCHITECTURE_AND_LZ4R_WALKTHROUGH.md)** — How the outer-to-inner funnel works and live measurements on `lz4r`.
 - **[LLM Harness Integration Guide](docs/LLM_HARNESS_GUIDE.md)** — End-to-end Python loop (`discover` -> `extract-chunk` -> `turn1` -> `diff-test`/`abba` -> `turn2`) and telemetry reference.
 - **[Historical `lz4r` Telemetry Receipt](docs/receipts/lz4r_xray_live_receipt.json)** — Original hardware counters, memory-latency ladder, and static/MCA profiles. Field names and modeling conclusions reflect the capture version, not current output; the receipt is not rewritten after classifier changes.
+- **[Sealed Compilation Provenance & Call-Sequence Replay](docs/PROVENANCE_AND_SEQUENCE_REPLAY.md)** — `metal-xray` transfer map, contract, progress, and adversarial review disposition.
 
 ---
 
@@ -14,7 +15,7 @@ Inspired by [`metal-xray`](https://github.com/jasontitus/metal-xray), `cpu-xray`
 
 Unlike GPU kernels (which are already isolated `kernel void` shaders with explicit `(grid, threads)` launch tuples), CPU hot paths live inside multi-thousand-line crates with thin-LTO inlining (`lto = "thin"`), generic monomorphization (`decode_core<const ...>`), stateful tables (`HcTables`), and crate-wide invariants (`#![forbid(unsafe_code)]`, MSRV).
 
-`cpu-xray` solves this with six zero-dependency modules:
+`cpu-xray` solves this with zero-dependency modules:
 
 - **`hotspot.py` — Outer-Layer Hotspot Discovery & Source Slicer:**
   - Profiles live commands via unprivileged PMU counters + `/usr/bin/sample` 1 ms DWARF stack sampling, imports Instruments `.trace` bundles (`cpu-profile`, `CountingModeSamples`, `MetricTable`), or scans source trees statically.
@@ -49,6 +50,16 @@ Unlike GPU kernels (which are already isolated `kernel void` shaders with explic
 - **`autotuner.py` & `benchmarks/run_llm_optimize.py` — Headless LLM Output Parser, Crate Splicer & Specialization Sweeper:**
   - Emits Turn-1 optimization prompts (`cpu-xray prompt`) instructing an LLM to return a `rust`/`c` replacement block + a ```` ```tuning [...] ``` ```` JSON array of compile-time `const`/`#define` tuples.
   - Parses LLM replies (`<think>`-tolerant), evaluates specializations in isolated workspace copies, and uses project build/test commands when provided. Synthetic target costs are provisional diagnostics, not substitutes for production builds. Only verified acceptance produces winner code; rejected candidates remain diagnostics. Application atomically replaces the source only if its expected contents still match.
+- **`compilation.py` — Sealed C/C++ Compilation Provenance:**
+  - Freezes a C/C++ compilation recipe (`objects` mode for library TUs without `main`, or `executable` mode), discovers and freezes only in-tree depfile headers (plus explicit `sources`, `headers`, `link_inputs`), hashes system headers and the compiler binary/`--version`, enforces strict finite compile/link flag allowlists and sanitized environments, and verifies bit-identical double-rebuild determinism (`-fdebug-compilation-dir=.`, `-ffile-prefix-map`, `ZERO_AR_DATE=1`, Darwin `-Wl,-oso_prefix`/`-Wl,-reproducible`).
+  - `prepare-candidate` rebuilds the sealed baseline first, substitutes declared TUs (by basename or explicit `sealed_rel=candidate_path` mapping) inside a fresh frozen workspace, enforces the sealed GNU Make depfile closure, and checks defined entrypoint symbols via `nm` (with C++ demangling). `verify-compilation` and `verify-candidate` re-verify every frozen file, absence of untracked workspace files, artifact, recipe field, and seal.
+- **`sequence.py` — Reproducible C/C++ Call-Sequence Record & Replay:**
+  - Records pure or stateful multi-step API call sequences using a source-level `-DCPU_XRAY_RECORD` driver hook (`trace.jsonl` + content-addressed `inputs/<sha>.bin` + sealed `sequence.json`), with embedded FIPS 180-4 SHA-256 and `diff_tester` FNV-1a-64 per-step oracles, `size_mode="ret"|"capacity"|"expr"` (`size_expr` for out-param length APIs), and 7-regime `_edge_corpora` verify-only pre-roll (`c-harness --call ... --corpus ... --record`).
+  - Generates a compact table-driven driver (sub-second compile and `<8 KiB` `.text` even at 2000 steps), reconstructs state from declared handle `init`/`reset`/`destroy` expressions, tests reset policies across 2 verify passes (at both record and replay time), stages verified inputs once into a private `0700` dir for zero-SHA-dilution calibrated `iters` ABBA under sanitized env, and isolates verify evidence onto a private inherited FD (`>= 3`) with a per-run nonce and completion sentinel.
+- **`autopilot.py` — High-Level One-Command Autonomous Loop (`hunt`, `iterate`, `confirm`, `status`):**
+  - Give it a single workload command (`cpu-xray hunt -- ./zstd -19 x.txt -o x.txt.zstd`): checks for local dynamic-library aliasing, freezes the baseline binary (+ `.dSYM`) outside the git repo (`/tmp/cpu-xray-hunts/...`), snapshots and auto-cleans created output files before/after trials (refusing destructive input-deleting or pre-existing overwritten outputs), profiles live hotspots, auto-detects the enclosing git repo & build command, and emits an LLM-ready `turn1_brief.md`.
+  - `cpu-xray iterate <session> --hypothesis "..." --rounds 5 --revert-on-reject --promote` locks the session, rebuilds via `/bin/sh -c`, rejects stale/no-op builds, verifies exact output/stdout parity (+ optional `--verify`), runs A/A-controlled palindromic hardware ABBA against the current promoted incumbent (requiring `accepts_optimization` + 95% paired bootstrap `uncertainty_supports_gain`), records durable `history.json` + `turn2_brief.md` coaching, and safely restores rejected tracked edits to the last clean/promoted checkpoint (verifying unchanged git `HEAD`).
+  - `cpu-xray confirm <session> --held-out "<args>" --test-cmd "<cmd>"` independently vets a promoted candidate before shipping: fresh cumulative A/A-controlled ABBA vs original frozen baseline (with 95% CI, RSS, energy), exact parity + `>= 0.98x` non-regression across `--held-out` inputs, and project/differential edge-case `--test-cmd` gates (receiving `$CPU_XRAY_BASELINE_BIN` and `$CPU_XRAY_CANDIDATE_BIN`), emitting a fail-closed `SHIP_READY` / `NEEDS_WORK` report (`confirm/confirm_brief.md`).
 - **`skills/cpu-xray/SKILL.md` — Installable Coding-Agent Skill:**
   - Plug-and-play agent runbook + [5-Regime Playbook](skills/cpu-xray/references/REGIME_PLAYBOOK.md) + zero-install `./scripts/cpu-xray` wrapper for Antigravity, Claude Code, and Codex (`ln -sfn $(pwd)/skills/cpu-xray ~/.agents/skills/cpu-xray`).
 
@@ -87,6 +98,13 @@ PYTHONPATH=src python3 -m unittest discover -s tests -p "test_*.py" -v
 ## CLI Quickstart (`cpu-xray`)
 
 ```bash
+# 0. High-level one-command autopilot: point at any CLI command, then iterate with an LLM or by hand
+cpu-xray hunt -- ./zstd -19 x.txt -o x.txt.zstd
+# (Edit the #1 hotspot shown in turn1_brief.md, then validate + controlled ABBA vs incumbent + log history:)
+cpu-xray iterate /tmp/cpu-xray-hunts/zstd-* --hypothesis "Unroll match loop 2x" --rounds 5 --revert-on-reject --promote
+cpu-xray confirm /tmp/cpu-xray-hunts/zstd-* --held-out "-19 other.txt -o /tmp/other.zst" --test-cmd "make test"
+cpu-xray status /tmp/cpu-xray-hunts/zstd-*
+
 # 1. Inspect host CPU/cache sysctls + run live Sattolo L1D/L2/SLC/DRAM latency ladder & MLP=8 probe
 cpu-xray host-status --mem-probe --max-kb 65536
 
@@ -119,7 +137,24 @@ cpu-xray c-harness ../lz4/lib/lz4.c ../lz4/lib/lz4hc.c \
   --candidate-sources ../lz4/lib/lz4.c,/tmp/cand_lz4hc.c \
   --call 'LZ4_compress_HC((const char*)IN, (char*)OUT, (int)IN_LEN, (int)OUT_CAP, 1)' \
   --corpus ../lz4r/testdata/silesia/dickens --rounds 3
+#    - Record a pure-API call sequence (7 edge regimes + corpus) or a stateful sequence spec with `-DCPU_XRAY_RECORD`:
+cpu-xray c-harness ../lz4/lib/lz4.c ../lz4/lib/lz4hc.c \
+  --call 'LZ4_compress_HC((const char*)IN, (char*)OUT, (int)IN_LEN, (int)OUT_CAP, 1)' \
+  --corpus ../lz4r/testdata/silesia/dickens --record results/lz4_seq
+cpu-xray sequence-validate results/lz4_seq/trace.jsonl
+#    - Replay a sealed sequence (verify only, `--control` A/A control-only, or candidate compare):
+cpu-xray c-harness ../lz4/lib/lz4.c ../lz4/lib/lz4hc.c --sequence results/lz4_seq --control --rounds 5
+#    - Unsealed compare requires the full TU list in `--candidate-sources`:
+cpu-xray c-harness ../lz4/lib/lz4.c ../lz4/lib/lz4hc.c --sequence results/lz4_seq \
+  --candidate-sources ../lz4/lib/lz4.c,/tmp/cand_lz4hc.c --rounds 5 --control
 
+#    - Seal a C/C++ compilation recipe (`mode: "objects"` for driver-linked replay) and enforce it via `sealed_rel=path`:
+cpu-xray seal-compilation recipe.json --output results/sealed_comp
+cpu-xray verify-compilation results/sealed_comp/provenance.json
+cpu-xray prepare-candidate results/sealed_comp/provenance.json lz4hc.c=/tmp/cand_lz4hc.c --output results/cand_proof
+cpu-xray verify-candidate results/cand_proof/candidate.json
+cpu-xray c-harness ../lz4/lib/lz4.c ../lz4/lib/lz4hc.c --sequence results/lz4_seq \
+  --candidate-sources lz4hc.c=/tmp/cand_lz4hc.c --provenance results/sealed_comp/provenance.json --rounds 5
 #    Or scan a source tree statically restricted to an entry API's reachable call graph (`--entry`):
 cpu-xray discover --source-dir ../lz4/lib --entry LZ4_compress_HC
 
@@ -516,6 +551,35 @@ Unavailable `analyze` codegen retains its JSON evidence but also returns 2.
 Requested host/probe failures and failed benchmark execution also return 2, retaining JSON diagnostics; a successful but noisy or wall-only measurement is distinct from an execution failure.
 Discovery's `--include-system` applies only to default live stack sampling;
 `--table` applies only to aggregate saved-trace import.
+
+### Sealed compilation provenance and call-sequence replay
+
+`seal-compilation` freezes an explicit C/C++ compilation recipe (`mode: "objects"` by default for library TUs without `main()`, or `mode: "executable"`), runs `-M` depfile discovery on `source_root` so only actually included in-tree headers (plus explicit `sources`, `headers`, and `link_inputs`) are copied outside `source_root`, strips ambient toolchain/loader hijack environment variables (`DYLD_*`, `LD_*`, `CPATH`, `CCC_OVERRIDE_OPTIONS`, etc.), validates `compile_flags` and `link_flags` against strict finite allowlists (no permissive `-f` wildcards or keyword/stdlib `-D` macro hijacks), and compiles the frozen tree twice to prove bit-identical determinism before sealing `provenance.json`.
+
+```json
+{
+  "version": 1,
+  "mode": "objects",
+  "compiler": "clang",
+  "source_root": "lib",
+  "sources": ["stream_codec.c"],
+  "headers": ["stream_codec.h"],
+  "compile_flags": ["-O3", "-g", "-std=c11"],
+  "entrypoint": "stream_step"
+}
+```
+
+`prepare-candidate` rebuilds the unmodified sealed baseline first, substitutes declared candidate TUs (by unique basename or explicit `sealed_rel=candidate_path` mapping, e.g. `lz4hc.c=/tmp/cand_lz4hc.c`), enforces the sealed GNU Make depfile closure (blocking unsealed external includes), checks that the candidate defines the declared `entrypoint` symbol via `nm` (with C++ demangling via `c++filt`/`llvm-cxxfilt`), re-verifies provenance against concurrent edits, and seals `candidate.json`. `verify-compilation` and `verify-candidate` re-hash every frozen file, check for untracked workspace files, verify artifacts, compiler binary/`--version`, and recipe equality.
+
+Passing `--provenance provenance.json` (must be `mode: "objects"`) to `c-harness` (single-call or sequence mode) compiles library TUs inside a fresh frozen workspace populated strictly from the sealed tree with exact sealed flags, compiles the generated driver TU with driver-owned flags (`-O2 -g -std=gnu11`/`gnu++17` + ABI/target/validated `-D` flags, preventing strict library `-Werror`/`-W*`/`-std=c89` flags from breaking harness plumbing), enforces depfile closure on both library TUs and the driver, forwards sanitized `manifest["environment"]` to all verify and ABBA runs, requires full baseline source completeness and entrypoint invocation, and rejects `--cflag` overrides. Passing `--provenance` to `autotune` verifies target-source identity and entrypoint before and after evaluation; autotune's synthetic analysis and `--build-cmd` still execute under their own toolchains (`scope: "target_source_identity_only_not_autotune_build_recipe"`).
+
+Call-sequence replay records fixed input buffers, return values, and per-step FNV-1a-64 + SHA-256 digests at a declared C/C++ API boundary rather than attempting process/instruction replay:
+
+- **Pure sequences** (`c-harness sources... --call '...' [--corpus file] --record out_dir`): seeds steps 0..6 from `diff_tester._edge_corpora()` (marked `timed: false` when `--corpus` is given so `iters` times only the representative corpus) plus the bounded corpus snapshot, compiles the table-driven driver with `-DCPU_XRAY_RECORD`, writes `trace.jsonl` + content-addressed `inputs/<sha>.bin`, and seals `sequence.json`.
+- **Stateful sequences** (`c-harness sources... --sequence spec.json --record out_dir`): declares handle `declaration`, `init`, `reset`, and `destroy` expressions plus `scope.reset` (`before_sample`, `before_step`, or `never` with `idempotent: true`) and `scope.coverage` (`handles`, `globals`, `threads`, `syscalls`, `io`). Outputs support `size_mode: "ret"`, `"capacity"`, or `"expr"` with `size_expr` (for return-0-means-OK APIs like `zlib`/`zstd` that report written length via a struct/out-parameter; non-empty inputs returning 0 under `size_mode: "ret"` fail closed unless `allow_empty_output: true`). Recording runs 2 passes when `reset != "never"` to catch broken resets immediately.
+- **Replay and controls** (`c-harness sources... --sequence bundle_or_trace_jsonl`): `validate_sequence` verifies the seal, every input artifact, `trace.jsonl` row consistency, and any bound `compilation` provenance. `verify` runs 2 passes when `reset != "never"`, checks 32-byte guard canaries, post-pass input digests, and split input/output byte coverage over a private inherited evidence FD (`>= 3`) with a per-run nonce and completion sentinel, loading inputs via `openat(O_NOFOLLOW | O_NONBLOCK)` + SHA-256. Timed `iters` reads from a private `0700` pre-verified staging directory (skipping per-trial scalar SHA-256 so PMU ratios are undiluted, calibrated to ~200 ms per ABBA child, and re-hashed after ABBA). Without `--candidate-sources`, `--control` runs a baseline-vs-baseline `control_only` A/A check enforcing hardware PMU/residency/quiet/CV `<= 5%` and `[0.98, 1.02]` across before, main, and after phases.
+- **Real-world cookbooks**: See [`docs/PROVENANCE_AND_SEQUENCE_REPLAY.md`](docs/PROVENANCE_AND_SEQUENCE_REPLAY.md#6-end-to-end-cookbooks-zstd-simdjson-and-cli-binaries) for complete `zstd`, `simdjson`, and standalone CLI binary workflows.
+- **Explicit limitations**: Replay is isolated microbenchmark/correctness evidence, not production workload timing. Untracked globals, TLS, heap writes outside the declared boundary, and concurrent thread interleavings are not covered. Candidate C/C++ code runs in-process and is trusted local code, not sandboxed against deliberate cheating; SHA-256 self-seals detect accidental drift, not an attacker with write access to the sealed directory.
 
 ### Sampled PCs → release instructions → inline source
 

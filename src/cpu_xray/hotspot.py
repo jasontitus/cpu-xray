@@ -29,7 +29,7 @@ import time
 from typing import Any
 import xml.etree.ElementTree as ET
 
-from .profiler import ExecSample, exec_with_counters
+from .profiler import ExecSample, exec_with_counters, safe_unlink_regular
 from .c_context import C_SUFFIXES, CPreprocessingError, active_items, original_span, resolve_c_context
 from .sampled_code import SampledCodeReport
 
@@ -577,6 +577,9 @@ def discover_hotspots_live(
     warmup_seconds: float = 0.0,
     call_graph: str = "auto",
     trace_output: str | Path | None = None,
+    env: dict[str, str] | None = None,
+    clean_outputs: list[Path] | None = None,
+    timeout_s: float | None = None,
 ) -> HotspotReport:
     """Measure whole-process counters separately, then sample one PID after an explicit startup delay.
 
@@ -587,7 +590,8 @@ def discover_hotspots_live(
 
         return discover_hotspots_perf(argv, cwd=cwd, sample_seconds=sample_seconds, top_k=top_k,
                                       include_system=include_system, warmup_seconds=warmup_seconds,
-                                      call_graph=call_graph, trace_output=trace_output)
+                                      call_graph=call_graph, trace_output=trace_output,
+                                      env=env, clean_outputs=clean_outputs, timeout_s=timeout_s)
     sample_seconds = max(1, int(sample_seconds))
     if not math.isfinite(warmup_seconds) or warmup_seconds < 0:
         raise ValueError("warmup_seconds must be finite and nonnegative")
@@ -596,9 +600,12 @@ def discover_hotspots_live(
     ]
 
     # 1. Measure clean unperturbed hardware counters (`cycles`, `instructions`, `ipc`, `pcore_share`)
+    probe_timeout = timeout_s if timeout_s is not None else max(30.0, warmup_seconds + sample_seconds * 10.0)
     hw_sample = exec_with_counters(
         argv, label="profile_probe", cwd=cwd,
-        timeout_s=max(30.0, warmup_seconds + sample_seconds * 10.0),
+        timeout_s=probe_timeout,
+        env=env,
+        clean_outputs=clean_outputs,
     )
     if hw_sample.exit_code != 0:
         return HotspotReport(
@@ -619,11 +626,16 @@ def discover_hotspots_live(
     if hw_sample.wall_ms < (warmup_seconds + sample_seconds) * 1000:
         warnings.append("SHORT_WORKLOAD: extend the benchmark to cover startup delay plus the sampling interval.")
 
+    if clean_outputs:
+        for out_p in clean_outputs:
+            safe_unlink_regular(out_p)
     proc = subprocess.Popen(
         argv,
         cwd=str(cwd) if cwd is not None else None,
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        env=env,
     )
     try:
         time.sleep(warmup_seconds + 0.01)

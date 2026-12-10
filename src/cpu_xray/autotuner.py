@@ -330,6 +330,7 @@ class AutotuneSweepReport:
     turn2_prompt: str = ""
     rust_cfg_dispatch_snippet: str = ""
     application_snapshot: dict[str, str] = field(default_factory=dict)
+    compilation_provenance: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -378,6 +379,7 @@ def evaluate_and_sweep_llm_response(
     max_live_sweep_variants: int = 3,
     fixed_work: bool = False,
     expected_source: tuple[Path, bytes] | None = None,
+    provenance: str | Path | None = None,
 ) -> AutotuneSweepReport:
     """Rank candidates, verify them in disposable copies, and emit accepted code only."""
     cpus = target_cpus or ["local"]
@@ -397,6 +399,7 @@ def evaluate_and_sweep_llm_response(
         return AutotuneSweepReport(
             ok=False, function_name=function_name, parsed_variants_count=0, compiling_variants_count=0,
             turn2_prompt=f"=== CPU X-RAY FORMAT ERROR ===\n{parsed.error}\n{build_autotune_contract_footer(lang)}",
+            compilation_provenance=None,
         )
 
     raw_variants = [("default", {}, parsed.code)]
@@ -422,6 +425,29 @@ def evaluate_and_sweep_llm_response(
                                         or original_bytes != expected_source[1]):
         raise ValueError("Source changed before candidate evaluation began")
     original_text = original_bytes.decode("utf-8")
+    compilation_info: dict[str, Any] | None = None
+    if provenance is not None:
+        from .compilation import verify_compilation, verify_source_matches_sealed
+
+        sealed_manifest = verify_compilation(provenance)
+        verify_source_matches_sealed(sealed_manifest, [original_path], require_identical=True)
+        fn_tail = target_fn.split("::")[-1]
+        if sealed_manifest["entrypoint"] not in (target_fn, fn_tail):
+            raise ValueError(
+                f"sealed provenance entrypoint {sealed_manifest['entrypoint']!r} "
+                f"does not match autotune target {target_fn!r}"
+            )
+        compilation_info = {
+            "provenance_path": str(Path(provenance).resolve()),
+            "seal_sha256": sealed_manifest["seal"]["sha256"],
+            "baseline_sha256": sealed_manifest["baseline_sha256"],
+            "compiler": sealed_manifest["compiler"]["path"],
+            "entrypoint": sealed_manifest["entrypoint"],
+            "scope": "target_source_identity_only_not_autotune_build_recipe",
+            "limitations": [
+                "Autotune verifies target source identity and entrypoint against the sealed provenance before and after evaluation; synthetic analysis and project --build-cmd run under their own toolchains, not the sealed offline recipe.",
+            ],
+        }
     proj_dir = Path(project_root).resolve() if project_root else original_path.parent
     project_mode = baseline_standalone_file is None and bool(build_cmd or test_cmd)
     evals: list[VariantEvaluation] = []
@@ -653,7 +679,10 @@ def evaluate_and_sweep_llm_response(
                     diagnostic_summary=f"Project tests passed (`{test_cmd}`)." if parity else "No correctness test command was supplied.",
                 ), abba)
         verify_source_snapshot(application_snapshot)
+        if provenance is not None:
+            from .compilation import verify_compilation
 
+            verify_compilation(provenance)
     accepted = [ev for ev in ordered
                 if accepts_optimization(measurements.get(ev.label), parity_passed=ev.parity_passed is True)]
     winner = max(accepted, key=lambda ev: measurements[ev.label].cycle_reduction_ratio) if accepted else None
@@ -680,4 +709,5 @@ def evaluate_and_sweep_llm_response(
         abba_result=best_abba, diff_verdict=best_diff, variants=evals, turn2_prompt="\n".join(lines),
         rust_cfg_dispatch_snippet=_render_rust_cfg_dispatch(best_eval_by_cpu) if lang == "rust" else "",
         application_snapshot=application_snapshot,
+        compilation_provenance=compilation_info,
     )

@@ -35,7 +35,7 @@ import time
 from typing import Any, Iterable
 
 from .hotspot import HotspotEntry, HotspotReport, _compute_amdahl, demangle_symbols, short_symbol_leaf
-from .profiler import exec_with_counters
+from .profiler import exec_with_counters, safe_unlink_regular
 from .sampled_code import (
     BUILD_ID_MISSING_MESSAGE, NativeCaller, _read_image, _symbolized_frames, read_artifact_identity, resolve_sampled_code,
 )
@@ -177,6 +177,7 @@ def record_command(
     frequency: int = 1999,
     call_graph: str = "dwarf",
     env: dict[str, str] | None = None,
+    clean_outputs: list[Path] | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
     """Launch `argv` under `perf record`; stop recording after warmup + seconds.
 
@@ -200,8 +201,12 @@ def record_command(
         command += ["--delay", str(max(1, int(round(warmup_seconds * 1000))))]
     command += ["--", *argv]
     window = warmup_seconds + sample_seconds
+    if clean_outputs:
+        for out_p in clean_outputs:
+            safe_unlink_regular(out_p)
     started = time.monotonic()
     proc = subprocess.Popen(command, cwd=str(cwd) if cwd is not None else None,
+                            stdin=subprocess.DEVNULL,
                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
                             start_new_session=True, env={**os.environ, **env} if env else None)
     interrupted = False
@@ -817,6 +822,9 @@ def discover_hotspots_perf(
     warmup_seconds: float = 0.0,
     call_graph: str = "auto",
     trace_output: str | Path | None = None,
+    env: dict[str, str] | None = None,
+    clean_outputs: list[Path] | None = None,
+    timeout_s: float | None = None,
 ) -> HotspotReport:
     """Linux equivalent of `/usr/bin/sample` discovery, using `perf record`.
 
@@ -828,8 +836,9 @@ def discover_hotspots_perf(
     if not math.isfinite(warmup_seconds) or warmup_seconds < 0:
         raise ValueError("warmup_seconds must be finite and nonnegative")
     warnings = ["COUNTER_SCOPE: counters cover a separate whole-process run, not the sampled interval."]
+    probe_timeout = timeout_s if timeout_s is not None else max(30.0, warmup_seconds + sample_seconds * 10.0)
     counters = exec_with_counters(argv, label="profile_probe", cwd=cwd,
-                                  timeout_s=max(30.0, warmup_seconds + sample_seconds * 10.0))
+                                  timeout_s=probe_timeout, env=env, clean_outputs=clean_outputs)
     if counters.exit_code != 0:
         return HotspotReport(mode="perf", total_weight=0.0, weight_unit="samples", exec_counters=counters,
                              warnings=[f"Target command exited with code {counters.exit_code}"])
@@ -842,9 +851,9 @@ def discover_hotspots_perf(
         raise ValueError("trace_output already exists; refusing to overwrite it")
     resolved = _resolve_argv(argv, cwd)
     python = python_perf_support(resolved, cwd)
-    env = None
+    perf_env: dict[str, str] | None = dict(env) if env else None
     if python is not None and python["perf_maps"]:
-        env = {"PYTHONPERFSUPPORT": "1"}
+        perf_env = {**(perf_env or {}), "PYTHONPERFSUPPORT": "1"}
         if call_graph == "auto":
             call_graph = "fp"
         elif call_graph == "dwarf":
@@ -864,7 +873,8 @@ def discover_hotspots_perf(
         data = Path(trace_output).resolve() if trace_output is not None else Path(temporary) / "perf.data"
         caps, record_warnings = record_command(
             resolved, data, cwd=cwd, sample_seconds=sample_seconds,
-            warmup_seconds=warmup_seconds, call_graph=call_graph, env=env)
+            warmup_seconds=warmup_seconds, call_graph=call_graph, env=perf_env,
+            clean_outputs=clean_outputs)
         warnings.extend(record_warnings)
         script = None
         if data.exists():
@@ -1061,6 +1071,8 @@ def discover_hot_instructions_perf(
     trace_output: str | Path | None = None,
     debug_file: str | Path | None = None,
     call_graph: str = "dwarf",
+    clean_outputs: list[Path] | None = None,
+    timeout_s: float | None = None,
 ) -> HotspotReport:
     """Capture a launched process with `perf record` and resolve exact sampled release PCs."""
     if not argv:
@@ -1073,8 +1085,9 @@ def discover_hot_instructions_perf(
     binary = Path(command[0])
     if trace_output is not None and Path(trace_output).exists():
         raise ValueError("trace_output already exists; refusing to overwrite it")
+    probe_timeout = timeout_s if timeout_s is not None else max(30, warmup_seconds + sample_seconds + 10)
     counters = exec_with_counters(command, label="instruction_profile_probe", cwd=cwd,
-                                  timeout_s=max(30, warmup_seconds + sample_seconds + 10))
+                                  timeout_s=probe_timeout, clean_outputs=clean_outputs)
     if counters.exit_code:
         report = _unavailable(f"TARGET_FAILED: counter run exited with code {counters.exit_code}")
         report.exec_counters = counters
@@ -1086,7 +1099,8 @@ def discover_hot_instructions_perf(
     with tempfile.TemporaryDirectory(prefix="cpu-xray-perf-") as temporary:
         data = Path(trace_output).resolve() if trace_output is not None else Path(temporary) / "perf.data"
         _, record_warnings = record_command(command, data, cwd=cwd, sample_seconds=sample_seconds,
-                                            warmup_seconds=warmup_seconds, call_graph=call_graph)
+                                            warmup_seconds=warmup_seconds, call_graph=call_graph,
+                                            clean_outputs=clean_outputs)
         if not data.exists():
             report = _unavailable("TRACE_CAPTURE_FAILED: perf wrote no data. " + " ".join(record_warnings))
         else:

@@ -1,0 +1,2162 @@
+"""High-level closed-loop optimization autopilot (`hunt`, `iterate`, `status`).
+
+Turns a single workload command (for example ``./zstd -19 x.txt -o x.txt.zstd``)
+into a durable, fail-closed optimization session for an LLM agent or engineer:
+
+  1. ``hunt`` checks for local dynamic-library aliasing, freezes the unmodified
+     baseline binary (+ matching ``.dSYM``), runs baseline dry-run on the frozen
+     binary to capture exit/stdout/created-file SHA-256 oracles + PMU counters
+     (rejecting input-consuming or pre-existing overwritten outputs), profiles
+     live hotspots, auto-detects the local repo/build command, extracts the #1
+     non-system Amdahl hotspot with forensics, and writes ``turn1_brief.md``.
+  2. After editing the hot function, ``iterate`` acquires a session lock,
+     captures the full diff vs initial HEAD, rebuilds, rejects silent no-op
+     rebuilds, verifies exact output parity + optional ``--verify`` command,
+     runs A/A-controlled palindromic hardware ABBA against the current incumbent
+     (or original baseline), gates acceptance on ``accepts_optimization`` +
+     95% paired bootstrap ``uncertainty_supports_gain``, logs durable history,
+     and emits ``turn2_brief.md``.
+  3. ``status`` summarizes all iterations, accepted speedups, and best milestones.
+"""
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import platform
+import re
+import shlex
+import shutil
+import stat
+import subprocess
+import tempfile
+import time
+from typing import Any
+
+from .cost_model import (
+    evaluate_cpu_cost,
+    render_compact_turn2_digest,
+    render_turn1_guardrails,
+)
+from .hotspot import (
+    HotspotEntry,
+    discover_hotspots_live,
+    extract_optimization_chunk,
+)
+from .ir_asm_analyzer import analyze_source_function
+from .profiler import (
+    ABBAResult,
+    _exec_runner,
+    accepts_optimization,
+    exec_with_counters,
+    normalize_cpu_list,
+    query_host_status,
+    run_abba_comparison,
+    safe_unlink_regular,
+    uncertainty_supports_gain,
+)
+
+SESSION_VERSION = 1
+_IMPLICIT_OUT_SUFFIXES = (".zst", ".zstd", ".gz", ".lz4", ".bz2", ".xz")
+_SYSTEM_SOURCE_PREFIXES = ("/usr/", "/Library/", "/System/", "/Applications/")
+_SYSTEM_LIB_PREFIXES = ("/usr/lib/", "/System/Library/", "/lib/", "/lib64/")
+_REPO_MARKERS = (
+    ".git",
+    "Cargo.toml",
+    "Makefile",
+    "makefile",
+    "CMakeLists.txt",
+    "build.zig",
+    "pyproject.toml",
+)
+_SYSTEM_BINARY_PATTERNS = (
+    "dyld",
+    "libsystem_",
+    "libdyld",
+    "libc++",
+    "libc.",
+    "libpthread",
+    "libm.",
+    "ld-linux",
+)
+
+
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as stream:
+        while True:
+            chunk = stream.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _write_text_atomic(path: Path, text: str) -> None:
+    fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _write_json_atomic(path: Path, payload: Any) -> None:
+    _write_text_atomic(path, json.dumps(payload, indent=2, allow_nan=False) + "\n")
+
+
+def _copy_file_atomic(src: Path, dst: Path) -> None:
+    fd, tmp_name = tempfile.mkstemp(prefix=dst.name + ".", suffix=".tmp", dir=str(dst.parent))
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        shutil.copy2(src, tmp_path)
+        os.replace(tmp_path, dst)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _run_shell_cmd(
+    cmd: str, timeout_s: float, *, cwd: Path, extra_env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess:
+    if not cmd or not cmd.strip():
+        raise ValueError("command string must be non-empty")
+    sh = shutil.which("sh") or "/bin/sh"
+    env = {**os.environ, **extra_env} if extra_env else None
+    return _exec_runner([sh, "-c", cmd], timeout_s, cwd=cwd, env=env)
+
+
+def _parse_source_location(loc: str | None) -> tuple[str | None, int | None]:
+    if not loc:
+        return None, None
+    raw = loc.strip()
+    if ":" in raw:
+        file_part, line_part = raw.rsplit(":", 1)
+        if line_part.isdigit():
+            return file_part.strip() or None, int(line_part)
+    return raw or None, None
+
+
+def _hotspot_name(entry: HotspotEntry) -> str:
+    return entry.demangled or entry.bare_name or entry.symbol
+
+
+def _is_actionable_hotspot(entry: HotspotEntry) -> bool:
+    name = _hotspot_name(entry).strip()
+    binary = (entry.binary or "").strip()
+    if (
+        not name
+        or name in ("?", "???")
+        or (name.startswith("<") and name.endswith(">"))
+        or re.fullmatch(r"0x[0-9a-fA-F]+", name)
+    ):
+        return False
+    if binary in ("", "?") or binary.startswith("["):
+        return False
+    low_bin = Path(binary).name.lower()
+    if any(low_bin.startswith(pref) for pref in _SYSTEM_BINARY_PATTERNS):
+        return False
+    if any(binary.startswith(pref) for pref in _SYSTEM_SOURCE_PREFIXES):
+        return False
+    return True
+
+
+def _resolve_executable(token: str, cwd: Path) -> tuple[Path, str]:
+    """Return ``(resolved_real_exe, invoked_basename)`` preserving multicall argv[0] names."""
+    if not token or "\x00" in token:
+        raise ValueError("workload command executable must be non-empty")
+    if "/" in token:
+        raw = Path(token)
+        invoked_path = raw if raw.is_absolute() else (cwd / raw)
+        invoked_name = invoked_path.name
+        resolved = invoked_path.resolve(strict=True)
+    else:
+        found = shutil.which(token)
+        if not found:
+            raise ValueError(f"executable not found on PATH: {token}")
+        invoked_name = Path(token).name
+        resolved = Path(found).resolve(strict=True)
+    st = resolved.stat()
+    if not stat.S_ISREG(st.st_mode) or not os.access(resolved, os.X_OK):
+        raise ValueError(f"not an executable regular file: {resolved}")
+    return resolved, invoked_name
+
+
+def _normalize_no_follow(raw: str, cwd: Path) -> Path:
+    """Normalize a path relative to resolved ``cwd`` WITHOUT following symlinks on the leaf."""
+    p = Path(raw)
+    combined = p if p.is_absolute() else (cwd / p)
+    return Path(os.path.normpath(str(combined)))
+
+
+def _assert_not_symlink_path(path: Path, *, label: str) -> None:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(st.st_mode):
+        raise ValueError(f"{label} must not be a symlink: {path}")
+
+
+def _candidate_output_paths(
+    argv: list[str], cwd: Path, explicit: list[str] | None,
+) -> tuple[list[Path], set[Path], set[Path]]:
+    """Collect candidate output paths without following symlinks.
+
+    Returns ``(all_candidates, explicit_user_outputs, flag_designated_outputs)``.
+    """
+    candidates: list[Path] = []
+    explicit_set: set[Path] = set()
+    flagged_set: set[Path] = set()
+    seen: set[Path] = set()
+
+    def add(raw: str, *, is_explicit: bool = False, is_flagged: bool = False) -> None:
+        if not raw or raw == "-" or raw == "/dev/null":
+            return
+        full = _normalize_no_follow(raw, cwd)
+        if str(full) == "/dev/null":
+            return
+        if is_explicit:
+            _assert_not_symlink_path(full, label="--output-file")
+            explicit_set.add(full)
+        if is_flagged:
+            flagged_set.add(full)
+        if full not in seen:
+            seen.add(full)
+            candidates.append(full)
+
+    for item in explicit or []:
+        add(item, is_explicit=True)
+
+    args = argv[1:]
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok in ("-o", "--output", "--out", "--outfile") and i + 1 < len(args):
+            add(args[i + 1], is_flagged=True)
+            i += 2
+            continue
+        if tok.startswith(("--output=", "--out=", "--outfile=")):
+            add(tok.split("=", 1)[1], is_flagged=True)
+            i += 1
+            continue
+        if tok.startswith("-o") and len(tok) > 2:
+            add(tok[2:], is_flagged=True)
+            i += 1
+            continue
+        if not tok.startswith("-"):
+            add(tok)
+            for suffix in _IMPLICIT_OUT_SUFFIXES:
+                add(tok + suffix)
+                if tok.endswith(suffix) and len(tok) > len(suffix):
+                    add(tok[: -len(suffix)])
+        i += 1
+    return candidates, explicit_set, flagged_set
+
+
+def _snapshot_paths(paths: list[Path]) -> dict[Path, tuple[bool, int, int, int, bool]]:
+    """Snapshot ``(exists, size, mtime_ns, ino, is_symlink)`` using ``os.lstat``."""
+    snap: dict[Path, tuple[bool, int, int, int, bool]] = {}
+    for p in paths:
+        try:
+            st = os.lstat(p)
+        except FileNotFoundError:
+            snap[p] = (False, 0, 0, 0, False)
+            continue
+        is_lnk = stat.S_ISLNK(st.st_mode)
+        is_reg = stat.S_ISREG(st.st_mode)
+        snap[p] = (is_reg or is_lnk, st.st_size if is_reg else 0, st.st_mtime_ns, st.st_ino, is_lnk)
+    return snap
+
+
+def _clean_files(paths: list[Path]) -> None:
+    for p in paths:
+        safe_unlink_regular(p)
+
+
+def _check_local_dynamic_deps(exe_path: Path, repo: Path | None) -> list[str]:
+    """Detect in-repo or relative-loader shared libraries that break frozen-baseline isolation."""
+    hazards: list[str] = []
+    sys_name = platform.system()
+    roots = [exe_path.parent.resolve()]
+    if repo is not None:
+        roots.append(repo.resolve())
+
+    def _is_under_roots(dep_path: Path) -> bool:
+        try:
+            res = dep_path.resolve()
+        except OSError:
+            return False
+        for r in roots:
+            if res == r or r in res.parents:
+                return True
+        return False
+
+    if sys_name == "Darwin":
+        otool = shutil.which("otool")
+        if not otool:
+            return hazards
+        try:
+            proc = _exec_runner([otool, "-L", str(exe_path)], 15)
+        except (OSError, subprocess.SubprocessError):
+            return hazards
+        if proc.returncode != 0:
+            return hazards
+        for line in proc.stdout.splitlines()[1:]:
+            dep = line.strip().split(" (", 1)[0].strip()
+            if not dep or dep == str(exe_path) or any(dep.startswith(p) for p in _SYSTEM_LIB_PREFIXES):
+                continue
+            if dep.startswith(("@rpath/", "@loader_path/", "@executable_path/")):
+                hazards.append(dep)
+            elif dep.startswith("/") and _is_under_roots(Path(dep)):
+                hazards.append(dep)
+    elif sys_name == "Linux":
+        ldd = shutil.which("ldd")
+        if ldd:
+            try:
+                proc = _exec_runner([ldd, str(exe_path)], 15)
+            except (OSError, subprocess.SubprocessError):
+                proc = None
+            if proc and proc.returncode == 0:
+                for line in proc.stdout.splitlines():
+                    if "=>" in line:
+                        rhs = line.split("=>", 1)[1].strip().split(" (", 1)[0].strip()
+                        if rhs.startswith("/") and _is_under_roots(Path(rhs)):
+                            hazards.append(rhs)
+        readelf = shutil.which("readelf")
+        if readelf:
+            try:
+                proc = _exec_runner([readelf, "-d", str(exe_path)], 15)
+            except (OSError, subprocess.SubprocessError):
+                proc = None
+            if proc and proc.returncode == 0:
+                for line in proc.stdout.splitlines():
+                    if "(RPATH)" in line or "(RUNPATH)" in line:
+                        if "$ORIGIN" in line:
+                            hazards.append(line.strip())
+                        for r in roots:
+                            if str(r) in line:
+                                hazards.append(line.strip())
+    return sorted(set(hazards))
+
+
+def _find_repo_root(search_starts: list[Path]) -> Path | None:
+    """Prefer enclosing ``.git`` root over nested sub-Makefiles/sub-crates."""
+    git = shutil.which("git")
+    for start in search_starts:
+        if any(str(start).startswith(pref) for pref in _SYSTEM_SOURCE_PREFIXES):
+            continue
+        if git and start.is_dir():
+            try:
+                proc = _exec_runner([git, "rev-parse", "--show-toplevel"], 10, cwd=start)
+                if proc.returncode == 0 and proc.stdout.strip():
+                    top = Path(proc.stdout.strip()).resolve()
+                    if top.is_dir() and str(top) not in ("/tmp", "/private/tmp"):
+                        return top
+            except (OSError, subprocess.SubprocessError):
+                pass
+        for cur in (start, *start.parents):
+            if cur == cur.parent or str(cur) in ("/opt/homebrew", "/usr/local", "/tmp", "/private/tmp"):
+                break
+            if (cur / ".git").exists():
+                return cur.resolve()
+
+    for start in search_starts:
+        if any(str(start).startswith(pref) for pref in _SYSTEM_SOURCE_PREFIXES):
+            continue
+        for cur in (start, *start.parents):
+            if cur == cur.parent or str(cur) in ("/opt/homebrew", "/usr/local", "/tmp", "/private/tmp"):
+                break
+            if any((cur / m).exists() for m in _REPO_MARKERS):
+                return cur.resolve()
+    return None
+
+
+def _infer_build_cmd(repo: Path, exe_path: Path) -> tuple[str | None, str]:
+    exe_name = exe_path.name
+    if (repo / "Cargo.toml").is_file():
+        profile_flag = "--release"
+        try:
+            rel = exe_path.relative_to(repo)
+            parts = rel.parts
+            if len(parts) >= 3 and parts[0] == "target":
+                if parts[1] == "debug":
+                    profile_flag = ""
+                elif parts[1] != "release":
+                    profile_flag = f"--profile {shlex.quote(parts[1])}"
+        except ValueError:
+            pass
+        cmd = f"cargo build {profile_flag} --bin {shlex.quote(exe_name)}".replace("  ", " ").strip()
+        return cmd, "auto_detected"
+
+    if (repo / "build.zig").is_file():
+        return "zig build -Doptimize=ReleaseFast", "auto_detected"
+
+    # Walk upward from exe_path.parent up to repo looking for CMakeCache.txt.
+    for cur in (exe_path.parent, *exe_path.parent.parents):
+        if (cur / "CMakeCache.txt").is_file():
+            try:
+                rel_build = cur.relative_to(repo)
+                return f"cmake --build {shlex.quote(str(rel_build))} -j", "auto_detected"
+            except ValueError:
+                return f"cmake --build {shlex.quote(str(cur))} -j", "auto_detected"
+        if cur == repo or cur == cur.parent:
+            break
+    if (repo / "CMakeLists.txt").is_file() and (repo / "build" / "CMakeCache.txt").is_file():
+        return "cmake --build build -j", "auto_detected"
+
+    # Check Makefile in exe_path.parent first (e.g. zstd/programs/Makefile) then repo root.
+    mk_dirs: list[Path] = []
+    try:
+        rel_dir = exe_path.parent.relative_to(repo)
+        if str(rel_dir) != ".":
+            mk_dirs.append(exe_path.parent)
+    except ValueError:
+        pass
+    mk_dirs.append(repo)
+
+    for d in mk_dirs:
+        for mk_name in ("Makefile", "makefile"):
+            mk = d / mk_name
+            if not mk.is_file():
+                continue
+            try:
+                text = mk.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                text = ""
+            c_flag = ""
+            if d != repo:
+                c_flag = f"-C {shlex.quote(str(d.relative_to(repo)))} "
+            if re.search(rf"^{re.escape(exe_name)}\s*:", text, re.M):
+                return f"make {c_flag}-j {shlex.quote(exe_name)}", "auto_detected"
+            return f"make {c_flag}-j", "auto_detected"
+    return None, "none"
+
+
+def _detect_repo_and_build(
+    exe_path: Path,
+    hotspots: list[HotspotEntry],
+    explicit_repo: str | Path | None,
+    explicit_build: str | None,
+    site_paths: list[Path] | None = None,
+) -> tuple[Path | None, str | None, str]:
+    """Locate the local source repository and infer a build command when possible."""
+    if explicit_repo is not None:
+        repo: Path | None = Path(explicit_repo).resolve(strict=True)
+        if not repo.is_dir():
+            raise ValueError(f"--repo is not a directory: {explicit_repo}")
+    else:
+        search_starts: list[Path] = []
+        for sp in site_paths or []:
+            if sp.exists() and not any(str(sp).startswith(pref) for pref in _SYSTEM_SOURCE_PREFIXES):
+                search_starts.append(sp.parent)
+        for h in hotspots[:8]:
+            sf, _ = _parse_source_location(h.source_location)
+            if not sf or any(sf.startswith(pref) for pref in _SYSTEM_SOURCE_PREFIXES):
+                continue
+            p = Path(sf)
+            if p.is_absolute() and p.exists():
+                search_starts.append(p.parent)
+        search_starts.append(exe_path.parent)
+        repo = _find_repo_root(search_starts)
+
+    if explicit_build is not None:
+        return repo, explicit_build, "explicit"
+    if repo is None:
+        return None, None, "none"
+    cmd, source = _infer_build_cmd(repo, exe_path)
+    return repo, cmd, source
+
+
+def _git_info(repo: Path | None) -> tuple[bool, Path | None, bool, str | None, list[str]]:
+    """Return ``(is_git_repo, git_root, tracked_clean, head_sha, initial_untracked)``."""
+    if repo is None:
+        return False, None, False, None, []
+    git = shutil.which("git")
+    if not git:
+        return False, None, False, None, []
+    try:
+        top = _exec_runner([git, "rev-parse", "--show-toplevel"], 15, cwd=repo)
+        if top.returncode != 0 or not top.stdout.strip():
+            return False, None, False, None, []
+        git_root = Path(top.stdout.strip()).resolve()
+        st = _exec_runner([git, "status", "--porcelain", "--untracked-files=no"], 15, cwd=git_root)
+        hd = _exec_runner([git, "rev-parse", "HEAD"], 15, cwd=git_root)
+        ut = _exec_runner([git, "ls-files", "--others", "--exclude-standard"], 15, cwd=git_root)
+    except (OSError, subprocess.SubprocessError):
+        return False, None, False, None, []
+    if st.returncode != 0:
+        return False, None, False, None, []
+    tracked_clean = st.stdout.strip() == ""
+    head = hd.stdout.strip() if hd.returncode == 0 else None
+    untracked = [ln.strip() for ln in ut.stdout.splitlines() if ln.strip()] if ut.returncode == 0 else []
+    return True, git_root, tracked_clean, head, untracked
+
+
+def _git_diff_vs_head(git_root: Path | None) -> tuple[str, list[str], list[str]]:
+    """Return ``(patch_vs_HEAD, changed_tracked_files, current_untracked_files)``."""
+    if git_root is None:
+        return "", [], []
+    git = shutil.which("git")
+    if not git:
+        return "", [], []
+    try:
+        diff_proc = _exec_runner([git, "diff", "--binary", "--no-color", "HEAD"], 15, cwd=git_root)
+        names_proc = _exec_runner([git, "diff", "--name-only", "HEAD"], 15, cwd=git_root)
+        ut_proc = _exec_runner([git, "ls-files", "--others", "--exclude-standard"], 15, cwd=git_root)
+    except (OSError, subprocess.SubprocessError):
+        return "", [], []
+    patch = diff_proc.stdout if diff_proc.returncode == 0 else ""
+    files = [ln.strip() for ln in names_proc.stdout.splitlines() if ln.strip()] if names_proc.returncode == 0 else []
+    untracked = [ln.strip() for ln in ut_proc.stdout.splitlines() if ln.strip()] if ut_proc.returncode == 0 else []
+    return patch, files, untracked
+
+
+def _read_source_snippet(path: Path, line: int, radius: int = 45) -> str:
+    try:
+        all_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return ""
+    if not all_lines:
+        return ""
+    start = max(1, (line or 1) - radius)
+    end = min(len(all_lines), (line or 1) + radius)
+    return "\n".join(f"{idx:5d}: {all_lines[idx - 1]}" for idx in range(start, end + 1))
+
+
+def _index_sampled_site_locations(inst_rep: Any) -> tuple[dict[str, tuple[str, int]], list[Path]]:
+    """Extract full source file/line mappings from ``SampledCodeReport.sites``."""
+    by_fn: dict[str, tuple[str, int]] = {}
+    paths: list[Path] = []
+    sc = getattr(inst_rep, "sampled_code", None)
+    if not sc or not getattr(sc, "available", False):
+        return by_fn, paths
+    for site in getattr(sc, "sites", []) or []:
+        frames = getattr(site, "inline_frames", None) or []
+        for fr in frames:
+            fpath = getattr(fr, "file", None)
+            line = getattr(fr, "line", None) or 0
+            fname = getattr(fr, "function", None)
+            if not fpath or not fname:
+                continue
+            p = Path(fpath)
+            if p.is_absolute() and p.is_file():
+                paths.append(p)
+                if fname not in by_fn:
+                    by_fn[fname] = (str(p.resolve()), int(line))
+    return by_fn, paths
+
+
+def _resolve_hotspot_file(
+    hotspot: HotspotEntry,
+    repo: Path | None,
+    extra_locs: dict[str, tuple[str, int]] | None = None,
+) -> tuple[Path | None, int | None]:
+    # 1. Check full-path mapping from sampled_code sites first (handles xctrace skip==0!).
+    if extra_locs:
+        for key in (_hotspot_name(hotspot), hotspot.symbol, hotspot.bare_name):
+            if key and key in extra_locs:
+                fp, ln = extra_locs[key]
+                p = Path(fp)
+                if p.is_file():
+                    return p.resolve(), ln or None
+
+    # 2. Check HotspotEntry.source_location.
+    sf, line = _parse_source_location(hotspot.source_location)
+    if sf:
+        p = Path(sf)
+        if p.is_absolute() and p.is_file():
+            return p.resolve(), line
+        if repo is not None:
+            cand = repo / sf
+            if cand.is_file():
+                return cand.resolve(), line
+            matches = [m for m in repo.rglob(p.name) if m.is_file() and ".git" not in m.parts]
+            if len(matches) == 1:
+                return matches[0].resolve(), line
+    return None, line
+
+
+def _find_compile_commands(repo: Path | None, exe_path: Path) -> Path | None:
+    search = [exe_path.parent]
+    if repo is not None:
+        search.extend([repo, repo / "build", repo / "cmake-build-release"])
+    for d in search:
+        cc = d / "compile_commands.json"
+        if cc.is_file():
+            return cc.resolve()
+    return None
+
+
+def _source_lang(path: Path) -> str:
+    suf = path.suffix.lower()
+    if suf == ".rs":
+        return "rust"
+    if suf in (".cc", ".cpp", ".cxx", ".hpp", ".hh", ".hxx"):
+        return "cpp"
+    if suf == ".zig":
+        return "zig"
+    return "c"
+
+
+def _extract_target_brief(
+    hotspots: list[HotspotEntry],
+    repo: Path | None,
+    exe_path: Path,
+    target_function: str | None,
+    target_rank: int,
+    *,
+    invoked_name: str | None = None,
+    saved_profile: str | None = None,
+    extra_locs: dict[str, tuple[str, int]] | None = None,
+    compile_commands: Path | None = None,
+) -> dict[str, Any]:
+    actionable = [h for h in hotspots if _is_actionable_hotspot(h)]
+    exe_names = {exe_path.name}
+    if invoked_name:
+        exe_names.add(invoked_name)
+    in_exe = [h for h in actionable if Path(h.binary or "").name in exe_names]
+    pool = in_exe or actionable
+    if not hotspots:
+        return {"available": False, "reason": "No hotspots sampled (workload may be too short or stripped)."}
+    chosen: HotspotEntry | None = None
+    if target_function:
+        for h in hotspots:
+            names = (_hotspot_name(h), h.bare_name, h.symbol)
+            if any(target_function == n or target_function in n for n in names if n):
+                chosen = h
+                break
+        if chosen is None:
+            return {
+                "available": False,
+                "reason": f"Requested target function {target_function!r} not in sampled hotspots.",
+            }
+    else:
+        if not pool:
+            return {
+                "available": False,
+                "reason": (
+                    "Only system/dyld or unsymbolized frames were sampled "
+                    "(workload likely finished too quickly or binary is stripped)."
+                ),
+            }
+        if target_rank < 1 or target_rank > len(pool):
+            return {
+                "available": False,
+                "reason": f"Requested --rank {target_rank} exceeds available actionable hotspots ({len(pool)}).",
+            }
+        chosen = pool[target_rank - 1]
+    src_path, src_line = _resolve_hotspot_file(chosen, repo, extra_locs=extra_locs)
+    fn_name = _hotspot_name(chosen)
+    chunk_fn = chosen.bare_name or fn_name
+    target: dict[str, Any] = {
+        "available": True,
+        "function": fn_name,
+        "bare_name": chosen.bare_name,
+        "exclusive_pct": chosen.exclusive_pct,
+        "amdahl_speedup_if_2_0x": chosen.amdahl_speedup_if_2_0x,
+        "amdahl_max_ceiling": chosen.amdahl_max_ceiling,
+        "source_location": chosen.source_location,
+        "source_file": str(src_path) if src_path else _parse_source_location(chosen.source_location)[0],
+        "source_line": src_line,
+        "chunk_extracted": False,
+        "regime": None,
+        "turn1_guardrails": "",
+        "forensics": "",
+        "snippet": "",
+        "notes": [],
+    }
+
+    # If DWARF didn't supply a file path but we have a local repo, try repo-wide chunk lookup!
+    chunk = None
+    cc_db = compile_commands or _find_compile_commands(repo, exe_path)
+    cc_kwargs: dict[str, Any] = {"compile_commands": str(cc_db)} if cc_db else {}
+
+    if src_path is None and repo is not None and chunk_fn:
+        try:
+            chunk = extract_optimization_chunk(repo, chunk_fn, cpu="local", **cc_kwargs)
+            src_path = Path(chunk.file_path).resolve()
+            src_line = chunk.start_line
+            target["source_file"] = str(src_path)
+            target["source_line"] = src_line
+        except Exception:
+            pass
+
+    if src_path is None:
+        target["notes"].append(
+            "Source file not found locally (binary may be stripped or built elsewhere). "
+            "Rebuild from a local checkout with `-O3 -g` / `debug = 2` and pass `--repo <dir>`."
+        )
+        return target
+
+    lang = _source_lang(src_path)
+    forbid_unsafe = False
+    ws_kb: float | None = None
+    chunk_root = repo if (repo is not None and lang == "rust") else src_path
+    if chunk is None:
+        try:
+            selector = f"{src_path}:{src_line}" if src_line else chunk_fn
+            chunk = extract_optimization_chunk(chunk_root, selector, cpu="local", **cc_kwargs)
+        except Exception as exc:
+            target["notes"].append(f"Automatic AST chunk extraction fell back to line snippet: {exc}")
+            target["snippet"] = _read_source_snippet(src_path, src_line or 1)
+
+    if chunk is not None:
+        target["chunk_extracted"] = True
+        target["chunk_file"] = chunk.file_path
+        target["chunk_lines"] = [chunk.start_line, chunk.end_line]
+        target["snippet"] = chunk.assembled_prompt_chunk
+        forbid_unsafe = chunk.forbid_unsafe
+        chunk_fn = chunk.target_function
+        if chunk.table_footprints:
+            ws_kb = sum(chunk.table_footprints.values()) / 1024.0
+
+    try:
+        if lang != "zig":
+            target["turn1_guardrails"] = render_turn1_guardrails(
+                "local", lang=lang, forbid_unsafe=forbid_unsafe, working_set_kb=ws_kb,
+                enable_specializations=False,
+            )
+    except Exception:
+        pass
+
+    if saved_profile:
+        try:
+            target["forensics"] = render_compact_turn2_digest(
+                src_path, fn_name, "local", working_set_kb=ws_kb or 32.0,
+                sampled_profile=saved_profile,
+            )
+        except Exception as exc:
+            target["notes"].append(f"Sampled release forensics unavailable: {exc}")
+    elif lang != "zig":
+        try:
+            analyze_target = chunk_root if lang == "rust" else src_path
+            sprof = analyze_source_function(analyze_target, chunk_fn, cpu="local", **cc_kwargs)
+            est = evaluate_cpu_cost(
+                sprof, "local", working_set_kb=ws_kb or 32.0, forbid_unsafe=forbid_unsafe,
+            )
+            if not sprof.available or not est.evidence_available:
+                reason = est.unavailable_reason or sprof.unavailable_reason or "synthetic build failed"
+                target["notes"].append(
+                    f"Synthetic IR/MCA cost analysis unavailable ({reason}); "
+                    "re-run `hunt --instructions` for release-binary ASM/MCA forensics."
+                )
+            else:
+                target["regime"] = est.primary_regime
+                if est.bottleneck_flags or est.prescriptions:
+                    target["forensics"] = (
+                        f"Static regime: {est.primary_regime} | "
+                        f"flags: {', '.join(est.bottleneck_flags[:4]) or 'none'} | "
+                        f"top advice: {(est.prescriptions or ['n/a'])[0]}"
+                    )
+        except Exception as exc:
+            target["notes"].append(
+                f"Synthetic IR/MCA cost analysis unavailable ({exc}); "
+                "re-run `hunt --instructions` for release-binary ASM/MCA forensics."
+            )
+    return target
+
+
+def _fmt_factor(val: float | None, precision: int = 3) -> str:
+    return "n/a" if val is None else f"{val:.{precision}f}x"
+
+
+def _render_turn1_brief(session: dict[str, Any]) -> str:
+    base = session["baseline"]
+    target = session["target"]
+    est_iter_s = base["wall_ms"] * 67.0 / 1000.0
+    lines: list[str] = [
+        f"# CPU X-Ray Hunt Brief (`{session['session_name']}`)",
+        "",
+        "## Workload & Baseline",
+        f"- **Command:** `{' '.join(session['original_argv'])}`",
+        f"- **Working dir:** `{session['cwd']}`",
+        f"- **Executable:** `{session['executable']}` (frozen baseline: `{session['frozen_baseline']}`)",
+        f"- **Repo:** `{session['repo'] or 'UNAVAILABLE (pass --repo)'}`",
+        f"- **Build cmd ({session['build_cmd_source']}):** `{session['build_cmd'] or 'NONE (pass --build)'}`",
+        f"- **Verify cmd:** `{session['verify_cmd'] or 'exact exit + stdout + output-file SHA-256 parity'}`",
+        f"- **Baseline metrics:** wall `{base['wall_ms']:.2f} ms`, cycles `{base['cycles']:,}`, "
+        f"instructions `{base['instructions']:,}`, IPC `{base['ipc']:.3f}`, "
+        f"P-core `{base['pcore_cycle_share']}`, quiet `{session['host_quiet_at_hunt']}`",
+        f"- **Estimated `iterate --rounds 5 --control` duration:** ~`{est_iter_s:.1f} s` (67 trials)",
+    ]
+    if session["clean_outputs"]:
+        lines.append(
+            "- **Tracked created outputs (auto-cleaned before/after trials & SHA-256 checked):** "
+            + ", ".join(f"`{p}`" for p in session["clean_outputs"])
+        )
+    if session.get("warnings"):
+        lines.append("- **Warnings:** " + "; ".join(session["warnings"]))
+
+    lines.extend(["", "## Top Hotspots (Amdahl Leverage)"])
+    if session["hotspots"]:
+        lines.append("| Rank | Function | Binary | Exclusive % | 2x Speedup | Source |")
+        lines.append("|---:|---|---|---:|---:|---|")
+        for idx, h in enumerate(session["hotspots"][:8], start=1):
+            loc = h.get("source_location") or "?"
+            lines.append(
+                f"| {idx} | `{h['function']}` | `{h.get('binary') or '?'}` | {h['exclusive_pct']:.1f}% | "
+                f"{_fmt_factor(h.get('amdahl_speedup_if_2_0x'))} | `{loc}` |"
+            )
+    else:
+        lines.append("_No non-system hotspots sampled. Use a longer input or rebuild with `-O3 -g`._")
+
+    lines.extend(["", "## Primary Target"])
+    if target.get("available"):
+        lines.append(
+            f"- **Function:** `{target['function']}` ({target['exclusive_pct']:.1f}% exclusive, "
+            f"2x -> {_fmt_factor(target.get('amdahl_speedup_if_2_0x'))}, "
+            f"ceiling {_fmt_factor(target.get('amdahl_max_ceiling'), 2)})"
+        )
+        lines.append(f"- **Location:** `{target.get('source_file') or '?'}:{target.get('source_line') or '?'}`")
+        if target.get("regime"):
+            lines.append(f"- **Modeled regime:** `{target['regime']}`")
+        for note in target.get("notes") or []:
+            lines.append(f"- **Note:** {note}")
+        if target.get("forensics"):
+            lines.extend(["", "### Forensics", "```", target["forensics"].strip()[:3000], "```"])
+        if target.get("turn1_guardrails"):
+            lines.extend(["", "### Guardrails", "```", target["turn1_guardrails"].strip(), "```"])
+        if target.get("snippet"):
+            lines.extend(["", "### Target Source", "```", target["snippet"].strip()[:8000], "```"])
+    else:
+        lines.append(f"- **Target unavailable:** {target.get('reason')}")
+
+    quoted_dir = shlex.quote(session["session_dir"])
+    lines.extend([
+        "",
+        "## Next Step (Closed-Loop Iteration)",
+        "1. State one falsifiable hypothesis based on the hotspot and forensics above.",
+        "2. Edit the target source file in the repo.",
+        "3. Run:",
+        "```bash",
+        f"cpu-xray iterate {quoted_dir} --hypothesis '<your hypothesis>' --rounds 5 --revert-on-reject --promote",
+        "```",
+        "(A/A `--control` is enabled by default; pass `--no-control` only for fast unverified screening.)",
+    ])
+    return "\n".join(lines) + "\n"
+
+
+def _diagnose_iteration(abba: ABBAResult | None, verdict: str) -> list[str]:
+    if abba is None:
+        return []
+    if not abba.ok:
+        msg = f"Measurement did not complete ({abba.verdict}): {'; '.join(abba.warnings) or 'check host load/command'}."
+        return [msg]
+    if not abba.pmu_ok:
+        cte = abba.cpu_time_evidence or {}
+        extra = ""
+        if cte.get("available"):
+            extra = f" Advisory task-clock speedup={cte.get('cpu_time_speedup')}."
+        return [
+            f"Hardware PMU counters unavailable on this host ({abba.verdict}): "
+            f"hardware acceptance cannot pass.{extra}"
+        ]
+    if verdict == "ACCEPTED":
+        return [
+            f"VERIFIED WIN: wall {abba.wall_speedup:.4f}x, cycles {abba.cycle_reduction_ratio:.4f}x, "
+            f"ins {abba.instruction_ratio_cand_over_base:.4f}x, IPC {abba.baseline_ipc:.3f} -> {abba.candidate_ipc:.3f}. "
+            "Check whether the #1 hotspot shifted before planning the next edit."
+        ]
+    if verdict == "SCREENED_FASTER_UNCONFIRMED":
+        return [
+            f"Promising screening signal (wall {abba.wall_speedup:.4f}x, cycles {abba.cycle_reduction_ratio:.4f}x), "
+            "but NOT confirmed: re-run with default `--control --rounds 5 --promote` to verify and promote."
+        ]
+    if verdict == "REJECTED_UNCERTAINTY":
+        return [
+            f"Point speedup ({abba.wall_speedup:.4f}x wall, {abba.cycle_reduction_ratio:.4f}x cycles) "
+            "was not supported by the 95% paired bootstrap interval: gain is inside measurement noise."
+        ]
+    if abba.instruction_ratio_cand_over_base < 0.96 and abba.candidate_ipc < abba.baseline_ipc * 0.96:
+        return [
+            f"Instructions dropped ({abba.instruction_ratio_cand_over_base:.3f}x) but IPC fell "
+            f"({abba.baseline_ipc:.3f} -> {abba.candidate_ipc:.3f}): likely added branch mispredicts, "
+            "longer serial dependency chain, or L1D/L2 cache stalls. Try branchless/ILP-widening transforms."
+        ]
+    if abba.instruction_ratio_cand_over_base > 1.04 and abba.cycle_reduction_ratio <= 1.01:
+        return [
+            f"Instruction count grew ({abba.instruction_ratio_cand_over_base:.3f}x) without enough IPC gain "
+            f"({abba.baseline_ipc:.3f} -> {abba.candidate_ipc:.3f}): extra overhead outweighed the transform."
+        ]
+    if abba.noise_cv_pct > 8.0 or (abba.min_pcore_share is not None and abba.min_pcore_share < 0.90):
+        return [
+            f"Measurement noisy or migrated (CV={abba.noise_cv_pct:.2f}%, P-core={abba.min_pcore_share}): "
+            "re-run with `--wait-quiet-seconds 60` on a quieter host before rejecting the idea."
+        ]
+    if 0.98 <= abba.cycle_reduction_ratio <= 1.02:
+        return [
+            "Near-parity on hardware cycles: either the edited path has low Amdahl share or the bottleneck "
+            "is memory/dependency latency rather than executed instructions. Shift to data layout, prefetch/MLP, "
+            "or algorithmic work reduction."
+        ]
+    return [f"Cycle regression ({abba.cycle_reduction_ratio:.4f}x): revert and revise hypothesis."]
+
+
+def _render_turn2_brief(session: dict[str, Any], row: dict[str, Any], history: list[dict[str, Any]]) -> str:
+    lines: list[str] = [
+        f"# CPU X-Ray Iteration {row['iter']:04d} (`{row['verdict']}`)",
+        "",
+        f"- **Hypothesis:** {row['hypothesis'] or '(none stated)'}",
+        f"- **Compared against:** `{row['compared_against']}` (iter {row['incumbent_iteration_before']})",
+        f"- **Changed files:** {', '.join(f'`{f}`' for f in row['changed_files']) or '(none detected by git)'}",
+        f"- **Build:** {'OK' if row['build_ok'] else 'FAILED'} ({row['build_ms']:.0f} ms)",
+        f"- **Correctness / Parity:** {'PASS' if row['parity_ok'] else 'FAIL'}",
+    ]
+    if row.get("error"):
+        lines.append(f"- **Failure detail:** {row['error']}")
+    if row.get("abba"):
+        a = row["abba"]
+        if a.get("ok") and a.get("pmu_ok"):
+            lines.append(
+                f"- **Hardware ABBA vs `{row['compared_against']}`:** wall `{a['wall_speedup']:.4f}x`, "
+                f"cycles `{a['cycle_reduction_ratio']:.4f}x`, ins `{a['instruction_ratio_cand_over_base']:.4f}x`, "
+                f"IPC `{a['baseline_ipc']:.3f} -> {a['candidate_ipc']:.3f}`, "
+                f"CV `{a['noise_cv_pct']:.2f}%`, P-core `{a['min_pcore_share']}`, verdict `{a['verdict']}`"
+            )
+        else:
+            lines.append(f"- **Hardware ABBA status:** ok=`{a.get('ok')}`, pmu_ok=`{a.get('pmu_ok')}`, verdict=`{a.get('verdict')}`")
+    if row.get("reverted"):
+        lines.append("- **Working tree:** reverted rejected tracked edits back to last clean/promoted state.")
+    if row.get("promoted"):
+        lines.append("- **Promoted:** recorded as new incumbent champion (`best/` updated).")
+    if row.get("coaching"):
+        lines.extend(["", "## Diagnosis"])
+        for note in row["coaching"]:
+            lines.append(f"- {note}")
+    lines.extend(["", "## Session History"])
+    lines.append("| Iter | Vs | Verdict | Wall | Cycles | Ins | Hypothesis |")
+    lines.append("|---:|---|---|---:|---:|---:|---|")
+    for h in history:
+        w = f"{h['wall_speedup']:.4f}x" if h.get("wall_speedup") else "-"
+        c = f"{h['cycle_reduction_ratio']:.4f}x" if h.get("cycle_reduction_ratio") else "-"
+        ins = f"{h['instruction_ratio']:.4f}x" if h.get("instruction_ratio") else "-"
+        vs = h.get("compared_against") or "baseline"
+        hyp = (h.get("hypothesis") or "").replace("|", "/")[:72]
+        lines.append(f"| {h['iter']} | {vs} | `{h['verdict']}` | {w} | {c} | {ins} | {hyp} |")
+    return "\n".join(lines) + "\n"
+
+
+def hunt_command(
+    argv: list[str],
+    *,
+    output: str | Path | None = None,
+    cwd: str | Path | None = None,
+    repo: str | Path | None = None,
+    build_cmd: str | None = None,
+    verify_cmd: str | None = None,
+    output_files: list[str] | None = None,
+    compile_commands: str | Path | None = None,
+    sample_seconds: int = 2,
+    warmup_seconds: float = 0.0,
+    use_instructions: bool = False,
+    target_function: str | None = None,
+    target_rank: int = 1,
+    timeout_seconds: float = 60.0,
+) -> dict[str, Any]:
+    """Initialize a closed-loop optimization session from a single workload command."""
+    if not argv or not argv[0].strip():
+        raise ValueError(
+            "hunt requires a workload command after `--` (e.g. `cpu-xray hunt -- ./zstd -19 x.txt -o out.zst`)"
+        )
+    if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+        raise ValueError("timeout_seconds must be finite and positive")
+    work_cwd = Path(cwd).resolve(strict=True) if cwd is not None else Path.cwd().resolve()
+    exe_path, invoked_name = _resolve_executable(argv[0], work_cwd)
+
+    # Pre-check repo before creating session_dir so git status is clean and dynamic deps checked early.
+    pre_repo = Path(repo).resolve(strict=True) if repo is not None else _find_repo_root([exe_path.parent])
+    dyn_hazards = _check_local_dynamic_deps(exe_path, pre_repo)
+    if dyn_hazards:
+        raise ValueError(
+            "executable links in-repo or relative shared libraries that invalidate frozen-baseline ABBA: "
+            + ", ".join(dyn_hazards[:4])
+            + ". Build a statically linked binary (e.g. `-DBUILD_SHARED_LIBS=OFF` or `make -C programs zstd-nomt`) and retry."
+        )
+
+    if output is None:
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        base_out = Path(tempfile.gettempdir()) / "cpu-xray-hunts" / f"{invoked_name}-{stamp}"
+        session_dir = base_out.resolve()
+        suffix_n = 1
+        while session_dir.exists():
+            session_dir = Path(f"{base_out}-{suffix_n}").resolve()
+            suffix_n += 1
+    else:
+        session_dir = Path(output).resolve()
+    if session_dir.exists():
+        raise ValueError(f"session output directory already exists: {session_dir}")
+
+    cand_outs, explicit_outs, flagged_outs = _candidate_output_paths(argv, work_cwd, output_files)
+    pre_snap = _snapshot_paths(cand_outs)
+    # Fail fast if a -o/--output target ALREADY exists before hunt (prevents silent parity bypass!).
+    for fp in flagged_outs:
+        if fp not in explicit_outs and pre_snap[fp][0]:
+            raise ValueError(
+                f"output path already exists before `hunt`: {fp}. "
+                "Remove it first or explicitly pass `--output-file` so parity and cleanup are unambiguous."
+            )
+
+    host = query_host_status()
+    warnings: list[str] = []
+    if host.get("quiet_for_timing") is not True:
+        warnings.append(f"HIGH_HOST_LOAD(loadavg_1m={host.get('loadavg_1m')})")
+
+    # Snapshot git status BEFORE creating session_dir or writing workload outputs!
+    pre_is_git, pre_git_root, pre_git_clean, pre_git_head, pre_untracked = _git_info(pre_repo)
+
+    session_dir.parent.mkdir(parents=True, exist_ok=True)
+    session_dir.mkdir(parents=True, exist_ok=False)
+    try:
+        base_dir = session_dir / "baseline"
+        base_dir.mkdir()
+        (session_dir / "iterations").mkdir()
+
+        # 1. Freeze unmodified baseline binary FIRST (+ adjacent .dSYM if present),
+        #    preserving multicall argv[0] basename (e.g. unzstd -> zstd).
+        frozen_exe = base_dir / invoked_name
+        shutil.copy2(exe_path, frozen_exe)
+        frozen_sha = _sha256(frozen_exe)
+        frozen_dsym: Path | None = None
+        orig_dsym = Path(str(exe_path) + ".dSYM")
+        if orig_dsym.is_dir() and not orig_dsym.is_symlink():
+            frozen_dsym = base_dir / (invoked_name + ".dSYM")
+            shutil.copytree(orig_dsym, frozen_dsym)
+
+        baseline_argv = [str(frozen_exe), *argv[1:]]
+        # Candidate argv preserves invoked symlink path if multicall basename differed!
+        invoked_exe_path = (
+            _normalize_no_follow(argv[0], work_cwd) if "/" in argv[0] else Path(shutil.which(argv[0]) or str(exe_path))
+        )
+        candidate_argv = [str(invoked_exe_path if invoked_name != exe_path.name else exe_path), *argv[1:]]
+
+        # 2. Baseline dry-run on FROZEN binary (smoke-tests frozen copy + captures exact oracles).
+        _clean_files(list(explicit_outs))
+        stdout_file = base_dir / "baseline_stdout.bin"
+        sample = exec_with_counters(
+            baseline_argv, label="baseline_hunt", cwd=work_cwd,
+            stdout_path=stdout_file, timeout_s=timeout_seconds,
+        )
+        if sample.timed_out or sample.exit_code != 0:
+            raise ValueError(
+                f"baseline command failed (exit={sample.exit_code}, timed_out={sample.timed_out}): "
+                f"{sample.error or 'check arguments or remove pre-existing output file'}"
+            )
+        stdout_sha = _sha256(stdout_file)
+        stdout_size = stdout_file.stat().st_size
+
+        # Check for destructive input removal or unexpected in-place mutation BEFORE cleaning anything!
+        post_snap = _snapshot_paths(cand_outs)
+        for p in cand_outs:
+            existed_before, sz0, mt0, ino0, _ = pre_snap[p]
+            exists_after, sz1, mt1, ino1, is_lnk1 = post_snap[p]
+            if existed_before and p not in explicit_outs:
+                if not exists_after:
+                    raise ValueError(
+                        f"workload deleted pre-existing input file `{p}` (e.g. `gzip`/`zstd --rm`). "
+                        "Use a non-destructive command (e.g. `gzip -k` or `zstd -o out.zst`) for repeatable benchmarking."
+                    )
+                if (sz0, mt0, ino0) != (sz1, mt1, ino1):
+                    raise ValueError(
+                        f"workload modified pre-existing file `{p}` in place. "
+                        "Remove pre-existing outputs before `hunt` or pass `--output-file` explicitly."
+                    )
+            if not existed_before and exists_after and is_lnk1:
+                raise ValueError(f"workload created a symlink at output path `{p}`; refusing to track symlinks.")
+
+        recorded_outputs: list[dict[str, Any]] = []
+        clean_outputs: list[Path] = []
+        for p in cand_outs:
+            existed_before = pre_snap[p][0]
+            exists_after, size_after, _, _, is_lnk1 = post_snap[p]
+            if not exists_after or is_lnk1:
+                continue
+            created = not existed_before
+            if created or p in explicit_outs:
+                recorded_outputs.append({
+                    "path": str(p),
+                    "sha256": _sha256(p),
+                    "size": size_after,
+                    "created_by_command": created,
+                })
+                clean_outputs.append(p)
+
+        if verify_cmd:
+            v_proc = _run_shell_cmd(
+                verify_cmd, timeout_seconds, cwd=work_cwd,
+                extra_env={"CPU_XRAY_CANDIDATE_STDOUT": str(stdout_file)},
+            )
+            if v_proc.returncode != 0:
+                detail = (v_proc.stderr or v_proc.stdout).strip()[-400:]
+                raise ValueError(f"baseline --verify command failed (exit={v_proc.returncode}): {detail}")
+        stdout_file.unlink(missing_ok=True)
+
+        # 3. Profile live hotspots on the frozen baseline.
+        hotspot_report = discover_hotspots_live(
+            baseline_argv, cwd=work_cwd, sample_seconds=sample_seconds,
+            warmup_seconds=warmup_seconds, top_k=12,
+            clean_outputs=clean_outputs, timeout_s=timeout_seconds,
+        )
+        sample_hotspots = list(hotspot_report.hotspots)
+        hotspots = list(sample_hotspots)
+        warnings.extend(hotspot_report.warnings)
+        profile_mode = hotspot_report.mode
+        saved_profile: str | None = None
+        site_locs: dict[str, tuple[str, int]] = {}
+        site_paths: list[Path] = []
+
+        # Preserve any file:line already found by sample before optional xctrace/perf overlay.
+        for h in sample_hotspots:
+            sf, ln = _parse_source_location(h.source_location)
+            if sf and Path(sf).is_absolute() and Path(sf).is_file():
+                site_locs[_hotspot_name(h)] = (str(Path(sf).resolve()), ln or 0)
+                if h.bare_name:
+                    site_locs.setdefault(h.bare_name, (str(Path(sf).resolve()), ln or 0))
+
+        actionable_sample = [h for h in hotspots if _is_actionable_hotspot(h)]
+        if use_instructions or not actionable_sample:
+            try:
+                from .trace_instructions import discover_hot_instructions_live
+
+                inst_rep = discover_hot_instructions_live(
+                    baseline_argv, cwd=work_cwd, sample_seconds=sample_seconds,
+                    warmup_seconds=warmup_seconds, debug_file=frozen_dsym,
+                    clean_outputs=clean_outputs, timeout_s=timeout_seconds,
+                )
+                extra_map, extra_paths = _index_sampled_site_locations(inst_rep)
+                site_locs.update(extra_map)
+                site_paths.extend(extra_paths)
+                if inst_rep.hotspots:
+                    prof_path = base_dir / "profile.json"
+                    _write_json_atomic(prof_path, inst_rep.to_dict())
+                    saved_profile = str(prof_path)
+                    profile_mode = inst_rep.mode
+                    if use_instructions or not actionable_sample:
+                        hotspots = list(inst_rep.hotspots)
+                elif use_instructions and inst_rep.warnings:
+                    warnings.extend(inst_rep.warnings)
+            except Exception as exc:
+                if use_instructions:
+                    warnings.append(f"INSTRUCTIONS_UNAVAILABLE: {exc}")
+
+        # Clean ephemeral scratch outputs after profiling so no truncated file lingers.
+        _clean_files(clean_outputs)
+
+        if sample.wall_ms < 80.0:
+            warnings.append(
+                f"SHORT_WORKLOAD({sample.wall_ms:.1f}ms): single-shot command is fast; "
+                "use a larger input or higher iteration flag (~300-2000ms) for clean hardware ABBA signal."
+            )
+        elif sample.wall_ms > 3000.0:
+            est_min = sample.wall_ms * 67.0 / 60000.0
+            warnings.append(
+                f"LONG_WORKLOAD({sample.wall_ms:.0f}ms): `iterate --rounds 5 --control` (67 trials) "
+                f"will take ~{est_min:.1f} min. Size the iteration input to ~0.3-2.0s for rapid iteration."
+            )
+
+        # 4. Auto-detect repo/build, confirm dynamic deps with detected repo, extract #1 target.
+        detected_repo, detected_build, build_source = _detect_repo_and_build(
+            exe_path, hotspots, repo, build_cmd, site_paths=site_paths,
+        )
+        if detected_repo is not None and detected_repo != pre_repo:
+            dyn_hazards = _check_local_dynamic_deps(exe_path, detected_repo)
+            if dyn_hazards:
+                raise ValueError(
+                    "executable links in-repo shared libraries that invalidate frozen-baseline ABBA: "
+                    + ", ".join(dyn_hazards[:4])
+                    + ". Build a static binary and retry."
+                )
+            is_git, git_root, git_clean, git_head, init_untracked = _git_info(detected_repo)
+        else:
+            is_git, git_root, git_clean, git_head, init_untracked = (
+                pre_is_git, pre_git_root, pre_git_clean, pre_git_head, pre_untracked,
+            )
+
+        cc_path = Path(compile_commands).resolve(strict=True) if compile_commands else None
+        target = _extract_target_brief(
+            hotspots, detected_repo, exe_path, target_function, target_rank,
+            invoked_name=invoked_name, saved_profile=saved_profile,
+            extra_locs=site_locs, compile_commands=cc_path,
+        )
+
+        # Fill source_location on serialized hotspot rows when sampled_code provided full paths.
+        hotspot_rows: list[dict[str, Any]] = []
+        for h in hotspots[:12]:
+            h_name = _hotspot_name(h)
+            loc = h.source_location
+            if not loc and h_name in site_locs:
+                fp, ln = site_locs[h_name]
+                loc = f"{fp}:{ln}" if ln else fp
+            hotspot_rows.append({
+                "rank": h.rank,
+                "function": h_name,
+                "bare_name": h.bare_name,
+                "symbol": h.symbol,
+                "binary": h.binary,
+                "exclusive_pct": h.exclusive_pct,
+                "inclusive_pct": h.inclusive_pct,
+                "amdahl_speedup_if_2_0x": h.amdahl_speedup_if_2_0x,
+                "amdahl_max_ceiling": h.amdahl_max_ceiling,
+                "source_location": loc,
+            })
+
+        session: dict[str, Any] = {
+            "version": SESSION_VERSION,
+            "session_name": session_dir.name,
+            "session_dir": str(session_dir),
+            "cwd": str(work_cwd),
+            "original_argv": list(argv),
+            "executable": str(exe_path),
+            "invoked_name": invoked_name,
+            "frozen_baseline": str(frozen_exe),
+            "frozen_baseline_sha256": frozen_sha,
+            "frozen_dsym": str(frozen_dsym) if frozen_dsym else None,
+            "incumbent_binary": str(frozen_exe),
+            "incumbent_sha256": frozen_sha,
+            "incumbent_iteration": 0,
+            "baseline_argv": baseline_argv,
+            "candidate_argv": candidate_argv,
+            "repo": str(detected_repo) if detected_repo else None,
+            "git_root": str(git_root) if git_root else None,
+            "build_cmd": detected_build,
+            "build_cmd_source": build_source,
+            "verify_cmd": verify_cmd,
+            "is_git_repo": is_git,
+            "git_clean_at_start": git_clean,
+            "git_head_at_start": git_head,
+            "initial_untracked": init_untracked,
+            "clean_outputs": [str(p) for p in clean_outputs],
+            "output_files": recorded_outputs,
+            "profile_mode": profile_mode,
+            "saved_profile": saved_profile,
+            "host_quiet_at_hunt": host.get("quiet_for_timing") is True,
+            "warnings": warnings,
+            "baseline": {
+                "exit_code": sample.exit_code,
+                "stdout_sha256": stdout_sha,
+                "stdout_bytes": stdout_size,
+                "wall_ms": sample.wall_ms,
+                "cycles": sample.cycles,
+                "instructions": sample.instructions,
+                "ipc": sample.ipc,
+                "pcore_cycle_share": sample.pcore_cycle_share,
+                "pmu_ok": sample.pmu_ok,
+                "residency_known": sample.residency_known,
+            },
+            "hotspots": hotspot_rows,
+            "target": target,
+            "best_iteration": None,
+        }
+        brief = _render_turn1_brief(session)
+        _write_text_atomic(session_dir / "turn1_brief.md", brief)
+        _write_json_atomic(session_dir / "session.json", session)
+        _write_json_atomic(session_dir / "history.json", [])
+        return {
+            "ok": True,
+            "session_dir": str(session_dir),
+            "brief_path": str(session_dir / "turn1_brief.md"),
+            "session": session,
+        }
+    except BaseException:
+        shutil.rmtree(session_dir, ignore_errors=True)
+        raise
+
+
+def _load_validated_session(sdir: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    session_path = sdir / "session.json"
+    history_path = sdir / "history.json"
+    if not session_path.is_file():
+        raise ValueError(f"not a cpu-xray hunt session (missing session.json): {sdir}")
+    try:
+        session = json.loads(session_path.read_text(encoding="utf-8"))
+        history = json.loads(history_path.read_text(encoding="utf-8")) if history_path.is_file() else []
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"corrupt hunt session JSON in {sdir}: {exc}") from exc
+    if not isinstance(session, dict) or session.get("version") != SESSION_VERSION:
+        raise ValueError(f"unsupported or corrupt hunt session version in {session_path}")
+    if not isinstance(history, list):
+        raise ValueError(f"corrupt history.json in {sdir}")
+    for req in ("cwd", "executable", "frozen_baseline", "frozen_baseline_sha256",
+                "baseline_argv", "candidate_argv", "baseline"):
+        if req not in session:
+            raise ValueError(f"session.json missing required field {req!r}")
+    return session, history
+
+
+def _verify_contained_binary(path: Path, expected_parent: Path, expected_sha: str, label: str) -> None:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError as exc:
+        raise ValueError(f"{label} binary is missing: {path}") from exc
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"{label} binary must be a regular non-symlink file: {path}")
+    resolved_parent = expected_parent.resolve()
+    if path.resolve().parent != resolved_parent:
+        raise ValueError(f"{label} binary escapes session directory: {path}")
+    if _sha256(path) != expected_sha:
+        raise ValueError(f"{label} binary SHA-256 changed since recording: {path}")
+
+
+def _safe_revert_repo(git_root: Path, session_dir: Path, session: dict[str, Any]) -> tuple[bool, str]:
+    """Restore tracked repo files to the last promoted state (only if repo was tracked-clean & HEAD unchanged)."""
+    if not session.get("is_git_repo") or not session.get("git_clean_at_start"):
+        return False, "revert skipped: repository had modified tracked files when `hunt` started"
+    git = shutil.which("git")
+    if not git:
+        return False, "revert skipped: git not found"
+    hd = _exec_runner([git, "rev-parse", "HEAD"], 15, cwd=git_root)
+    if hd.returncode != 0 or hd.stdout.strip() != session.get("git_head_at_start"):
+        return False, "revert skipped: git HEAD changed since `hunt` started"
+
+    # Reset both staged index and tracked working-tree edits back to initial HEAD.
+    rs = _exec_runner([git, "reset", "--quiet", "HEAD"], 30, cwd=git_root)
+    if rs.returncode != 0:
+        return False, f"git reset failed: {rs.stderr.strip()[-200:]}"
+    co = _exec_runner([git, "checkout", "--", "."], 30, cwd=git_root)
+    if co.returncode != 0:
+        return False, f"git checkout failed: {co.stderr.strip()[-200:]}"
+
+    promoted_patch = session_dir / "best" / "promoted.patch"
+    if promoted_patch.is_file() and promoted_patch.stat().st_size > 0:
+        chk = _exec_runner([git, "apply", "--check", str(promoted_patch)], 30, cwd=git_root)
+        if chk.returncode != 0:
+            return False, f"promoted.patch failed apply check: {chk.stderr.strip()[-200:]}"
+        ap = _exec_runner([git, "apply", str(promoted_patch)], 30, cwd=git_root)
+        if ap.returncode != 0:
+            return False, f"git apply of promoted patch failed: {ap.stderr.strip()[-200:]}"
+    return True, "reverted"
+
+
+def _next_iteration_number(sdir: Path, history: list[dict[str, Any]]) -> int:
+    highest = len(history)
+    iters_root = sdir / "iterations"
+    if iters_root.is_dir():
+        for child in iters_root.iterdir():
+            m = re.fullmatch(r"iter_(\d+)", child.name)
+            if m:
+                highest = max(highest, int(m.group(1)))
+    return highest + 1
+
+
+def iterate_session(
+    session_dir: str | Path,
+    *,
+    hypothesis: str = "",
+    build_cmd: str | None = None,
+    verify_cmd: str | None = None,
+    rounds: int = 5,
+    control: bool = True,
+    against: str = "incumbent",
+    wait_quiet_seconds: float = 0.0,
+    pin_cpu: int | str | list[int] | None = None,
+    allow_different_output: bool = False,
+    allow_unchanged_binary: bool = False,
+    revert_on_reject: bool = False,
+    promote: bool = False,
+    timeout_seconds: float = 60.0,
+) -> dict[str, Any]:
+    """Build, verify parity, run hardware ABBA, record durable history, and emit Turn-2 brief."""
+    if against not in ("incumbent", "baseline"):
+        raise ValueError("against must be 'incumbent' or 'baseline'")
+    if promote and against != "incumbent":
+        raise ValueError("--promote requires comparing against 'incumbent' so regressions cannot replace best/")
+    if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+        raise ValueError("timeout_seconds must be finite and positive")
+    if not math.isfinite(wait_quiet_seconds) or wait_quiet_seconds < 0:
+        raise ValueError("wait_quiet_seconds must be finite and nonnegative")
+    norm_pin = normalize_cpu_list(pin_cpu)
+
+    sdir = Path(session_dir).resolve(strict=True)
+    lock_path = sdir / ".lock"
+    with lock_path.open("a+", encoding="utf-8") as lock_handle:
+        fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
+        try:
+            return _iterate_session_locked(
+                sdir,
+                hypothesis=hypothesis,
+                build_cmd=build_cmd,
+                verify_cmd=verify_cmd,
+                rounds=rounds,
+                control=control,
+                against=against,
+                wait_quiet_seconds=wait_quiet_seconds,
+                pin_cpu=norm_pin,
+                allow_different_output=allow_different_output,
+                allow_unchanged_binary=allow_unchanged_binary,
+                revert_on_reject=revert_on_reject,
+                promote=promote,
+                timeout_seconds=timeout_seconds,
+            )
+        finally:
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+
+
+def _iterate_session_locked(
+    sdir: Path,
+    *,
+    hypothesis: str,
+    build_cmd: str | None,
+    verify_cmd: str | None,
+    rounds: int,
+    control: bool,
+    against: str,
+    wait_quiet_seconds: float,
+    pin_cpu: str | None,
+    allow_different_output: bool,
+    allow_unchanged_binary: bool,
+    revert_on_reject: bool,
+    promote: bool,
+    timeout_seconds: float,
+) -> dict[str, Any]:
+    session_path = sdir / "session.json"
+    history_path = sdir / "history.json"
+    session, history = _load_validated_session(sdir)
+
+    frozen_exe = Path(session["frozen_baseline"])
+    _verify_contained_binary(frozen_exe, sdir / "baseline", session["frozen_baseline_sha256"], "frozen baseline")
+    if session["baseline_argv"][0] != str(frozen_exe):
+        raise ValueError("session.json baseline_argv[0] does not match frozen_baseline")
+
+    incumbent_iter = int(session.get("incumbent_iteration", 0))
+    incumbent_exe = Path(session.get("incumbent_binary") or session["frozen_baseline"])
+    incumbent_sha = str(session.get("incumbent_sha256") or session["frozen_baseline_sha256"])
+    incumbent_parent = (sdir / "best") if incumbent_iter > 0 else (sdir / "baseline")
+    _verify_contained_binary(incumbent_exe, incumbent_parent, incumbent_sha, "incumbent")
+
+    work_cwd = Path(session["cwd"]).resolve(strict=True)
+    repo = Path(session["repo"]).resolve(strict=True) if session.get("repo") else None
+    git_root = Path(session["git_root"]).resolve(strict=True) if session.get("git_root") else None
+    exe_path = Path(session["executable"])
+
+    effective_build = build_cmd if build_cmd is not None else session.get("build_cmd")
+    effective_verify = verify_cmd if verify_cmd is not None else session.get("verify_cmd")
+    if effective_build is not None and not effective_build.strip():
+        raise ValueError("--build command must not be empty")
+    if effective_verify is not None and not effective_verify.strip():
+        raise ValueError("--verify command must not be empty")
+    if allow_different_output and not effective_verify:
+        raise ValueError("--allow-different-output requires a --verify command as correctness oracle")
+
+    clean_outputs = [Path(p) for p in session.get("clean_outputs", [])]
+    for cp in clean_outputs:
+        _assert_not_symlink_path(cp, label="clean_outputs entry")
+
+    compare_argv = (
+        [str(incumbent_exe), *session["baseline_argv"][1:]]
+        if (against == "incumbent" and incumbent_iter > 0)
+        else list(session["baseline_argv"])
+    )
+    compared_label = "incumbent" if (against == "incumbent" and incumbent_iter > 0) else "baseline"
+
+    iter_num = _next_iteration_number(sdir, history)
+    iter_dir = sdir / "iterations" / f"iter_{iter_num:04d}"
+    iter_dir.mkdir(parents=True, exist_ok=False)
+
+    patch_text, changed_files, cur_untracked = _git_diff_vs_head(git_root)
+    init_untracked_set = set(session.get("initial_untracked") or [])
+    new_untracked = sorted(u for u in cur_untracked if u not in init_untracked_set)
+    patch_path = iter_dir / "candidate.patch"
+    _write_text_atomic(patch_path, patch_text)
+    patch_sha = _sha256(patch_path)
+
+    def finish(
+        *,
+        ok: bool,
+        verdict: str,
+        build_ok: bool,
+        build_ms: float,
+        parity_ok: bool,
+        error: str | None = None,
+        abba: ABBAResult | None = None,
+        cand_sha: str | None = None,
+    ) -> dict[str, Any]:
+        reverted = False
+        revert_note = ""
+        promoted = False
+        if not ok and revert_on_reject and git_root is not None:
+            reverted, revert_note = _safe_revert_repo(git_root, sdir, session)
+        if ok and promote:
+            best_dir = sdir / "best"
+            best_dir.mkdir(exist_ok=True)
+            best_bin = best_dir / (session.get("invoked_name") or exe_path.name)
+            _copy_file_atomic(exe_path, best_bin)
+            _write_text_atomic(best_dir / "promoted.patch", patch_text)
+            session["best_iteration"] = iter_num
+            session["incumbent_iteration"] = iter_num
+            session["incumbent_binary"] = str(best_bin)
+            session["incumbent_sha256"] = cand_sha or _sha256(best_bin)
+            _write_json_atomic(session_path, session)
+            promoted = True
+
+        coaching = _diagnose_iteration(abba, verdict)
+        if revert_note and not reverted:
+            coaching.append(revert_note)
+        if new_untracked and reverted:
+            coaching.append(
+                "Note: new untracked files remain in repo (never auto-deleted): "
+                + ", ".join(new_untracked[:5])
+            )
+        row: dict[str, Any] = {
+            "iter": iter_num,
+            "hypothesis": hypothesis,
+            "compared_against": compared_label,
+            "incumbent_iteration_before": incumbent_iter,
+            "changed_files": changed_files,
+            "new_untracked_files": new_untracked,
+            "patch_sha256": patch_sha,
+            "candidate_sha256": cand_sha,
+            "build_ok": build_ok,
+            "build_ms": round(build_ms, 1),
+            "parity_ok": parity_ok,
+            "verdict": verdict,
+            "accepted": ok,
+            "control_enabled": control,
+            "rounds": rounds,
+            "wall_speedup": abba.wall_speedup if (abba and abba.ok) else None,
+            "cycle_reduction_ratio": abba.cycle_reduction_ratio if (abba and abba.ok and abba.pmu_ok) else None,
+            "instruction_ratio": abba.instruction_ratio_cand_over_base if (abba and abba.ok and abba.pmu_ok) else None,
+            "baseline_ipc": abba.baseline_ipc if (abba and abba.ok and abba.pmu_ok) else None,
+            "candidate_ipc": abba.candidate_ipc if (abba and abba.ok and abba.pmu_ok) else None,
+            "noise_cv_pct": abba.noise_cv_pct if (abba and abba.ok) else None,
+            "min_pcore_share": abba.min_pcore_share if (abba and abba.ok) else None,
+            "reverted": reverted,
+            "promoted": promoted,
+            "error": error,
+            "coaching": coaching,
+            "abba": abba.to_dict() if abba else None,
+            "iter_dir": str(iter_dir),
+        }
+        history_entry = {k: v for k, v in row.items() if k != "abba"}
+        history.append(history_entry)
+        _write_json_atomic(history_path, history)
+        brief_text = _render_turn2_brief(session, row, history)
+        _write_text_atomic(iter_dir / "turn2_brief.md", brief_text)
+        _write_json_atomic(iter_dir / "result.json", row)
+        row["brief_path"] = str(iter_dir / "turn2_brief.md")
+        return row
+
+    # 1. Build candidate if build_cmd is configured; snapshot pre-build SHA to catch stale rebuilds!
+    pre_build_sha = _sha256(exe_path) if exe_path.is_file() else None
+    build_ms = 0.0
+    if effective_build:
+        build_cwd = repo or work_cwd
+        t0 = time.monotonic()
+        try:
+            b_proc = _run_shell_cmd(effective_build, max(timeout_seconds, 180.0), cwd=build_cwd)
+        except subprocess.TimeoutExpired:
+            build_ms = (time.monotonic() - t0) * 1000.0
+            return finish(
+                ok=False, verdict="BUILD_TIMEOUT", build_ok=False, build_ms=build_ms,
+                parity_ok=False, error=f"build command timed out: {effective_build}",
+            )
+        except OSError as exc:
+            build_ms = (time.monotonic() - t0) * 1000.0
+            return finish(
+                ok=False, verdict="BUILD_FAILED", build_ok=False, build_ms=build_ms,
+                parity_ok=False, error=str(exc),
+            )
+        build_ms = (time.monotonic() - t0) * 1000.0
+        _write_text_atomic(iter_dir / "build.log", (b_proc.stdout or "") + "\n" + (b_proc.stderr or ""))
+        if b_proc.returncode != 0:
+            tail = ((b_proc.stderr or "") + "\n" + (b_proc.stdout or "")).strip()[-600:]
+            return finish(
+                ok=False, verdict="BUILD_FAILED", build_ok=False, build_ms=build_ms,
+                parity_ok=False, error=f"build failed (exit={b_proc.returncode}): {tail}",
+            )
+
+    if not exe_path.is_file():
+        return finish(
+            ok=False, verdict="BUILD_FAILED", build_ok=False, build_ms=build_ms,
+            parity_ok=False, error=f"candidate binary missing after build: {exe_path}",
+        )
+    cand_sha = _sha256(exe_path)
+    last_patch_sha = history[-1].get("patch_sha256") if history else None
+    compare_target_sha = incumbent_sha if compared_label == "incumbent" else session["frozen_baseline_sha256"]
+    if not allow_unchanged_binary:
+        if cand_sha == compare_target_sha:
+            reason = (
+                "no build command configured; rebuild manually or pass --build"
+                if effective_build is None
+                else f"candidate binary SHA-256 is identical to {compared_label} (edit had no effect or wrong --build target)"
+            )
+            return finish(
+                ok=False, verdict="NOOP_BUILD", build_ok=True, build_ms=build_ms,
+                parity_ok=False, error=reason, cand_sha=cand_sha,
+            )
+        if (
+            effective_build is not None
+            and pre_build_sha is not None
+            and cand_sha == pre_build_sha
+            and last_patch_sha is not None
+            and patch_sha != last_patch_sha
+        ):
+            return finish(
+                ok=False, verdict="NOOP_BUILD", build_ok=True, build_ms=build_ms, parity_ok=False,
+                error="source diff changed since last iteration, but build left executable SHA-256 unchanged (stale build / missing dependency)",
+                cand_sha=cand_sha,
+            )
+
+    # 2. Correctness & exact parity check BEFORE ABBA timing.
+    cand_stdout = iter_dir / "cand_stdout.bin"
+    try:
+        cand_sample = exec_with_counters(
+            session["candidate_argv"], label="cand_parity", cwd=work_cwd,
+            stdout_path=cand_stdout, timeout_s=timeout_seconds, clean_outputs=clean_outputs,
+        )
+        if cand_sample.timed_out or cand_sample.exit_code != session["baseline"]["exit_code"]:
+            return finish(
+                ok=False, verdict="PARITY_FAILED", build_ok=True, build_ms=build_ms, parity_ok=False,
+                error=(
+                    f"candidate failed workload (exit={cand_sample.exit_code}, "
+                    f"timed_out={cand_sample.timed_out}): {cand_sample.error or ''}"
+                ),
+                cand_sha=cand_sha,
+            )
+        if not allow_different_output:
+            if _sha256(cand_stdout) != session["baseline"]["stdout_sha256"]:
+                return finish(
+                    ok=False, verdict="PARITY_FAILED", build_ok=True, build_ms=build_ms, parity_ok=False,
+                    error=(
+                        "candidate stdout differs from frozen baseline "
+                        "(supply --verify + --allow-different-output if non-identical encodings are legal)"
+                    ),
+                    cand_sha=cand_sha,
+                )
+            for out_rec in session.get("output_files", []):
+                p = Path(out_rec["path"])
+                if not p.is_file() or p.is_symlink() or _sha256(p) != out_rec["sha256"]:
+                    return finish(
+                        ok=False, verdict="PARITY_FAILED", build_ok=True, build_ms=build_ms, parity_ok=False,
+                        error=f"candidate output file differs from frozen baseline: {out_rec['path']}",
+                        cand_sha=cand_sha,
+                    )
+        if effective_verify:
+            try:
+                v_proc = _run_shell_cmd(
+                    effective_verify, timeout_seconds, cwd=work_cwd,
+                    extra_env={"CPU_XRAY_CANDIDATE_STDOUT": str(cand_stdout)},
+                )
+            except subprocess.TimeoutExpired:
+                return finish(
+                    ok=False, verdict="VERIFY_TIMEOUT", build_ok=True, build_ms=build_ms,
+                    parity_ok=False, error=f"--verify timed out: {effective_verify}", cand_sha=cand_sha,
+                )
+            except OSError as exc:
+                return finish(
+                    ok=False, verdict="VERIFY_FAILED", build_ok=True, build_ms=build_ms,
+                    parity_ok=False, error=str(exc), cand_sha=cand_sha,
+                )
+            if v_proc.returncode != 0:
+                detail = ((v_proc.stderr or "") + "\n" + (v_proc.stdout or "")).strip()[-600:]
+                return finish(
+                    ok=False, verdict="VERIFY_FAILED", build_ok=True, build_ms=build_ms,
+                    parity_ok=False, error=f"--verify failed (exit={v_proc.returncode}): {detail}",
+                    cand_sha=cand_sha,
+                )
+    finally:
+        cand_stdout.unlink(missing_ok=True)
+
+    # 3. Palindromic hardware-counter ABBA directly on incumbent/baseline vs rebuilt candidate.
+    try:
+        abba = run_abba_comparison(
+            compare_argv, session["candidate_argv"],
+            rounds=rounds, cwd=work_cwd, fixed_work=True,
+            control=control, wait_quiet_s=wait_quiet_seconds, pin_cpu=pin_cpu,
+            timeout_s=timeout_seconds, clean_outputs=clean_outputs,
+            baseline_label=compared_label, candidate_label=f"iter_{iter_num:04d}",
+        )
+    finally:
+        _clean_files(clean_outputs)
+
+    base_accept = accepts_optimization(abba, parity_passed=True)
+    if base_accept:
+        if control and rounds >= 5:
+            if uncertainty_supports_gain(abba):
+                accepted, verdict = True, "ACCEPTED"
+            else:
+                accepted, verdict = False, "REJECTED_UNCERTAINTY"
+        else:
+            accepted, verdict = False, "SCREENED_FASTER_UNCONFIRMED"
+    elif not abba.ok:
+        accepted, verdict = False, abba.verdict
+    else:
+        accepted, verdict = False, f"REJECTED_{abba.verdict}"
+
+    return finish(
+        ok=accepted, verdict=verdict, build_ok=True, build_ms=build_ms,
+        parity_ok=True, error=None if abba.ok else "; ".join(abba.warnings) or abba.verdict,
+        abba=abba, cand_sha=cand_sha,
+    )
+
+
+def _abba_rss_energy(abba: ABBAResult) -> dict[str, float | None]:
+    """Summarize median baseline/candidate peak RSS (MiB) and energy (mJ) from ABBA samples."""
+    import statistics
+
+    base_s = [s for s in abba.samples if s.label == abba.baseline_label]
+    cand_s = [s for s in abba.samples if s.label == abba.candidate_label]
+    def _med(vals: list[float]) -> float | None:
+        return round(statistics.median(vals), 2) if vals else None
+    return {
+        "baseline_rss_mb": _med([s.peak_rss_mb for s in base_s if s.peak_rss_mb > 0]),
+        "candidate_rss_mb": _med([s.peak_rss_mb for s in cand_s if s.peak_rss_mb > 0]),
+        "baseline_energy_mj": _med([s.energy_mj for s in base_s if s.energy_mj is not None]),
+        "candidate_energy_mj": _med([s.energy_mj for s in cand_s if s.energy_mj is not None]),
+    }
+
+
+def _render_confirm_brief(report: dict[str, Any]) -> str:
+    prim = report["primary"]
+    verdict = "SHIP_READY" if report["ship_ready"] else "NEEDS_WORK"
+    lines: list[str] = [
+        f"# CPU X-Ray Candidate Confirmation (`{verdict}`)",
+        "",
+        f"- **Session:** `{report['session_dir']}`",
+        f"- **Frozen baseline:** `{report['baseline_binary']}` (`{report['baseline_sha256'][:12]}`)",
+        f"- **Candidate:** `{report['candidate_binary']}` (`{report['candidate_sha256'][:12]}`, source=`{report['candidate_source']}`)",
+        f"- **Verdict:** `{verdict}` (primary=`{prim['passed']}`, held-out=`{report['held_out_passed']}/{len(report['held_out'])}`, tests=`{report['tests_passed']}/{len(report['tests'])}`)",
+        "",
+        "## 1. Fresh Cumulative Confirmation vs Frozen Baseline",
+        f"- **Parity:** {'PASS' if prim['parity_ok'] else 'FAIL'}",
+    ]
+    if prim.get("error"):
+        lines.append(f"- **Failure detail:** {prim['error']}")
+    if prim.get("abba") and prim["abba"].get("ok"):
+        a = prim["abba"]
+        re_stats = prim.get("resource_stats") or {}
+        unc = a.get("uncertainty") or {}
+        w_ci = unc.get("wall") or {}
+        c_ci = unc.get("cycles") or {}
+        w_ci_s = f"[{w_ci['lower']:.3f}x, {w_ci['upper']:.3f}x]" if "lower" in w_ci else "n/a"
+        c_ci_s = f"[{c_ci['lower']:.3f}x, {c_ci['upper']:.3f}x]" if "lower" in c_ci else "n/a"
+        lines.append(
+            f"- **Wall:** `{a['wall_speedup']:.4f}x` (`{a['baseline_median_ms']:.2f} ms -> {a['candidate_median_ms']:.2f} ms`, 95% CI {w_ci_s})"
+        )
+        lines.append(
+            f"- **Cycles:** `{a['cycle_reduction_ratio']:.4f}x` (95% CI {c_ci_s}), "
+            f"ins `{a['instruction_ratio_cand_over_base']:.4f}x`, IPC `{a['baseline_ipc']:.3f} -> {a['candidate_ipc']:.3f}`"
+        )
+        lines.append(
+            f"- **Quality:** CV `{a['noise_cv_pct']:.2f}%`, P-core `{a['min_pcore_share']}`, verdict `{a['verdict']}`"
+        )
+        if re_stats.get("baseline_rss_mb") is not None or re_stats.get("baseline_energy_mj") is not None:
+            lines.append(
+                f"- **Resources:** peak RSS `{re_stats.get('baseline_rss_mb')} -> {re_stats.get('candidate_rss_mb')} MiB`, "
+                f"energy `{re_stats.get('baseline_energy_mj')} -> {re_stats.get('candidate_energy_mj')} mJ`"
+            )
+
+    lines.extend(["", "## 2. Held-Out Workloads (Anti-Overfitting & Non-Regression)"])
+    if report["held_out"]:
+        lines.append("| # | Args | Parity | Wall | Cycles | Verdict |")
+        lines.append("|---:|---|---|---:|---:|---|")
+        for idx, ho in enumerate(report["held_out"], start=1):
+            w = f"{ho['wall_speedup']:.3f}x" if ho.get("wall_speedup") else "-"
+            c = f"{ho['cycle_reduction_ratio']:.3f}x" if ho.get("cycle_reduction_ratio") else "-"
+            args_s = ho["args_str"].replace("|", "/")[:64]
+            lines.append(f"| {idx} | `{args_s}` | {'PASS' if ho['parity_ok'] else 'FAIL'} | {w} | {c} | `{ho['verdict']}` |")
+    else:
+        lines.append("_None supplied. Pass `--held-out \"<args...>\"` to verify gains generalize beyond the single tuning input._")
+
+    lines.extend(["", "## 3. Unit Tests & Adversarial Edge-Case Checks (`--test-cmd`)"])
+    if report["tests"]:
+        lines.append("| # | Command | Status | Time |")
+        lines.append("|---:|---|---|---:|")
+        for idx, tc in enumerate(report["tests"], start=1):
+            cmd_s = tc["command"].replace("|", "/")[:72]
+            st_s = "PASS" if tc["passed"] else f"FAIL (exit={tc['exit_code']})"
+            lines.append(f"| {idx} | `{cmd_s}` | {st_s} | {tc['wall_ms']:.0f} ms |")
+            if not tc["passed"] and tc.get("detail"):
+                lines.append(f"  - Failure output: `{tc['detail'][:240]}`")
+    else:
+        lines.append("_None supplied. Pass `--test-cmd \"<cmd>\"` (with `$CPU_XRAY_BASELINE_BIN` / `$CPU_XRAY_CANDIDATE_BIN`) to vet edge cases and project tests._")
+
+    if report.get("advisories"):
+        lines.extend(["", "## Advisories & Scope Limitations"])
+        for adv in report["advisories"]:
+            lines.append(f"- {adv}")
+    return "\n".join(lines) + "\n"
+
+
+def confirm_session(
+    session_dir: str | Path,
+    *,
+    held_out: list[str] | None = None,
+    test_cmds: list[str] | None = None,
+    verify_cmd: str | None = None,
+    allow_different_output: bool = False,
+    rounds: int = 5,
+    control: bool = True,
+    min_held_out_ratio: float = 0.98,
+    wait_quiet_seconds: float = 0.0,
+    pin_cpu: int | str | list[int] | None = None,
+    timeout_seconds: float = 60.0,
+    use_current_binary: bool = False,
+) -> dict[str, Any]:
+    """Independently vet a discovered candidate before shipping: fresh cumulative ABBA,
+    held-out parity/non-regression checks, and differential/unit `--test-cmd` gates."""
+    if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+        raise ValueError("timeout_seconds must be finite and positive")
+    if not math.isfinite(wait_quiet_seconds) or wait_quiet_seconds < 0:
+        raise ValueError("wait_quiet_seconds must be finite and nonnegative")
+    if not math.isfinite(min_held_out_ratio) or not (0.5 <= min_held_out_ratio <= 1.0):
+        raise ValueError("min_held_out_ratio must be in [0.5, 1.0]")
+    norm_pin = normalize_cpu_list(pin_cpu)
+
+    sdir = Path(session_dir).resolve(strict=True)
+    lock_path = sdir / ".lock"
+    with lock_path.open("a+", encoding="utf-8") as lock_handle:
+        fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
+        try:
+            return _confirm_session_locked(
+                sdir,
+                held_out=held_out or [],
+                test_cmds=test_cmds or [],
+                verify_cmd=verify_cmd,
+                allow_different_output=allow_different_output,
+                rounds=rounds,
+                control=control,
+                min_held_out_ratio=min_held_out_ratio,
+                wait_quiet_seconds=wait_quiet_seconds,
+                pin_cpu=norm_pin,
+                timeout_seconds=timeout_seconds,
+                use_current_binary=use_current_binary,
+            )
+        finally:
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+
+
+def _confirm_session_locked(
+    sdir: Path,
+    *,
+    held_out: list[str],
+    test_cmds: list[str],
+    verify_cmd: str | None,
+    allow_different_output: bool,
+    rounds: int,
+    control: bool,
+    min_held_out_ratio: float,
+    wait_quiet_seconds: float,
+    pin_cpu: str | None,
+    timeout_seconds: float,
+    use_current_binary: bool,
+) -> dict[str, Any]:
+    session, _ = _load_validated_session(sdir)
+    frozen_exe = Path(session["frozen_baseline"])
+    _verify_contained_binary(frozen_exe, sdir / "baseline", session["frozen_baseline_sha256"], "frozen baseline")
+    if session["baseline_argv"][0] != str(frozen_exe):
+        raise ValueError("session.json baseline_argv[0] does not match frozen_baseline")
+
+    work_cwd = Path(session["cwd"]).resolve(strict=True)
+    repo = Path(session["repo"]).resolve(strict=True) if session.get("repo") else None
+    effective_verify = verify_cmd if verify_cmd is not None else session.get("verify_cmd")
+    if allow_different_output and not effective_verify:
+        raise ValueError("--allow-different-output requires --verify as correctness oracle")
+
+    incumbent_iter = int(session.get("incumbent_iteration", 0))
+    if use_current_binary:
+        cand_exe = Path(session["executable"])
+        if not cand_exe.is_file():
+            raise ValueError(f"current candidate binary missing: {cand_exe}")
+        cand_sha = _sha256(cand_exe)
+        cand_source = "current_executable"
+    else:
+        if incumbent_iter <= 0:
+            raise ValueError("no promoted candidate yet; promote a win with `iterate --promote` or pass --use-current-binary")
+        cand_exe = Path(session["incumbent_binary"])
+        cand_sha = str(session["incumbent_sha256"])
+        _verify_contained_binary(cand_exe, sdir / "best", cand_sha, "promoted candidate")
+        cand_source = f"promoted_iter_{incumbent_iter}"
+
+    if cand_sha == session["frozen_baseline_sha256"]:
+        raise ValueError("candidate binary SHA-256 equals frozen baseline; nothing to confirm")
+
+    confirm_dir = sdir / "confirm"
+    confirm_dir.mkdir(exist_ok=True)
+    clean_outputs = [Path(p) for p in session.get("clean_outputs", [])]
+    for cp in clean_outputs:
+        _assert_not_symlink_path(cp, label="clean_outputs entry")
+
+    advisories: list[str] = []
+    if not held_out:
+        advisories.append("No --held-out workloads supplied: generalization beyond the tuning input was not checked.")
+    if not test_cmds:
+        advisories.append("No --test-cmd unit/adversarial edge-case suite supplied: edge cases beyond the tuning input were not checked.")
+    if not control or rounds < 5:
+        advisories.append("Confirmation ran with weakened timing gates (--no-control or rounds < 5); cannot reach SHIP_READY.")
+
+    # --- Gate 1: Fresh independent cumulative confirmation on original workload ---
+    prim_cand_argv = [str(cand_exe), *session["baseline_argv"][1:]]
+    prim_stdout = confirm_dir / "primary_stdout.bin"
+    prim_parity_ok = False
+    prim_error: str | None = None
+    try:
+        ps = exec_with_counters(
+            prim_cand_argv, label="confirm_primary_parity", cwd=work_cwd,
+            stdout_path=prim_stdout, timeout_s=timeout_seconds, clean_outputs=clean_outputs,
+        )
+        if ps.timed_out or ps.exit_code != session["baseline"]["exit_code"]:
+            prim_error = f"candidate exited with {ps.exit_code} (timed_out={ps.timed_out}): {ps.error or ''}"
+        elif not allow_different_output and _sha256(prim_stdout) != session["baseline"]["stdout_sha256"]:
+            prim_error = "candidate stdout differs from frozen baseline"
+        else:
+            out_ok = True
+            if not allow_different_output:
+                for out_rec in session.get("output_files", []):
+                    p = Path(out_rec["path"])
+                    if not p.is_file() or p.is_symlink() or _sha256(p) != out_rec["sha256"]:
+                        prim_error = f"candidate output file differs from frozen baseline: {out_rec['path']}"
+                        out_ok = False
+                        break
+            if out_ok and effective_verify:
+                vp = _run_shell_cmd(
+                    effective_verify, timeout_seconds, cwd=work_cwd,
+                    extra_env={"CPU_XRAY_CANDIDATE_STDOUT": str(prim_stdout)},
+                )
+                if vp.returncode != 0:
+                    prim_error = f"--verify failed (exit={vp.returncode}): {(vp.stderr or vp.stdout).strip()[-400:]}"
+                    out_ok = False
+            prim_parity_ok = out_ok
+    finally:
+        prim_stdout.unlink(missing_ok=True)
+        _clean_files(clean_outputs)
+
+    prim_abba: ABBAResult | None = None
+    prim_passed = False
+    prim_res_stats: dict[str, float | None] = {}
+    if prim_parity_ok:
+        try:
+            prim_abba = run_abba_comparison(
+                list(session["baseline_argv"]), prim_cand_argv,
+                rounds=rounds, cwd=work_cwd, fixed_work=True,
+                control=control, wait_quiet_s=wait_quiet_seconds, pin_cpu=pin_cpu,
+                timeout_s=timeout_seconds, clean_outputs=clean_outputs,
+                baseline_label="baseline", candidate_label="candidate",
+            )
+        finally:
+            _clean_files(clean_outputs)
+        prim_res_stats = _abba_rss_energy(prim_abba)
+        prim_passed = bool(
+            control and rounds >= 5
+            and accepts_optimization(prim_abba, parity_passed=True)
+            and uncertainty_supports_gain(prim_abba)
+        )
+        if prim_abba.ok and 1.0 < prim_abba.cycle_reduction_ratio < 1.08:
+            advisories.append(
+                f"Small gain ({prim_abba.cycle_reduction_ratio:.3f}x cycles): verify robustness to code layout "
+                "(e.g. `-falign-loops=64` or shifted link order) before attributing to microarchitecture."
+            )
+        if not prim_passed and prim_error is None:
+            prim_error = "; ".join(prim_abba.warnings) or prim_abba.verdict
+
+    primary_summary: dict[str, Any] = {
+        "parity_ok": prim_parity_ok,
+        "passed": prim_passed,
+        "error": prim_error,
+        "resource_stats": prim_res_stats,
+        "abba": prim_abba.to_dict() if prim_abba else None,
+    }
+
+    # --- Gate 2: Held-out workloads (exact baseline vs candidate parity + non-regression ABBA) ---
+    held_out_results: list[dict[str, Any]] = []
+    for idx, raw_args in enumerate(held_out, start=1):
+        extra_args = shlex.split(raw_args)
+        ho_base_argv = [str(frozen_exe), *extra_args]
+        ho_cand_argv = [str(cand_exe), *extra_args]
+        ho_cands, _, ho_flagged = _candidate_output_paths(ho_base_argv, work_cwd, None)
+        ho_pre = _snapshot_paths(ho_cands)
+        for fp in ho_flagged:
+            if ho_pre[fp][0]:
+                raise ValueError(f"held-out #{idx} output path already exists before run: {fp}")
+
+        b_out_f = confirm_dir / f"ho_{idx}_base_stdout.bin"
+        c_out_f = confirm_dir / f"ho_{idx}_cand_stdout.bin"
+        ho_clean: list[Path] = []
+        ho_parity = False
+        ho_err: str | None = None
+        ho_abba: ABBAResult | None = None
+        ho_passed = False
+        ho_verdict = "PARITY_FAILED"
+        try:
+            bs = exec_with_counters(ho_base_argv, label=f"ho_{idx}_base", cwd=work_cwd, stdout_path=b_out_f, timeout_s=timeout_seconds)
+            ho_post = _snapshot_paths(ho_cands)
+            for p in ho_cands:
+                ex0, sz0, mt0, ino0, _ = ho_pre[p]
+                ex1, sz1, mt1, ino1, lnk1 = ho_post[p]
+                if ex0 and (not ex1 or (sz0, mt0, ino0) != (sz1, mt1, ino1)):
+                    raise ValueError(f"held-out #{idx} deleted or mutated pre-existing file: {p}")
+                if not ex0 and ex1 and lnk1:
+                    raise ValueError(f"held-out #{idx} created a symlink output: {p}")
+            ho_out_hashes: dict[Path, str] = {}
+            for p in ho_cands:
+                if not ho_pre[p][0] and ho_post[p][0] and not ho_post[p][4]:
+                    ho_out_hashes[p] = _sha256(p)
+                    ho_clean.append(p)
+
+            if bs.timed_out or bs.exit_code != 0:
+                ho_err = f"held-out baseline failed (exit={bs.exit_code}, timed_out={bs.timed_out})"
+            else:
+                base_stdout_sha = _sha256(b_out_f)
+                cs = exec_with_counters(
+                    ho_cand_argv, label=f"ho_{idx}_cand", cwd=work_cwd,
+                    stdout_path=c_out_f, timeout_s=timeout_seconds, clean_outputs=ho_clean,
+                )
+                if cs.timed_out or cs.exit_code != bs.exit_code:
+                    ho_err = f"held-out candidate failed (exit={cs.exit_code}, timed_out={cs.timed_out})"
+                elif not allow_different_output and _sha256(c_out_f) != base_stdout_sha:
+                    ho_err = "held-out candidate stdout differs from frozen baseline"
+                else:
+                    files_ok = True
+                    if not allow_different_output:
+                        for p, exp_sha in ho_out_hashes.items():
+                            if not p.is_file() or p.is_symlink() or _sha256(p) != exp_sha:
+                                ho_err = f"held-out candidate output differs: {p}"
+                                files_ok = False
+                                break
+                    ho_parity = files_ok
+        finally:
+            b_out_f.unlink(missing_ok=True)
+            c_out_f.unlink(missing_ok=True)
+            _clean_files(ho_clean)
+
+        if ho_parity:
+            try:
+                ho_abba = run_abba_comparison(
+                    ho_base_argv, ho_cand_argv,
+                    rounds=rounds, cwd=work_cwd, fixed_work=True,
+                    control=control, wait_quiet_s=wait_quiet_seconds, pin_cpu=pin_cpu,
+                    timeout_s=timeout_seconds, clean_outputs=ho_clean,
+                    baseline_label=f"ho_{idx}_base", candidate_label=f"ho_{idx}_cand",
+                )
+            finally:
+                _clean_files(ho_clean)
+            ho_passed = bool(
+                ho_abba.ok and ho_abba.pmu_ok and ho_abba.residency_known
+                and ho_abba.quiet_for_timing
+                and ho_abba.min_pcore_share is not None and ho_abba.min_pcore_share >= 0.90
+                and ho_abba.noise_cv_pct <= 8.0
+                and ho_abba.wall_speedup >= min_held_out_ratio
+                and ho_abba.cycle_reduction_ratio >= min_held_out_ratio
+                and (control and rounds >= 5)
+            )
+            if ho_passed:
+                ho_verdict = "HELD_OUT_FASTER" if ho_abba.verdict == "VERIFIED_FASTER" else "HELD_OUT_NONREGRESSION"
+            elif not ho_abba.ok:
+                ho_verdict = ho_abba.verdict
+            elif ho_abba.wall_speedup < min_held_out_ratio or ho_abba.cycle_reduction_ratio < min_held_out_ratio:
+                ho_verdict = "HELD_OUT_REGRESSION"
+            else:
+                ho_verdict = f"HELD_OUT_UNCONFIRMED_{ho_abba.verdict}"
+
+        held_out_results.append({
+            "args_str": raw_args,
+            "parity_ok": ho_parity,
+            "passed": ho_passed,
+            "verdict": ho_verdict,
+            "wall_speedup": ho_abba.wall_speedup if (ho_abba and ho_abba.ok) else None,
+            "cycle_reduction_ratio": ho_abba.cycle_reduction_ratio if (ho_abba and ho_abba.ok and ho_abba.pmu_ok) else None,
+            "error": ho_err,
+            "abba": ho_abba.to_dict() if ho_abba else None,
+        })
+
+    # --- Gate 3: Project unit tests & differential edge-case commands ---
+    test_results: list[dict[str, Any]] = []
+    test_env = {
+        "CPU_XRAY_BASELINE_BIN": str(frozen_exe),
+        "CPU_XRAY_CANDIDATE_BIN": str(cand_exe),
+        "CPU_XRAY_SESSION_DIR": str(sdir),
+        "CPU_XRAY_REPO": str(repo) if repo else "",
+    }
+    test_cwd = repo or work_cwd
+    for cmd_str in test_cmds:
+        t0 = time.monotonic()
+        try:
+            tp = _run_shell_cmd(cmd_str, max(timeout_seconds, 180.0), cwd=test_cwd, extra_env=test_env)
+            elapsed = (time.monotonic() - t0) * 1000.0
+            passed = tp.returncode == 0
+            detail = "" if passed else ((tp.stderr or "") + "\n" + (tp.stdout or "")).strip()[-600:]
+            exit_code = tp.returncode
+        except subprocess.TimeoutExpired:
+            elapsed = (time.monotonic() - t0) * 1000.0
+            passed = False
+            detail = f"timed out after {max(timeout_seconds, 180.0):.0f}s"
+            exit_code = 124
+        except OSError as exc:
+            elapsed = (time.monotonic() - t0) * 1000.0
+            passed = False
+            detail = str(exc)
+            exit_code = 127
+        test_results.append({
+            "command": cmd_str,
+            "passed": passed,
+            "exit_code": exit_code,
+            "wall_ms": round(elapsed, 1),
+            "detail": detail,
+        })
+
+    ho_pass_count = sum(1 for h in held_out_results if h["passed"])
+    test_pass_count = sum(1 for t in test_results if t["passed"])
+    ship_ready = bool(
+        prim_passed
+        and ho_pass_count == len(held_out_results)
+        and test_pass_count == len(test_results)
+    )
+    advisories.append("Warm-cache execution measured; cold-disk/first-touch I/O regimes are not established unless explicitly tested.")
+
+    report: dict[str, Any] = {
+        "ok": True,
+        "ship_ready": ship_ready,
+        "session_dir": str(sdir),
+        "baseline_binary": str(frozen_exe),
+        "baseline_sha256": session["frozen_baseline_sha256"],
+        "candidate_binary": str(cand_exe),
+        "candidate_sha256": cand_sha,
+        "candidate_source": cand_source,
+        "primary": primary_summary,
+        "held_out": held_out_results,
+        "held_out_passed": ho_pass_count,
+        "tests": test_results,
+        "tests_passed": test_pass_count,
+        "advisories": advisories,
+    }
+    brief = _render_confirm_brief(report)
+    brief_path = confirm_dir / "confirm_brief.md"
+    _write_text_atomic(brief_path, brief)
+    _write_json_atomic(confirm_dir / "confirm_report.json", report)
+    report["brief_path"] = str(brief_path)
+    return report
+
+
+def session_status(session_dir: str | Path) -> dict[str, Any]:
+    """Return a concise overview of a ``hunt`` session and all recorded iterations."""
+    sdir = Path(session_dir).resolve(strict=True)
+    session, history = _load_validated_session(sdir)
+    accepted = [h for h in history if h.get("accepted")]
+    best = max(accepted, key=lambda h: h.get("cycle_reduction_ratio") or 0.0) if accepted else None
+    return {
+        "ok": True,
+        "session_dir": str(sdir),
+        "command": " ".join(session.get("original_argv") or []),
+        "repo": session.get("repo"),
+        "build_cmd": session.get("build_cmd"),
+        "target": {
+            "function": (session.get("target") or {}).get("function"),
+            "source_file": (session.get("target") or {}).get("source_file"),
+            "source_line": (session.get("target") or {}).get("source_line"),
+            "exclusive_pct": (session.get("target") or {}).get("exclusive_pct"),
+            "regime": (session.get("target") or {}).get("regime"),
+        },
+        "baseline_wall_ms": session["baseline"]["wall_ms"],
+        "iterations_count": len(history),
+        "accepted_count": len(accepted),
+        "best_accepted": best,
+        "best_promoted_iteration": session.get("best_iteration"),
+        "incumbent_iteration": session.get("incumbent_iteration", 0),
+        "history": history,
+    }

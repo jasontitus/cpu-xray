@@ -14,6 +14,55 @@ Use [`./scripts/cpu-xray`](./scripts/cpu-xray) as your closed-loop profiler, com
 
 ---
 
+## Fast Path: One-Command Autonomous Loop (`hunt` -> edit -> `iterate`)
+
+When the user gives you a single CLI workload command (for example `zstd -19 x.txt -o x.txt.zstd`, `./target/release/tool bench data.bin`, or `./parse twitter.json`) and wants you to find the slowest code and iterate on it automatically, use the high-level autopilot workflow:
+
+1. **Intake & Profile (`hunt`):**
+   ```bash
+   ./scripts/cpu-xray hunt -- ./zstd -19 x.txt -o x.txt.zstd
+   # Optional overrides: --output /tmp/zstd-hunt --repo ../zstd --build 'CFLAGS="-O3 -g" make -C programs -j zstd' --verify 'zstd -dc x.txt.zstd | cmp - x.txt' --instructions
+   ```
+   - **CLI syntax check:** Note that `zstd` needs `-o x.txt.zstd` (without `-o`, `zstd x.txt x.txt.zstd` treats both arguments as inputs). Remove any pre-existing output file before `hunt` (or pass `--output-file`), and never use input-deleting flags (`gzip` without `-k`, `zstd --rm`): `hunt` refuses destructive/in-place workloads so user inputs are never lost.
+   - **Isolation & Intake:** Default sessions are created in `/tmp/cpu-xray-hunts/<exe>-<timestamp>` (never dirtying the git repo). `hunt` rejects binaries dynamically linked against in-repo `.dylib`/`.so` libraries (build statically, e.g., `make -C programs zstd-nomt` or `-DBUILD_SHARED_LIBS=OFF`), freezes the baseline binary (+ `.dSYM`), runs baseline dry-run on the frozen binary to capture PMU counters + exit/stdout/created-file SHA-256 oracles, auto-cleans created outputs before/after trials, profiles live hotspots (filtering system/unsymbolized frames), auto-detects the enclosing git repo & build command, extracts the #1 Amdahl hotspot + guardrails/forensics, and prints `<session>/turn1_brief.md`.
+   - **Stripped system binary (`Repo: UNAVAILABLE`):** If the user named an installed system binary (e.g. `/opt/homebrew/bin/zstd`), locate or clone its source repo, build statically with `-O3 -g` (or Rust `debug = 2`), and re-run `hunt` on that local binary.
+   - **Workload sizing:** Aim for `0.3–2.0 s` per single run (`SHORT_WORKLOAD` < 80 ms has high startup/sampling noise; `LONG_WORKLOAD` > 3 s makes 67-trial controlled ABBA slow).
+
+2. **Edit & Verify Loop (`iterate`):**
+   Read `turn1_brief.md` (and on later rounds, `iterations/iter_NNNN/turn2_brief.md`). Form **one** falsifiable hypothesis grounded in the hotspot and hardware counters (see [5-Regime Playbook](references/REGIME_PLAYBOOK.md)), edit the hot source file, then run:
+   ```bash
+   ./scripts/cpu-xray iterate <session_dir> \
+     --hypothesis "<one-line falsifiable hypothesis>" \
+     --rounds 5 --revert-on-reject --promote
+   ```
+   - Rebuilds via `/bin/sh -c` in the repo, rejects silent/stale no-op rebuilds, verifies exact exit + stdout + output-file SHA-256 parity (+ optional `--verify`, which receives `CPU_XRAY_CANDIDATE_STDOUT`) BEFORE timing, runs **A/A-controlled** palindromic hardware ABBA against the **current promoted incumbent** (so regressions over an earlier win can never be promoted!), requires `accepts_optimization` + 95% paired bootstrap `uncertainty_supports_gain` (pass `--no-control` only for fast unverified screening; screening cannot `--promote`), logs durable `history.json` + `turn2_brief.md`, and exits `0` only on confirmed hardware acceptance.
+   - `--revert-on-reject` restores tracked git edits back to the last clean/promoted checkpoint on failure (refuses if tracked files were dirty at `hunt` or if git `HEAD` moved).
+   - If a valid algorithmic change legally alters output bytes (e.g. different valid compressed bitstream), pass `--verify "<roundtrip check>" --allow-different-output`; never waive exact output parity without a strong semantic `--verify` oracle.
+   - Inspect progress anytime with `./scripts/cpu-xray status <session_dir>`.
+
+3. **Stopping, Bottleneck Shift & Mandatory Candidate Vetting Gate (`confirm`):**
+   - **Stop** after 3–5 consecutive rejections without a new microarchitectural lever, or when the remaining target hotspot has `< 10%` exclusive share.
+   - **Bottleneck shift:** After a promoted win, re-profile the promoted binary (`./scripts/cpu-xray discover --instructions -- <exe> <args...>`) to see if a new function became #1 while keeping the same session (so original `baseline/<exe>` stays frozen).
+   - **Vet the discovered candidate thoroughly BEFORE declaring victory (never trust single-input happy-path parity alone!):**
+     1. **Write or run an adversarial differential edge-case suite** comparing `$CPU_XRAY_BASELINE_BIN` vs `$CPU_XRAY_CANDIDATE_BIN` across corner cases the tuning input doesn't exercise:
+        - Empty, tiny, sub-vector, and prime/non-multiple-of-SIMD lengths (`0, 1, 3, 7, 15, 16, 17, 79`).
+        - Degenerate numeric/key inputs: all-zeros, negatives, signed `-0.0`, exact tie-breaks (e.g. `1.0` ULP flips from `a * (1/b)` vs `a / b`), `NULL`/missing keys, malformed inputs/error exit codes, and batch-size remainders (`1, 2, 3, 4, 5, 7`).
+     2. **Skepticism check on large (`> 2x`) or small (`< 10%`) wins:**
+        - Inspect baseline vs candidate disassembly (`otool -tv` / `objdump`) and ablate against free baseline configs (default flags/PRAGMAs, `-ffast-math` if FP, `mmap`) so you understand *exactly* where every multiplier came from and never mistake a baseline handicap for a kernel win.
+        - For small gains (`< 10%`), verify code-placement robustness (`-falign-loops=64` or shifted layout).
+     3. **Run `cpu-xray confirm` (fail-closed `SHIP_READY` gate):**
+        ```bash
+        ./scripts/cpu-xray confirm <session_dir> \
+          --held-out "<second unseen workload args>" \
+          --test-cmd "<project unit tests>" \
+          --test-cmd "<adversarial differential edge-case script using $CPU_XRAY_BASELINE_BIN and $CPU_XRAY_CANDIDATE_BIN>" \
+          --rounds 5 --wait-quiet-seconds 30
+        ```
+        `confirm` independently re-verifies cumulative speedup vs original frozen `baseline/<exe>` (with 95% CI, RSS, and energy), verifies exact parity + `>= 0.98x` non-regression on every `--held-out` workload, runs every `--test-cmd`, writes `<session>/confirm/confirm_brief.md`, and exits `0` only on `SHIP_READY`.
+
+For library-only C/C++ APIs without a CLI binary, multi-corpus screening matrices, or deep instruction-level analysis, use the full 6-step workflow below.
+---
+
 ## Mandatory 6-Step Closed-Loop Workflow
 
 ### Step 1: Check Host Contention & Calibrate Memory Hierarchy
@@ -62,7 +111,25 @@ For Zig, retain optimized project-toolchain binaries with full DWARF and matchin
     --candidate-sources ../lz4/lib/lz4.c,/tmp/cand_lz4hc.c \
     --call 'LZ4_compress_HC((const char*)IN, (char*)OUT, (int)IN_LEN, (int)OUT_CAP, 1)' \
     --corpus <corpus_file> --rounds 5
+  # Record a sealed pure-API call sequence (7 edge regimes + corpus) or stateful sequence spec (`-DCPU_XRAY_RECORD`):
+  ./scripts/cpu-xray c-harness ../lz4/lib/lz4.c ../lz4/lib/lz4hc.c \
+    --call 'LZ4_compress_HC((const char*)IN, (char*)OUT, (int)IN_LEN, (int)OUT_CAP, 1)' \
+    --corpus <corpus_file> --record results/lz4_seq
+  ./scripts/cpu-xray sequence-validate results/lz4_seq/trace.jsonl
+  # Verify baseline / control-only A/A (`[0.98, 1.02]` with hardware PMU gate) / unsealed candidate replay (full TU list):
+  ./scripts/cpu-xray c-harness ../lz4/lib/lz4.c ../lz4/lib/lz4hc.c --sequence results/lz4_seq --control --rounds 5
+  ./scripts/cpu-xray c-harness ../lz4/lib/lz4.c ../lz4/lib/lz4hc.c --sequence results/lz4_seq \
+    --candidate-sources ../lz4/lib/lz4.c,/tmp/cand_lz4hc.c --rounds 5 --control
+
+  # Seal a C/C++ compilation recipe (`mode: "objects"` for driver-linked replay; supports `sealed_rel=path` mapping):
+  ./scripts/cpu-xray seal-compilation recipe.json --output results/sealed_comp
+  ./scripts/cpu-xray verify-compilation results/sealed_comp/provenance.json
+  ./scripts/cpu-xray prepare-candidate results/sealed_comp/provenance.json lz4hc.c=/tmp/cand_lz4hc.c --output results/cand_proof
+  ./scripts/cpu-xray verify-candidate results/cand_proof/candidate.json
+  ./scripts/cpu-xray c-harness ../lz4/lib/lz4.c ../lz4/lib/lz4hc.c --sequence results/lz4_seq \
+    --candidate-sources lz4hc.c=/tmp/cand_lz4hc.c --provenance results/sealed_comp/provenance.json --rounds 5
   ```
+  With `--provenance results/sealed_comp/provenance.json` (`mode: "objects"`), `c-harness` (single-call or `--sequence`) compiles library TUs inside a fresh frozen workspace from the sealed tree with exact sealed flags, compiles the generated driver with driver-owned flags (so strict library `-Werror`/`-W*`/`-std=*` never break the driver), enforces depfile closure on both library and driver, forwards sanitized `manifest["environment"]` to verify and ABBA runs, requires full baseline source completeness, and rejects `--cflag` overrides. For return-0-means-OK APIs (`zlib`/`zstd`), declare `size_mode: "expr"` with `size_expr` so output bytes are actually hashed. For standalone CLI binaries (Rust/Zig/C/C++ executables like `zstd`, `rg`, `jq`, or `simdjson` CLI benchmarks), use `discover --instructions` + `experiment manifest.json` + `abba --fixed-work --control` rather than `c-harness`. Replay timings are isolated microbenchmark evidence, not production workload timing, and in-process candidate C/C++ code is trusted local code, not sandboxed.
 - **If scanning statically before running**, ALWAYS pass `--entry <api_fn>` so unreachable paths (e.g. decompression when optimizing compression) are pruned:
   ```bash
   ./scripts/cpu-xray discover --source-dir <src_dir> --entry <entry_api_fn>
@@ -129,6 +196,7 @@ Before promoting instruction-level advice into a production candidate:
      --cand-bench "<release_bench_binary> <args>" --fixed-work --rounds 3
    ```
    Project evaluation runs in isolated workspace copies. Final application checks the original source snapshot and replaces it atomically only after acceptance. Keep the frozen baseline outside candidate build outputs; build commands are trusted code, not sandboxed.
+   Optional `--provenance provenance.json` verifies target-source identity and entrypoint against a sealed compilation before and after evaluation; autotune's synthetic analysis and `--build-cmd` still execute under their own toolchains (`scope: "target_source_identity_only_not_autotune_build_recipe"`).
 
 ### Step 6: Palindromic ABBA Hardware-Counter Acceptance Gate
 Rebuild the release binary (never overlapping compilation with timing) and compare against `/tmp/xray_frozen_baseline`:

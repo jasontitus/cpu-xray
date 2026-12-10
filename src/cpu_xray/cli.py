@@ -11,6 +11,7 @@ import sys
 from typing import Any
 
 from . import __version__
+from .autopilot import confirm_session, hunt_command, iterate_session, session_status
 from .autotuner import (
     build_llm_optimization_prompt,
     evaluate_and_sweep_llm_response,
@@ -18,6 +19,12 @@ from .autotuner import (
     splice_candidate_into_file_text,
 )
 from .c_harness import run_c_api_harness
+from .compilation import (
+    prepare_candidate,
+    seal_compilation,
+    verify_candidate,
+    verify_compilation,
+)
 from .cost_model import (
     evaluate_cpu_cost,
     render_compact_turn2_digest,
@@ -37,6 +44,7 @@ from .linux_perf import is_perf_data, parse_perf_hotspots, parse_perf_instructio
 from .ir_asm_analyzer import analyze_source_function
 from .profiler import accepts_optimization, query_host_status, run_abba_comparison, run_memory_hierarchy_probe
 from .source_edit import apply_source_replacement
+from .sequence import validate_sequence
 
 
 def cmd_host_status(args: argparse.Namespace) -> int:
@@ -657,6 +665,7 @@ def cmd_autotune(args: argparse.Namespace) -> int:
         fixed_work=args.fixed_work,
         output_capacity=args.output_capacity,
         expected_source=(Path(apply_chunk.file_path).resolve(), original) if apply_chunk else None,
+        provenance=args.provenance or None,
     )
 
     applied_to: str | None = None
@@ -683,7 +692,7 @@ def cmd_c_harness(args: argparse.Namespace) -> int:
     cands = [c.strip() for c in args.candidate_sources.split(",") if c.strip()] if args.candidate_sources else None
     res = run_c_api_harness(
         args.sources,
-        call_expr=args.call,
+        call_expr=args.call or "",
         headers=hdrs,
         include_dirs=incs,
         corpus_path=args.corpus or None,
@@ -691,11 +700,141 @@ def cmd_c_harness(args: argparse.Namespace) -> int:
         verify_call_expr=args.verify_call or None,
         sample_seconds=args.seconds,
         abba_rounds=args.rounds,
+        extra_cflags=args.cflag or None,
         output_capacity=args.output_capacity,
+        sequence_path=args.sequence or None,
+        record_output=args.record or None,
+        sequence_reps=args.reps,
+        reset_policy=args.reset,
+        provenance=args.provenance or None,
+        control=args.control,
+        wait_quiet_s=args.wait_quiet_seconds,
+        pin_cpu=args.pin_cpu,
     )
     print(json.dumps(res.to_dict(), indent=2))
     return 0 if res.ok and (res.parity_passed is not False) else 2
 
+
+def cmd_seal_compilation(args: argparse.Namespace) -> int:
+    manifest = seal_compilation(args.recipe, args.output, timeout=args.timeout_seconds)
+    print(json.dumps(manifest, indent=2))
+    return 0
+
+
+def cmd_verify_compilation(args: argparse.Namespace) -> int:
+    manifest = verify_compilation(args.provenance, timeout=args.timeout_seconds)
+    print(json.dumps(manifest, indent=2))
+    return 0
+
+
+def cmd_prepare_candidate(args: argparse.Namespace) -> int:
+    proof = prepare_candidate(args.provenance, args.candidates, args.output, timeout=args.timeout_seconds)
+    print(json.dumps(proof, indent=2))
+    return 0
+
+
+def cmd_verify_candidate(args: argparse.Namespace) -> int:
+    proof = verify_candidate(args.candidate, timeout=args.timeout_seconds)
+    print(json.dumps(proof, indent=2))
+    return 0
+
+
+def cmd_sequence_validate(args: argparse.Namespace) -> int:
+    sequence, root = validate_sequence(args.bundle, require_expected=not args.spec)
+    summary = {
+        "ok": True,
+        "root": str(root),
+        "entrypoint": sequence["entrypoint"],
+        "steps": len(sequence["steps"]),
+        "scope": sequence["scope"],
+        "complete": sequence.get("complete", False),
+        "seal": sequence.get("seal"),
+        "trace": sequence.get("trace"),
+        "compilation": sequence.get("compilation"),
+    }
+    print(json.dumps(summary, indent=2))
+    return 0
+
+
+def cmd_hunt(args: argparse.Namespace) -> int:
+    cmd = list(args.command)
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+    if not cmd:
+        raise ValueError("pass the workload command after `--`, e.g. `cpu-xray hunt --output /tmp/hunt -- ./zstd -19 x.txt -o x.txt.zstd`")
+    res = hunt_command(
+        cmd,
+        output=args.output,
+        cwd=args.cwd,
+        repo=args.repo,
+        build_cmd=args.build,
+        verify_cmd=args.verify,
+        output_files=args.output_file,
+        compile_commands=args.compile_commands,
+        sample_seconds=args.seconds,
+        warmup_seconds=args.warmup_seconds,
+        use_instructions=args.instructions,
+        target_function=args.target_function,
+        target_rank=args.rank,
+        timeout_seconds=args.timeout_seconds,
+    )
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(Path(res["brief_path"]).read_text(encoding="utf-8"))
+    return 0
+
+
+def cmd_iterate(args: argparse.Namespace) -> int:
+    res = iterate_session(
+        args.session,
+        hypothesis=args.hypothesis,
+        build_cmd=args.build,
+        verify_cmd=args.verify,
+        rounds=args.rounds,
+        control=not args.no_control,
+        against=args.against,
+        wait_quiet_seconds=args.wait_quiet_seconds,
+        pin_cpu=args.pin_cpu,
+        allow_different_output=args.allow_different_output,
+        allow_unchanged_binary=args.allow_unchanged_binary,
+        revert_on_reject=args.revert_on_reject,
+        promote=args.promote,
+        timeout_seconds=args.timeout_seconds,
+    )
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(Path(res["brief_path"]).read_text(encoding="utf-8"))
+    return 0 if res.get("accepted") else 1
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    st = session_status(args.session)
+    print(json.dumps(st, indent=2))
+    return 0
+
+
+def cmd_confirm(args: argparse.Namespace) -> int:
+    res = confirm_session(
+        args.session,
+        held_out=args.held_out,
+        test_cmds=args.test_cmd,
+        verify_cmd=args.verify,
+        allow_different_output=args.allow_different_output,
+        rounds=args.rounds,
+        control=not args.no_control,
+        min_held_out_ratio=args.min_held_out_ratio,
+        wait_quiet_seconds=args.wait_quiet_seconds,
+        pin_cpu=args.pin_cpu,
+        timeout_seconds=args.timeout_seconds,
+        use_current_binary=args.use_current_binary,
+    )
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(Path(res["brief_path"]).read_text(encoding="utf-8"))
+    return 0 if res.get("ship_ready") else 1
 
 def _add_c_build_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--compile-commands", default=None, help="C/C++ compilation database file or directory; ambiguous entries are rejected")
@@ -966,6 +1105,7 @@ def build_parser() -> argparse.ArgumentParser:
     pat.add_argument("--rounds", type=_positive_int, default=2, help="ABBA rounds per passing specialization")
     pat.add_argument("--output-capacity", type=_nonnegative_int, default=None, help="Output capacity in bytes for --baseline-file verification")
     pat.add_argument("--apply-winner", action="store_true", help="Write winning specialization back to target source file if verified")
+    pat.add_argument("--provenance", default="", help="Optional sealed compilation provenance.json; requires target source match and checks for drift")
     pat.set_defaults(func=cmd_autotune)
 
     pch = sub.add_parser(
@@ -973,17 +1113,119 @@ def build_parser() -> argparse.ArgumentParser:
         help="Zero-boilerplate C/C++ library call profiler, canary/roundtrip parity verifier & ABBA timer",
     )
     pch.add_argument("sources", nargs="+", help="Baseline `.c`/`.cpp` implementation files plus any `.S` assembly they need (e.g. `../lz4/lib/lz4.c ../lz4/lib/lz4hc.c`)")
-    pch.add_argument("--call", required=True, help="C call expression over `(IN, IN_LEN, OUT, OUT_CAP)`, e.g. `LZ4_compress_HC((const char*)IN, (char*)OUT, (int)IN_LEN, (int)OUT_CAP, 1)`")
+    pch.add_argument("--call", default="", help="C call expression over `(IN, IN_LEN, OUT, OUT_CAP)`, e.g. `LZ4_compress_HC((const char*)IN, (char*)OUT, (int)IN_LEN, (int)OUT_CAP, 1)`")
+    pch.add_argument("--sequence", default="", help="Sealed call-sequence bundle dir, `sequence.json`, or sibling `trace.jsonl` (or unsealed spec with `--record`)")
+    pch.add_argument("--record", default="", help="Record a new sealed sequence bundle (`sequence.json`, `trace.jsonl`, `inputs/`) using `-DCPU_XRAY_RECORD`")
+    pch.add_argument("--reset", choices=["before_sample", "before_step", "never"], default=None, help="Override handle reset policy when recording a sequence")
+    pch.add_argument("--reps", type=_positive_int, default=None, help="Fixed sequence replay repetitions for timed ABBA mode")
+    pch.add_argument("--provenance", default="", help="Sealed compilation provenance.json enforcing compiler, flags, and drop-in source replacement")
+    pch.add_argument("--cflag", action="append", default=None, help="Additional compiler flag (cannot be combined with `--provenance`)")
     pch.add_argument("--headers", default="", help="Comma-separated header names (auto-inferred from `.c` stems if omitted)")
     pch.add_argument("--include-dirs", default="", help="Comma-separated `-I` directories")
     pch.add_argument("--corpus", default="", help="Optional corpus file path (up to 16 MiB)")
     pch.add_argument("--candidate-sources", default="", help="Comma-separated candidate `.c`/`.cpp` files to compare against baseline")
     pch.add_argument("--verify-call", default="", help="Optional roundtrip verification expression over `(OUT, RET, VERIFY_BUF, IN_LEN)`")
     pch.add_argument("--seconds", type=_positive_int, default=1, help="Live sampling duration in discover mode")
-    pch.add_argument("--rounds", type=_positive_int, default=3, help="Palindromic ABBA rounds in compare mode")
+    pch.add_argument("--rounds", type=_positive_int, default=3, help="Palindromic ABBA rounds in compare or control-only mode")
+    pch.add_argument("--control", action="store_true", help="Run before/after A/A controls (or control-only A/A on a sequence without candidates)")
+    pch.add_argument("--wait-quiet-seconds", type=_nonnegative_float, default=0.0, help="Wait up to N seconds for a quiet host before ABBA timing")
+    pch.add_argument("--pin-cpu", default=None, help="Linux CPU affinity list for ABBA timing (e.g. `2` or `2,3`)")
     pch.add_argument("--output-capacity", type=_nonnegative_int, default=None, help="Output capacity in bytes; must satisfy the API bound (default: 2*input_length+4096)")
     pch.set_defaults(func=cmd_c_harness)
 
+    psc = sub.add_parser("seal-compilation", help="Freeze a C/C++ compilation recipe, verify reproducible double-rebuild, and seal provenance.json")
+    psc.add_argument("recipe", help="Compilation recipe JSON path")
+    psc.add_argument("--output", required=True, help="New output directory outside source_root")
+    psc.add_argument("--timeout-seconds", type=_positive_float, default=120.0)
+    psc.set_defaults(func=cmd_seal_compilation)
+
+    pvc = sub.add_parser("verify-compilation", help="Verify sealed compilation provenance.json, frozen files, artifacts and compiler identity")
+    pvc.add_argument("provenance", help="Sealed provenance.json path")
+    pvc.add_argument("--timeout-seconds", type=_positive_float, default=60.0)
+    pvc.set_defaults(func=cmd_verify_compilation)
+
+    ppc = sub.add_parser("prepare-candidate", help="Rebuild sealed baseline, substitute candidate source(s) under the sealed recipe, and seal candidate.json")
+    ppc.add_argument("provenance", help="Sealed provenance.json path")
+    ppc.add_argument("candidates", nargs="+", help="Candidate source file(s) replacing declared sealed source(s)")
+    ppc.add_argument("--output", required=True, help="New candidate proof output directory")
+    ppc.add_argument("--timeout-seconds", type=_positive_float, default=120.0)
+    ppc.set_defaults(func=cmd_prepare_candidate)
+
+    pvca = sub.add_parser("verify-candidate", help="Verify a sealed candidate.json proof, its artifacts and sealed provenance")
+    pvca.add_argument("candidate", help="Sealed candidate.json path")
+    pvca.add_argument("--timeout-seconds", type=_positive_float, default=60.0)
+    pvca.set_defaults(func=cmd_verify_candidate)
+
+    psv = sub.add_parser("sequence-validate", help="Validate a sealed call-sequence bundle (or unsealed spec with `--spec`)")
+    psv.add_argument("bundle", help="Sequence bundle dir, `sequence.json`, or sibling `trace.jsonl`")
+    psv.add_argument("--spec", action="store_true", help="Validate an unsealed recording spec instead of a sealed bundle")
+    psv.set_defaults(func=cmd_sequence_validate)
+
+    phunt = sub.add_parser(
+        "hunt",
+        help="High-level one-command intake: freeze baseline, profile hotspots, detect repo/build, emit Turn-1 brief",
+    )
+    phunt.add_argument("--output", default=None, help="New session directory (default: /tmp/cpu-xray-hunts/<exe>-<timestamp>; existing paths rejected)")
+    phunt.add_argument("--cwd", default=None, help="Working directory for the workload command")
+    phunt.add_argument("--repo", default=None, help="Override local source repository path (auto-detected from git/DWARF/binary if omitted)")
+    phunt.add_argument("--build", default=None, help="Override build command run inside --repo via /bin/sh -c (auto-detected for Cargo/Make/CMake/Zig if omitted)")
+    phunt.add_argument("--verify", default=None, help="Optional extra correctness command via /bin/sh -c (e.g. `zstd -dc x.txt.zstd | cmp - x.txt`)")
+    phunt.add_argument("--output-file", action="append", default=None, help="Explicit output file written by the workload (auto-cleaned before/after trials & SHA-256 checked)")
+    phunt.add_argument("--compile-commands", default=None, help="Optional compile_commands.json for C/C++ forensics (auto-detected if present in repo/build)")
+    phunt.add_argument("--seconds", type=_positive_int, default=2, help="Live sampling duration in seconds")
+    phunt.add_argument("--warmup-seconds", type=_nonnegative_float, default=0.0, help="Warmup delay before sampling")
+    phunt.add_argument("--instructions", action="store_true", help="Also capture exact release instructions (`xctrace`/`perf`) into baseline/profile.json")
+    phunt.add_argument("--target-function", default=None, help="Pin a specific hotspot function instead of rank #1")
+    phunt.add_argument("--rank", type=_positive_int, default=1, help="Hotspot rank to extract (default: 1)")
+    phunt.add_argument("--timeout-seconds", type=_positive_float, default=60.0, help="Per-run timeout in seconds")
+    phunt.add_argument("--json", action="store_true", help="Print full session JSON instead of Turn-1 markdown brief")
+    phunt.add_argument("command", nargs=argparse.REMAINDER, help="Workload command after `--`, e.g. `-- ./zstd -19 x.txt -o x.txt.zstd`")
+    phunt.set_defaults(func=cmd_hunt)
+
+    piter = sub.add_parser(
+        "iterate",
+        help="Build edited repo, verify exact parity, run hardware ABBA vs frozen baseline, log history & Turn-2 brief",
+    )
+    piter.add_argument("session", help="Session directory created by `cpu-xray hunt`")
+    piter.add_argument("--hypothesis", default="", help="One-line falsifiable optimization hypothesis recorded in history")
+    piter.add_argument("--build", default=None, help="Override build command for this iteration")
+    piter.add_argument("--verify", default=None, help="Override verification command for this iteration")
+    piter.add_argument("--rounds", type=_positive_int, default=5, help="Palindromic ABBA rounds (default: 5)")
+    piter.add_argument("--control", action="store_true", help="Require before/after baseline A/A controls (enabled by default)")
+    piter.add_argument("--no-control", action="store_true", help="Disable A/A controls for fast unverified screening (cannot --promote)")
+    piter.add_argument("--against", choices=["incumbent", "baseline"], default="incumbent", help="Compare against promoted incumbent (default) or original frozen baseline")
+    piter.add_argument("--wait-quiet-seconds", type=_nonnegative_float, default=0.0, help="Wait up to N seconds for a quiet host")
+    piter.add_argument("--pin-cpu", default=None, help="Linux CPU affinity list for ABBA timing")
+    piter.add_argument("--allow-different-output", action="store_true", help="Allow byte-different output when --verify proves semantic equivalence (e.g. valid compressed stream)")
+    piter.add_argument("--allow-unchanged-binary", action="store_true", help="Allow iterating even if rebuilt binary SHA-256 equals frozen baseline (e.g. A/A check)")
+    piter.add_argument("--revert-on-reject", action="store_true", help="Restore tracked git files back to last clean/promoted state if rejected (requires git-clean start)")
+    piter.add_argument("--promote", action="store_true", help="Record accepted iteration as the new best milestone + promoted.patch")
+    piter.add_argument("--timeout-seconds", type=_positive_float, default=60.0, help="Per-run timeout in seconds")
+    piter.add_argument("--json", action="store_true", help="Print iteration JSON instead of Turn-2 markdown brief")
+    piter.set_defaults(func=cmd_iterate)
+
+    pst = sub.add_parser("status", help="Show summary and iteration history for a `cpu-xray hunt` session")
+    pst.add_argument("session", help="Session directory created by `cpu-xray hunt`")
+    pst.set_defaults(func=cmd_status)
+
+    pconf = sub.add_parser(
+        "confirm",
+        help="Vet a promoted candidate before shipping: fresh cumulative ABBA, held-out parity/non-regression, and --test-cmd gates",
+    )
+    pconf.add_argument("session", help="Session directory created by `cpu-xray hunt`")
+    pconf.add_argument("--held-out", action="append", default=None, help="Repeatable held-out arg string tested against frozen baseline for parity and non-regression (e.g. `--held-out 'items.db y'`)")
+    pconf.add_argument("--test-cmd", action="append", default=None, help="Repeatable unit test or adversarial differential edge-case command (receives $CPU_XRAY_BASELINE_BIN and $CPU_XRAY_CANDIDATE_BIN)")
+    pconf.add_argument("--verify", default=None, help="Optional semantic verification command")
+    pconf.add_argument("--allow-different-output", action="store_true", help="Allow byte-different output when --verify proves equivalence")
+    pconf.add_argument("--rounds", type=_positive_int, default=5, help="Palindromic ABBA rounds (default: 5)")
+    pconf.add_argument("--no-control", action="store_true", help="Disable A/A controls (cannot reach SHIP_READY)")
+    pconf.add_argument("--min-held-out-ratio", type=float, default=0.98, help="Non-regression floor for held-out workloads (default: 0.98)")
+    pconf.add_argument("--wait-quiet-seconds", type=_nonnegative_float, default=0.0, help="Wait up to N seconds for a quiet host")
+    pconf.add_argument("--pin-cpu", default=None, help="Linux CPU affinity list")
+    pconf.add_argument("--timeout-seconds", type=_positive_float, default=60.0, help="Per-run timeout in seconds")
+    pconf.add_argument("--use-current-binary", action="store_true", help="Vet the current repo binary instead of best/ promoted binary")
+    pconf.add_argument("--json", action="store_true", help="Print full confirm_report.json instead of markdown brief")
+    pconf.set_defaults(func=cmd_confirm)
     return p
 
 
