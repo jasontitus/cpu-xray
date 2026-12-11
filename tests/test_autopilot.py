@@ -135,6 +135,9 @@ def _good_uncertainty(rounds: int = 5, ratio: float = 4.0, lower: float = 3.5, u
     }
 
 
+_CHECKED = {"available": True, "findings": [], "reason": ""}
+
+
 def _fake_good_abba(*, rounds: int = 5, lower: float = 3.5) -> ABBAResult:
     return ABBAResult(
         ok=True, rounds=rounds, baseline_label="incumbent", candidate_label="iter",
@@ -368,7 +371,8 @@ class AutopilotTests(unittest.TestCase):
         self.assertFalse(c_confounded["build_recipe"]["change_allowed"])
 
         # 11d. All gates passing (recipe change re-acknowledged) -> SHIP_READY + CLI exit 0!
-        with mock.patch("cpu_xray.autopilot.run_abba_comparison", return_value=_fake_good_abba()):
+        with mock.patch("cpu_xray.autopilot.run_abba_comparison", return_value=_fake_good_abba()), \
+                mock.patch("cpu_xray.autopilot.check_file_access", return_value=_CHECKED):
             c_ok = confirm_session(
                 sess_dir,
                 held_out=[ho_args],
@@ -387,6 +391,17 @@ class AutopilotTests(unittest.TestCase):
                 "--allow-build-change",
             ])
             self.assertEqual(rc_conf, 0)
+        # Without a working file-access check, SHIP_READY needs an explicit waiver.
+        unavailable = {"available": False, "findings": [], "reason": "strace is not installed (Linux only)"}
+        with mock.patch("cpu_xray.autopilot.run_abba_comparison", return_value=_fake_good_abba()), \
+                mock.patch("cpu_xray.autopilot.check_file_access", return_value=unavailable):
+            blocked = confirm_session(sess_dir, held_out=[ho_args], rounds=5, allow_build_change=True,
+                                      test_cmds=["true"])
+            waived = confirm_session(sess_dir, held_out=[ho_args], rounds=5, allow_build_change=True,
+                                     test_cmds=["true"], file_access_check=False)
+        self.assertFalse(blocked["ship_ready"])
+        self.assertTrue(any("--no-file-access-check" in a for a in blocked["advisories"]))
+        self.assertTrue(waived["ship_ready"])
 
     def test_adversarial_safety_guards(self) -> None:
         exe = self.repo / "ztool"

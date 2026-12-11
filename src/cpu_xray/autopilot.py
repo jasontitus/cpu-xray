@@ -1390,6 +1390,14 @@ def _cachegrind_hotspots(
     return entries, warnings
 
 
+def _session_started(session: dict[str, Any]) -> float | None:
+    """When the session began: the status-change time of the frozen baseline copy (set by the copy)."""
+    try:
+        return Path(session["frozen_baseline"]).stat().st_ctime
+    except (OSError, KeyError):
+        return None
+
+
 def _run_case(argv: list[str], *, cwd: Path, stdin_path: str | None, timeout_s: float, outputs: list[Path],
               stdout_path: Path, exe_paths: tuple[str, ...]) -> dict[str, Any]:
     """Run one recorded case (no counters): exit code, stdout/stderr hashes and created output files."""
@@ -1452,6 +1460,9 @@ def _record_cases(raw_cases: list[str], *, primary_args: list[str], frozen_exe: 
         created = [p for p in candidates if not before[p][0]]
         runs = []
         for attempt in range(2):
+            if attempt == 1:
+                # Record only paths the baseline really created (not inputs a failing case named).
+                created = [p for p in created if os.path.lexists(p)]
             run = _run_case(argv, cwd=work_cwd, stdin_path=stdin_path, timeout_s=timeout_s, outputs=created,
                             stdout_path=scratch / f"case_{index}_{attempt}.out", exe_paths=(str(frozen_exe),))
             if "error" in run:
@@ -1510,12 +1521,14 @@ def _check_cases(session: dict[str, Any], *, cand_exe: str, work_cwd: Path, stdi
             if run["exit_code"] != case["exit_code"]:
                 return f"{label}: candidate exits {run['exit_code']}, baseline exits {case['exit_code']}", summary
             if not allow_different_output:
+                # Output files are compared exactly in both modes (--tolerance covers stdout only),
+                # before a tolerance baseline re-run cleans them.
+                expected = {r["path"]: r["sha256"] for r in case.get("output_files") or []}
+                if run["output_files"] != expected:
+                    return f"{label}: candidate output files differ from the frozen baseline", summary
                 if tol is None:
                     if run["stdout_sha256"] != case["stdout_sha256"]:
                         return f"{label}: candidate stdout differs from the frozen baseline", summary
-                    expected = {r["path"]: r["sha256"] for r in case.get("output_files") or []}
-                    if run["output_files"] != expected:
-                        return f"{label}: candidate output files differ from the frozen baseline", summary
                 else:
                     base_out = scratch / f"case_{index}_base.out"
                     try:
@@ -2477,7 +2490,8 @@ def _iterate_session_locked(
     if file_access_check:
         file_access_result = check_file_access(
             compare_argv, session["candidate_argv"], cwd=work_cwd, stdin_path=stdin_path,
-            timeout_s=timeout_seconds * 5, clean=lambda: _clean_files(clean_outputs), allow=allow_file_access)
+            timeout_s=timeout_seconds * 5, clean=lambda: _clean_files(clean_outputs), allow=allow_file_access,
+            since=_session_started(session))
         if file_access_result["findings"]:
             return finish(
                 ok=False, verdict="UNTRACKED_FILE_ACCESS", build_ok=True, build_ms=build_ms, parity_ok=True,
@@ -2663,6 +2677,16 @@ def _render_confirm_brief(report: dict[str, Any]) -> str:
     else:
         lines.append("_None supplied. Pass `--held-out \"<args...>\"` to verify gains generalize beyond the single tuning input._")
 
+    cases = report.get("cases")
+    if cases:
+        status = f"FAILED: {cases['error']}" if cases.get("error") else f"{cases['checked']}/{cases['total']} passed"
+        lines.append(f"- **Recorded case parity ({cases['mode']}):** {status}")
+    access = (report["primary"] or {}).get("file_access")
+    if access is not None:
+        lines.append("- **File access (warm-cache guard):** "
+                     + ("checked, no candidate-only paths" if access.get("available") and not access.get("findings")
+                        else f"unavailable ({access.get('reason')})" if not access.get("available")
+                        else describe_findings(access["findings"])))
     lines.extend(["", "## 3. Unit Tests & Adversarial Edge-Case Checks (`--test-cmd`)"])
     if report["tests"]:
         lines.append("| # | Command | Status | Time |")
@@ -2928,14 +2952,27 @@ def _confirm_session_locked(
     if prim_parity_ok and file_access_check:
         prim_file_access = check_file_access(
             list(session["baseline_argv"]), prim_cand_argv, cwd=work_cwd, stdin_path=stdin_path,
-            timeout_s=timeout_seconds * 5, clean=lambda: _clean_files(clean_outputs), allow=allow_file_access)
+            timeout_s=timeout_seconds * 5, clean=lambda: _clean_files(clean_outputs), allow=allow_file_access,
+            since=_session_started(session))
         if prim_file_access["findings"]:
             prim_error = ("candidate touches files the baseline does not (a disk cache makes timed runs warm): "
                           + describe_findings(prim_file_access["findings"]))
             prim_parity_ok = False
         elif not prim_file_access["available"]:
             advisories.append(f"File-access check unavailable ({prim_file_access['reason']}): a candidate that "
-                              "caches results on disk would run warm in timed runs.")
+                              "caches results on disk would run warm in timed runs. SHIP_READY needs the check; "
+                              "pass --no-file-access-check to waive it explicitly.")
+    elif not file_access_check:
+        advisories.append("File-access check waived (--no-file-access-check): disk caches were not ruled out.")
+    # Every recorded case is parity-checked here too (cheap; --use-current-binary skips iterate's checks).
+    confirm_cases: dict[str, Any] | None = None
+    if session.get("cases"):
+        case_error, confirm_cases = _check_cases(
+            session, cand_exe=str(cand_exe), work_cwd=work_cwd, stdin_path=stdin_path, timeout_s=timeout_seconds,
+            scratch=confirm_dir, tol=tol, allow_different_output=allow_different_output,
+            verify_cmd=effective_verify, verify_cases=False)
+        confirm_cases["error"] = case_error
+        _clean_files(clean_outputs)
     if prim_parity_ok:
         try:
             prim_abba = run_abba_comparison(
@@ -3084,7 +3121,8 @@ def _confirm_session_locked(
         if ho_parity and file_access_check:
             ho_file_access = check_file_access(
                 ho_base_argv, ho_cand_argv, cwd=work_cwd, stdin_path=stdin_path, timeout_s=timeout_seconds * 5,
-                clean=lambda: _clean_files(ho_clean), allow=allow_file_access)
+                clean=lambda: _clean_files(ho_clean), allow=allow_file_access,
+                since=_session_started(session))
             if ho_file_access["findings"]:
                 ho_parity = False
                 ho_err = ("candidate touches files the baseline does not: "
@@ -3182,10 +3220,15 @@ def _confirm_session_locked(
 
     ho_pass_count = sum(1 for h in held_out_results if h["passed"])
     test_pass_count = sum(1 for t in test_results if t["passed"])
+    file_access_ok = (not file_access_check) or bool(prim_file_access and prim_file_access.get("available"))
     gates_ok = bool(
         test_pass_count == len(test_results)
         and not (build_recipe_changed and not allow_build_change)
+        and not (confirm_cases and confirm_cases.get("error"))
+        and file_access_ok
     )
+    if confirm_cases and confirm_cases.get("error"):
+        advisories.append(f"Recorded case parity failed: {confirm_cases['error']}")
     try:
         _session_stdin(session, sdir)
     except ValueError as exc:
@@ -3234,6 +3277,7 @@ def _confirm_session_locked(
         "primary": primary_summary,
         "held_out": held_out_results,
         "held_out_passed": ho_pass_count,
+        "cases": confirm_cases,
         "tests": test_results,
         "tests_passed": test_pass_count,
         "advisories": advisories,

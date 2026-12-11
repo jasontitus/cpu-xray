@@ -374,6 +374,15 @@ class CpuTimeTierGateTests(unittest.TestCase):
             self.assertTrue(any(needle in r for r in gate["reasons"]), (needle, gate["reasons"]))
         self.assertFalse(profiler.cpu_time_tier_gate(_abba([1.3] * 6), hunt_saw_pmu=True)["passed"])
 
+    def test_sequential_look_uses_the_steal_scaled_bar(self):
+        base, cand = _pairs([1.06] * 6)
+        samples = base + cand
+        clean = profiler._sequential_decision(base, cand, samples, confidence=0.95, threshold=1.02, steal=0.01)
+        noisy = profiler._sequential_decision(base, cand, samples, confidence=0.95, threshold=1.02, steal=0.05)
+        self.assertAlmostEqual(clean["primary_bar"], 1.02)
+        self.assertAlmostEqual(noisy["primary_bar"], 1.02 * 1.06)
+        self.assertNotEqual(noisy["decision"], "gain")
+
     def test_moderate_steal_raises_the_bar_instead_of_vetoing(self):
         # 30x on a host with 2.1% steal: the bar rises negligibly and the gain passes.
         self.assertTrue(profiler.cpu_time_tier_gate(_abba([30.0] * 6, steal=0.021), hunt_saw_pmu=False)["passed"])
@@ -384,9 +393,13 @@ class CpuTimeTierGateTests(unittest.TestCase):
         self.assertFalse(noisy["passed"])
         self.assertAlmostEqual(noisy["required_lower_bound"], 1.02 * 1.06)
         self.assertIn("raised the bar", profiler.describe_cpu_time_gate(noisy))
-        held = profiler.cpu_time_nonregression_gate(_abba([1.0] * 6, steal=0.05), hunt_saw_pmu=False,
-                                                    min_ratio=0.98)
-        self.assertFalse(held["passed"])
+        def held(ratio, steal):
+            return profiler.cpu_time_nonregression_gate(_abba([ratio] * 6, steal=steal), hunt_saw_pmu=False,
+                                                        min_ratio=0.98)
+        self.assertTrue(held(0.99, 0.01)["passed"])
+        self.assertFalse(held(0.99, 0.05)["passed"])  # floor 0.98 * 1.06, capped at 1.0
+        self.assertTrue(held(1.0, 0.09)["passed"])
+        self.assertAlmostEqual(held(1.0, 0.09)["min_ratio"], 1.0)
         self.assertEqual(profiler.steal_bar_factor(0.02), 1.0)
         self.assertEqual(profiler.steal_bar_factor(None), 1.0)
 

@@ -237,7 +237,9 @@ def steal_bar_factor(steal: float | None) -> float:
     Worst case, all steal was charged to the baseline arm's task clock. With a
     faster candidate the baseline holds at least half the timed CPU time, so its
     time is inflated by at most about 2 * steal. Steal below the free share is
-    absorbed as before; the factor is continuous there.
+    absorbed as before (the old hard cap); the factor is continuous there.
+    Caveat: steal is the share of busy time summed over all vCPUs, so steal
+    concentrated on the benchmark's vCPU while others are busy can exceed this.
     """
     if steal is None:
         return 1.0
@@ -339,7 +341,9 @@ def cpu_time_nonregression_gate(result: ABBAResult | None, *, hunt_saw_pmu: bool
                                 min_ratio: float) -> dict[str, Any]:
     """Held-out non-regression on CPU time: CPU and wall interval lower bounds >= min_ratio."""
     reasons, info = _cpu_tier_common(result, hunt_saw_pmu=hunt_saw_pmu)
-    floor = min_ratio * info.get("steal_factor", 1.0)
+    # Steal could hide a regression of up to ~2x its excess; scale the floor, but never above 1.0
+    # (a neutral held-out case must stay passable on a noisy host).
+    floor = min(max(min_ratio, 1.0), min_ratio * info.get("steal_factor", 1.0))
     for metric in ("cpu_time", "wall"):
         interval = info.get(metric)
         if interval and interval["lower"] < floor:
@@ -924,7 +928,7 @@ def sequential_look_schedule(min_rounds: int, max_rounds: int) -> list[int]:
 
 def _sequential_decision(base: list[ExecSample], cand: list[ExecSample], samples: list[ExecSample], *,
                          confidence: float, threshold: float, aa_resolution: float | None = None,
-                         min_wall_point: float = 1.01) -> dict[str, Any]:
+                         min_wall_point: float = 1.01, steal: float | None = None) -> dict[str, Any]:
     """Decide at one planned look using the same bars the acceptance gates use.
 
     With hardware counters: cycles (lower bound >= threshold) and wall time
@@ -938,7 +942,8 @@ def _sequential_decision(base: list[ExecSample], cand: list[ExecSample], samples
     """
     pmu = all(sample.pmu_ok and sample.cycles > 0 for sample in samples)
     primary = "cycles" if pmu else "task_clock_ms"
-    bar = threshold if pmu else max(threshold, 1.0 + (aa_resolution or 0.0))
+    # Without a PMU the CPU-time gate also scales its bar for hypervisor steal; so must the look.
+    bar = threshold if pmu else max(threshold, 1.0 + (aa_resolution or 0.0)) * steal_bar_factor(steal)
     metrics = {primary: bar, "wall_ms": 1.0}
     intervals: dict[str, Any] = {}
     for attribute in metrics:
@@ -1212,10 +1217,15 @@ def _run_abba_comparison_inner(
             bucket.append(s)
         r += 1
         if sequential is not None and r in schedule:
+            steal_now = read_proc_stat_steal()
+            look_steal = None
+            if steal_start and steal_now and steal_now[1] > steal_start[1]:
+                look_steal = (steal_now[0] - steal_start[0]) / (steal_now[1] - steal_start[1])
             look = _sequential_decision(base_samples, cand_samples, samples,
                                         confidence=sequential["per_look_confidence"],
                                         threshold=min_meaningful_speedup,
-                                        aa_resolution=(cpu_controls.get("before") or {}).get("t_resolution"))
+                                        aa_resolution=(cpu_controls.get("before") or {}).get("t_resolution"),
+                                        steal=look_steal)
             look["rounds"] = r
             sequential["looks"].append(look)
             if look["decision"] != "continue" or r == schedule[-1]:

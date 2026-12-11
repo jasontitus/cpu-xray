@@ -47,6 +47,9 @@ def _good_uncertainty(rounds: int = 5, ratio: float = 4.0) -> dict:
     }
 
 
+_CHECKED = {"available": True, "findings": [], "reason": ""}
+
+
 def _fake_good_abba(*, rounds: int = 5) -> ABBAResult:
     return ABBAResult(
         ok=True, rounds=rounds, baseline_label="incumbent", candidate_label="iter",
@@ -169,7 +172,8 @@ class ToleranceLifecycleTests(unittest.TestCase):
         self.assertTrue(confounded["build_recipe"]["changed"])
         self.assertFalse(confounded["build_recipe"]["change_allowed"])
 
-        with mock.patch("cpu_xray.autopilot.run_abba_comparison", return_value=_fake_good_abba()):
+        with mock.patch("cpu_xray.autopilot.run_abba_comparison", return_value=_fake_good_abba()), \
+                mock.patch("cpu_xray.autopilot.check_file_access", return_value=_CHECKED):
             shipped = confirm_session(
                 sdir, rounds=5, tolerance={"stdout": {"rtol": 1e-5}},
                 allow_build_change=True,

@@ -405,3 +405,21 @@ steal landed there; above 10% the host is rejected.
 | mtime spoofing | nit | Resolved by the redesign. |
 | Case isolation, output collisions | nit | Accepted: outputs cleaned before each case; collisions rejected. |
 | Per-case stdin, dedup, stored baseline stdout | nit | Dedup on argv accepted; per-case stdin deferred. |
+
+### Code review 3 (independent reviewer, diff `08e7052..4f41dfe`: cases, warm-cache guard, timed stdout, steal factor)
+
+| Finding | Severity | Disposition |
+|---|---|---|
+| Paths under the candidate's executable directory were renamed `<exe>/…` while the baseline's stayed raw, so any workload reading an input next to a binary built in its working directory was rejected | blocker | Fixed: raw paths match first; only unmatched paths are mapped to the other side's executable directory. Regression test added. |
+| A cache readable without `open` (`readlink`, `stat`, xattrs) passed the guard: a symlink memo gave a 34x "speedup" | should-fix | Fixed: the trace covers `%file` (stat, readlink, access, xattr, utime, chdir, …). Reproduction now reports `UNTRACKED_FILE_ACCESS`. |
+| All of `/dev/` was ignored, so `/dev/shm` memos passed | should-fix | Fixed: only character devices and `/dev/fd`, `/dev/pts` are ignored; `/dev/shm` and `/dev/mqueue` are checked. |
+| False rejects: new system libraries, mkstemp/JVM temp files, `tmpfile()` paths | should-fix | Fixed: candidate-only reads of files unchanged since the session began are not caches; files created and removed within the run, `O_TMPFILE` and `(deleted)` paths are ignored. Python sources (`*.py`) read only by the candidate are ignored too. |
+| Case output files not compared under `--tolerance`, and the baseline re-run deleted them | should-fix | Fixed: compared exactly in both modes, before the re-run. Test added. |
+| `confirm` parity-checked only the timed cases | should-fix | Fixed: every case is parity-checked in `confirm`; a failure blocks `SHIP_READY`. Test added. |
+| Sequential looks ignored the steal factor | should-fix | Fixed: each look reads steal so far and scales its bar. Test added. |
+| Guard failed open without strace | should-fix | Fixed for `confirm`: `SHIP_READY` needs the check or an explicit `--no-file-access-check` waiver (recorded). `iterate` (screening) only reports it. |
+| Steal factor leeway and the non-regression floor | nit | Documented the vCPU-concentration caveat; the held-out floor is scaled but capped at 1.0 so neutral cases stay passable. |
+| Output files not hashed in timed runs; only the last batch member's stdout | nit | Open (low risk: parity and the file-access trace run first). |
+| `-y` fd paths left escaped | nit | Fixed (`_unescape` handles octal and hex escapes). Test added. |
+| `chdir`, symlink target text, traced stdout to /dev/null | nit | Fixed: per-process cwd tracking, symlink target skipped, traced stdout goes to a regular file. |
+| Case `created_outputs` included heuristic paths that were never created | nit | Fixed: only paths the baseline created are recorded. `--case --flag` needs `--case=--flag` (argparse), documented here. |
