@@ -127,7 +127,15 @@ status. Items are ordered by priority.
   (padding variable of 0–4 KiB) to expose stack-alignment sensitivity, and on
   Linux can disable ASLR through `personality(ADDR_NO_RANDOMIZE)` in the runner
   (`--no-aslr`). Building multiple link-order variants is project-specific and
-  documented as a recipe rather than automated. *Planned.*
+  documented as a recipe rather than automated. *Deferred, with reasons:* on
+  Linux, ASLR already re-randomizes stack, heap and mmap bases on every exec, so
+  per-round environment padding mostly duplicates it; `--no-aslr` would pin one
+  layout, trading bias for lower noise, which is the wrong trade for an
+  acceptance gate. The dominant layout effect (function and loop alignment from
+  link order) needs a rebuild, so it stays a recipe in
+  `references/MANUAL_WORKFLOW.md` ("compare both link orders", `-falign-loops`),
+  and the skill asks for that check on gains under 10%. Revisit if the corpus
+  gains a case where layout alone flips a verdict.
 - **P1.8 Batching short workloads.** `--batch N` runs the command N times per
   sample and sums wall, CPU time and counters. `hunt` suggests `N` when one run
   is under 80 ms (target ≈300 ms per sample) and stores it in the session for
