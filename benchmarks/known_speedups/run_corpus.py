@@ -98,16 +98,31 @@ def run_case(case_dir: Path, work: Path, *, evidence: str, rounds: int, aa_runs:
     result["fix_speedup"] = row.get("cpu_time_speedup") if evidence == "cpu-time" else row.get("wall_speedup")
     if row.get("verdict") != ACCEPT_VERDICTS[evidence]:
         result["fix_reasons"] = (row.get("cpu_time_gate") or {}).get("reasons") or row.get("error")
+    if not result["fix_accepted"]:
+        # The fix was not promoted, so the session baseline is still slow.c. Put slow.c back so the
+        # A/A runs below compare identical code instead of re-testing the fix.
+        shutil.copy(case_dir / "slow.c", repo / "prog.c")
+        subprocess.run(build, shell=True, cwd=repo, check=True)
 
     aa = []
     for index in range(aa_runs):
         proc = cpu_xray("iterate", str(session), "--hypothesis", f"A/A {index + 1}", "--rounds", str(rounds),
                         "--evidence", evidence, "--allow-unchanged-binary", "--simulate", "never", "--json")
-        aa_row = json.loads(proc.stdout) if proc.stdout.strip().startswith("{") else {}
-        aa.append({"verdict": aa_row.get("verdict") or "error", "exit_code": proc.returncode,
-                   "accepted": bool(aa_row.get("accepted") or aa_row.get("accepted_tier"))})
+        try:
+            aa_row = json.loads(proc.stdout) if proc.stdout.strip().startswith("{") else {}
+        except ValueError:
+            aa_row = {}
+        verdict = str(aa_row.get("verdict") or "error")
+        accepted = bool(aa_row.get("accepted") or aa_row.get("accepted_tier")) or verdict in ACCEPT_VERDICTS.values()
+        # An A/A run that crashed or produced no verdict says nothing about false accepts; count it
+        # as an error so a broken harness cannot score a clean 0/N.
+        errored = not accepted and (not aa_row or verdict.lower().startswith("error") or proc.returncode not in (0, 1))
+        aa.append({"verdict": verdict, "exit_code": proc.returncode, "accepted": accepted or proc.returncode == 0,
+                   "error": errored,
+                   **({"stderr_tail": proc.stderr.strip()[-300:]} if errored else {})})
     result["aa_runs"] = aa
-    result["false_accepts"] = sum(1 for run in aa if run["accepted"] or run["exit_code"] == 0)
+    result["false_accepts"] = sum(1 for run in aa if run["accepted"])
+    result["aa_errors"] = sum(1 for run in aa if run["error"])
     return result
 
 
@@ -149,6 +164,8 @@ def main() -> int:
         "fix_accept_rate": (sum(r["fix_accepted"] for r in scored) / len(scored)) if scored else None,
         "aa_false_accepts": sum(r["false_accepts"] for r in scored),
         "aa_runs": aa_total,
+        "aa_errors": sum(r.get("aa_errors", 0) for r in scored),
+        "fix_errors": sum(1 for r in scored if str(r.get("fix_verdict", "")).startswith("error")),
     }
     print(f"{'case':<20} {'hotspot':<8} {'top':<28} {'fix verdict':<26} {'speedup':>8} {'A/A false':>9}")
     for r in results:
@@ -157,11 +174,13 @@ def main() -> int:
             continue
         speedup = f"{r['fix_speedup']:.2f}x" if isinstance(r.get("fix_speedup"), (int, float)) else "-"
         print(f"{r['case']:<20} {'hit' if r['hotspot_hit'] else 'MISS':<8} {','.join(map(str, r['top_hotspots']))[:28]:<28} "
-              f"{r['fix_verdict'][:26]:<26} {speedup:>8} {r['false_accepts']:>4}/{len(r['aa_runs'])}")
+              f"{r['fix_verdict'][:26]:<26} {speedup:>8} {r['false_accepts']:>4}/{len(r['aa_runs'])}"
+              + (f" ({r['aa_errors']} errored)" if r.get("aa_errors") else ""))
     print(json.dumps(summary))
     if args.json:
         Path(args.json).write_text(json.dumps({"summary": summary, "results": results}, indent=2))
-    ok = (summary["errors"] == 0 and summary["aa_false_accepts"] == 0
+    ok = (summary["errors"] == 0 and summary["aa_false_accepts"] == 0 and summary["aa_errors"] == 0
+          and summary["fix_errors"] == 0
           and summary["hotspot_hit_rate"] == 1.0 and summary["fix_accept_rate"] == 1.0)
     return 0 if ok else 1
 

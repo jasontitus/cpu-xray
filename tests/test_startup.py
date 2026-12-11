@@ -6,7 +6,8 @@ import sys
 import tempfile
 import unittest
 
-from cpu_xray.startup import analyze_startup, parse_importtime, parse_loader_statistics, python_interpreter
+from cpu_xray.startup import (analyze_startup, interpreter_command, parse_importtime, parse_loader_statistics,
+                              python_interpreter)
 
 IMPORTTIME = """\
 import time: self [us] | cumulative | imported package
@@ -54,6 +55,11 @@ class StartupParsingTests(unittest.TestCase):
             self.assertIsNone(python_interpreter([str(native)]))
             self.assertEqual(python_interpreter(["./tool"], cwd=td), python_interpreter([str(script)]))
         self.assertIsNotNone(python_interpreter(["python3", "-c", "pass"]))
+        self.assertEqual(interpreter_command(["python3", "-S", "-X", "dev", "tool.py", "-v"])[1:], ["-S", "-X", "dev"])
+        with tempfile.TemporaryDirectory() as td:
+            script = Path(td) / "tool"
+            script.write_text("#!/usr/bin/env -S python3 -E\n")
+            self.assertEqual(interpreter_command([str(script)])[1:], ["-E"])
 
 
 class StartupRunTests(unittest.TestCase):
@@ -64,6 +70,26 @@ class StartupRunTests(unittest.TestCase):
         self.assertIn("json", modules)
         self.assertGreater(report["python"]["interpreter_floor_ms_median"], 0)
         self.assertNotIn("PYTHONPROFILEIMPORTTIME", os.environ)
+
+    def test_interpreter_startup_is_not_charged_to_the_program(self):
+        report = analyze_startup([sys.executable, "-S", "-c", "pass"], repeat=1)
+        self.assertEqual(report["python"]["import_ms_median"], 0.0)
+        self.assertEqual(report["python"]["interpreter_flags"], ["-S"])
+        self.assertFalse(any("imports take" in note for note in report["notes"]))
+
+    def test_stdin_must_be_a_regular_file(self):
+        with tempfile.TemporaryDirectory() as td:
+            target = Path(td) / "in.txt"
+            target.write_text("x")
+            link = Path(td) / "link"
+            os.symlink(target, link)
+            with self.assertRaises(ValueError):
+                analyze_startup(["cat"], repeat=1, stdin_path=link)
+            fifo = Path(td) / "fifo"
+            os.mkfifo(fifo)
+            with self.assertRaises(ValueError):
+                analyze_startup(["cat"], repeat=1, stdin_path=fifo)
+            self.assertEqual(analyze_startup(["cat"], repeat=1, stdin_path=target)["exit_codes"], [0])
 
     def test_failing_command_is_noted(self):
         report = analyze_startup([sys.executable, "-c", "raise SystemExit(3)"], repeat=1)

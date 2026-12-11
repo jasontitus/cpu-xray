@@ -292,3 +292,26 @@ CPU 1.10x with wall 0.97x 0/15, real 10% gain 15/15. No path to a false
 | Duration estimate ignores ~2 ms per runner launch | nit | Fixed: estimate adds it per batch member. |
 | New untracked caches/outputs created by a candidate are not cleaned between timed runs (warm timed runs vs cold parity) | pre-existing | Open. Candidate: snapshot the working directory before/after the parity run and refuse or clean new files. |
 
+
+### Code review 2 (independent reviewer, commits after `0d6bb16` through `38af8d5`)
+
+The reviewer built C, C++ (g++ and clang++) and Rust programs and ran the
+Callgrind ranking, `iterate --simulate`, `startup` and the corpus runner
+against them.
+
+| Finding | Severity | Disposition |
+|---|---|---|
+| Callgrind ranking took a function's file from `fl=`, the file of its first instruction, which for Rust and C++ is often an inlined header; the hot function was dropped from the ranking | blocker | Fixed: a function is project code if `fl` or any file it has own cost in is a project file; its row uses the project file with most of its cost. Rust `hot` now ranks first at 99.3%. |
+| A callee without `cfl=`/`cfi=` was put in the caller's `fl` file, not the current inline file | should-fix | Fixed: the default is the current `fi`/`fe`, as in `callgrind_annotate`. g++ and clang++ `work` rank first. |
+| Library code that calls back into the project (qsort comparators, iterator adaptors) charged the callback's cost to the wrapper as well | should-fix | Fixed: a library edge is discounted by the share of its inclusive cost that re-enters project code (self-recursive edges left out of both sides). A qsort example ranks the comparator at 94% and the wrapper at 6%. |
+| clang writes `<comp_dir>//<absolute path>` and relative `../src/x.c` paths, which did not resolve to project files | should-fix | Fixed: both forms resolve (relative paths by unique suffix match under the project roots). Tested. |
+| Recursion levels (`f'2`) and clones (`.constprop`, `.llvm.N`) produced separate rows | should-fix | Fixed: Callgrind runs with `--separate-recs=1`, and rows merge by bare name and file. |
+| `simulate` decoded the workload's stdout as text and failed on binary output | should-fix | Fixed: the workload's stdout goes to /dev/null; stderr is decoded with replacement. |
+| `startup --stdin` accepted pipes and FIFOs, which block or drain after the first run | should-fix | Fixed: stdin must be a regular file (not a symlink); other inputs get a clear error. |
+| `startup` charged the interpreter's own startup imports to the program, and the floor ran without the program's interpreter flags | should-fix | Fixed: imports already loaded by `<interpreter> <flags> -c pass` are subtracted, and the floor uses the same flags (`-S`, `-E`, `-X ...`, env-shebang `-S`). |
+| Corpus: when a fix was not promoted, the A/A runs compared slow against fast code; crashed A/A runs scored as clean | should-fix | Fixed: `slow.c` is restored and rebuilt before the A/A runs; A/A runs without a verdict, and fixes that error, count as errors and fail the summary. |
+| "Mostly waiting" fired on short runs whose wall time is mostly fork/exec | should-fix | Fixed: also requires more than 5 ms off CPU per run. |
+| Forked children were invisible to Callgrind and Cachegrind | should-fix | Fixed: `--trace-children=yes` with one output per process; counts are summed and a `MULTIPLE_PROCESSES` warning is shown. |
+| Hot line inside inlined code points at the call site | nit | Partly fixed: inlined cost is charged to the last own-file line before it. For C++ template code the reported line can still be the call site, not the loop inside the template; documented in `AUTOPILOT.md`. |
+| Simulation cache key ignored argument files | nit | Fixed: the key includes SHA-256 of argument files up to 64 MiB. |
+| `.llvm.N` clone suffix not stripped; library-share warning used a fixed figure; SKILL.md implied Cachegrind deltas always appear | nit | Fixed: suffix stripped; the warning reports the actual attributed share; SKILL.md says deltas appear only without hardware counters and for runs ≤ 2 s. |

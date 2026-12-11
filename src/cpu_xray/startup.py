@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import statistics
 import subprocess
 import time
@@ -62,11 +63,27 @@ def parse_loader_statistics(stderr: str) -> list[dict[str, int]]:
 
 def python_interpreter(argv: list[str], cwd: str | Path | None = None) -> str | None:
     """The Python interpreter the command starts, if it visibly starts one."""
+    command = interpreter_command(argv, cwd)
+    return command[0] if command else None
+
+
+def interpreter_command(argv: list[str], cwd: str | Path | None = None) -> list[str] | None:
+    """The interpreter plus its own flags (`-S`, `-X dev`, shebang flags), without the program."""
     if not argv:
         return None
     first = argv[0]
     if re.match(r"^python[0-9.]*$", os.path.basename(first)):
-        return shutil.which(first) or first
+        flags: list[str] = []
+        rest = iter(argv[1:])
+        for arg in rest:
+            if arg in ("-c", "-m", "-") or not arg.startswith("-"):
+                break
+            flags.append(arg)
+            if arg in ("-X", "-W"):
+                value = next(rest, None)
+                if value is not None:
+                    flags.append(value)
+        return [shutil.which(first) or first, *flags]
     path = Path(first) if os.sep in first else Path(shutil.which(first) or first)
     if not path.is_absolute() and cwd is not None:
         path = Path(cwd) / path
@@ -79,13 +96,32 @@ def python_interpreter(argv: list[str], cwd: str | Path | None = None) -> str | 
         return None
     parts = head[2:].split()
     if parts and os.path.basename(parts[0]) == "env":
-        parts = [p for p in parts[1:] if not p.startswith("-")]
-        return shutil.which(parts[0]) if parts else None
-    return parts[0] if parts else None
+        rest = parts[1:]
+        while rest and rest[0].startswith("-"):  # env's own options (-S, -i, ...)
+            rest = rest[1:]
+        found = shutil.which(rest[0]) if rest else None
+        return [found, *rest[1:]] if found else None
+    return parts if parts else None
+
+
+def _open_stdin(stdin_path):
+    """A regular file, opened without following symlinks: every run must see the same input
+    (a pipe or FIFO would be drained by the first run)."""
+    try:
+        fd = os.open(str(Path(stdin_path).absolute()), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | os.O_NONBLOCK)
+    except OSError as error:
+        raise ValueError(f"--stdin must be a regular file (not a pipe, FIFO or symlink): {stdin_path} "
+                         f"({error.strerror})") from None
+    handle = os.fdopen(fd, "rb")
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        handle.close()
+        raise ValueError(f"--stdin must be a regular file (not a pipe, FIFO or symlink): {stdin_path}")
+    os.set_blocking(fd, True)
+    return handle
 
 
 def _run(argv: list[str], *, cwd, env, timeout_s: float, stdin_path) -> tuple[float, int, str]:
-    stdin = open(stdin_path, "rb") if stdin_path else subprocess.DEVNULL
+    stdin = _open_stdin(stdin_path) if stdin_path else subprocess.DEVNULL
     try:
         start = time.perf_counter()
         proc = subprocess.run(argv, cwd=cwd, env=env, stdin=stdin, stdout=subprocess.DEVNULL,
@@ -132,7 +168,24 @@ def analyze_startup(argv: list[str], *, cwd: str | Path | None = None, repeat: i
         "notes": [],
     }
 
+    interp_cmd = interpreter_command(argv, cwd) if any(import_runs) else None
+    startup_modules: set[str] = set()
+    floor: list[float] = []
+    startup_totals: list[int] = []
+    if interp_cmd:
+        # The interpreter's own startup (encodings, site, ...) is not the program's doing:
+        # trace a bare interpreter with the same flags and set those modules apart.
+        for _ in range(repeat):
+            wall, _, _ = _run([*interp_cmd, "-c", "pass"], cwd=cwd, env=base_env, timeout_s=timeout_s,
+                              stdin_path=None)
+            floor.append(wall)
+            _, _, stderr = _run([*interp_cmd, "-c", "pass"], cwd=cwd, env=probe_env, timeout_s=timeout_s,
+                                stdin_path=None)
+            rows = parse_importtime(stderr)
+            startup_modules.update(row["module"] for row in rows)
+            startup_totals.append(sum(row["self_us"] for row in rows))
     if any(import_runs):
+        import_runs = [[row for row in rows if row["module"] not in startup_modules] for rows in import_runs]
         per_module: dict[str, dict[str, list[int]]] = {}
         per_package: dict[str, list[int]] = {}
         totals = []
@@ -163,26 +216,24 @@ def analyze_startup(argv: list[str], *, cwd: str | Path | None = None, repeat: i
         packages = sorted(((p, ms(v)) for p, v in per_package.items()), key=lambda item: item[1], reverse=True)
         import_ms = round(statistics.median(totals) / 1000.0, 3)
         report["python"] = {
-            "interpreter": python_interpreter(argv, cwd),
+            "interpreter": interp_cmd[0] if interp_cmd else None,
+            "interpreter_flags": interp_cmd[1:] if interp_cmd else [],
+            # Imports beyond those a bare interpreter with the same flags makes.
             "import_ms_median": import_ms,
+            "interpreter_startup_import_ms_median": (round(statistics.median(startup_totals) / 1000.0, 3)
+                                                     if startup_totals else None),
             "modules_imported_median": int(statistics.median(len(rows) for rows in import_runs)),
             "top_level_imports_by_cumulative_ms": [{"module": m, "cumulative_ms": v} for m, v in top_level[:top]],
             "packages_by_self_ms": [{"package": p, "self_ms": v} for p, v in packages[:top]],
         }
-        interpreter = report["python"]["interpreter"]
-        if interpreter:
-            floor = []
-            for _ in range(repeat):
-                wall, _, _ = _run([interpreter, "-c", "pass"], cwd=cwd, env=base_env, timeout_s=timeout_s,
-                                  stdin_path=None)
-                floor.append(wall)
+        if floor:
             report["python"]["interpreter_floor_ms_median"] = _median(floor)
         if report["instrumented_wall_ms_median"]:
             share = import_ms / report["instrumented_wall_ms_median"]
             report["python"]["import_share_of_instrumented_wall"] = round(share, 3)
             if share > 0.3:
                 report["notes"].append(
-                    f"Imports take {100 * share:.0f}% of the (instrumented) run. Defer heavy imports into the "
+                    f"The program's own imports take {100 * share:.0f}% of the (instrumented) run. Defer heavy imports into the "
                     "functions that need them, drop unused ones, or avoid importing a package's top level "
                     "for one submodule.")
         # Every Python process imports `encodings` once at startup.
@@ -214,11 +265,13 @@ def render_startup(report: dict[str, Any]) -> str:
              f"- **Wall time with import/loader tracing:** {report['instrumented_wall_ms_median']} ms"]
     py = report.get("python")
     if py:
-        lines.append(f"- **Python imports:** {py['import_ms_median']} ms over {py['modules_imported_median']} modules"
+        lines.append(f"- **Program imports (beyond a bare interpreter):** {py['import_ms_median']} ms over "
+                     f"{py['modules_imported_median']} modules"
                      + (f" ({100 * py['import_share_of_instrumented_wall']:.0f}% of the traced run)"
                         if py.get("import_share_of_instrumented_wall") is not None else ""))
         if py.get("interpreter_floor_ms_median") is not None:
-            lines.append(f"- **Interpreter floor (`{py['interpreter']} -c pass`):** "
+            flags = " ".join(py.get("interpreter_flags") or [])
+            lines.append(f"- **Interpreter floor (`{py['interpreter']}{' ' + flags if flags else ''} -c pass`):** "
                          f"{py['interpreter_floor_ms_median']} ms")
         lines += ["", "## Top-level imports by cumulative time", "| Module | ms |", "|---|---:|"]
         lines += [f"| `{row['module']}` | {row['cumulative_ms']} |" for row in py["top_level_imports_by_cumulative_ms"]]

@@ -5,7 +5,7 @@ Full detail for the fast path summarized in [SKILL.md](../SKILL.md).
 
 When the user gives you a single CLI workload command (for example `zstd -19 x.txt -o x.txt.zstd`, `./target/release/tool bench data.bin`, or `./parse twitter.json`) and wants you to find the slowest code and iterate on it automatically, use the high-level autopilot workflow:
 
-0. **Check the host (`doctor`):** `./scripts/cpu-xray doctor` reports whether hardware counters, `perf`, Valgrind and the LLVM tools are usable, and which evidence tier `iterate` can reach here. On VMs without a PMU, hotspots come from Callgrind instruction counts (library calls charged to the calling project function) (instruction share, not time share) and acceptance needs `--evidence cpu-time` (below).
+0. **Check the host (`doctor`):** `./scripts/cpu-xray doctor` reports whether hardware counters, `perf`, Valgrind and the LLVM tools are usable, and which evidence tier `iterate` can reach here. On VMs without a PMU, hotspots come from Callgrind instruction counts (instruction share, not time share). Library calls, including callbacks back into the project, are charged to the calling project function. The hot line is the last line of that function's own file that Callgrind saw before the cost: for code inlined from headers or templates (C++ `std::`, Rust iterator chains) it can point at the call site rather than the expensive loop inside the inlined body and acceptance needs `--evidence cpu-time` (below).
 
 1. **Intake & Profile (`hunt`):**
    ```bash

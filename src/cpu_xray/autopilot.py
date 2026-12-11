@@ -73,9 +73,10 @@ EVIDENCE_TIERS = ("hardware", "cpu-time")
 SHORT_WORKLOAD_MS = 80.0
 BATCH_TARGET_MS = 300.0
 FALLBACK_MAX_NATIVE_MS = 4000.0
-_GCC_CLONE_SUFFIX = re.compile(r"(\.(?:constprop|isra|part|cold|lto_priv|localalias)(?:\.\d+)?)+$")
+_GCC_CLONE_SUFFIX = re.compile(r"(\.(?:constprop|isra|part|cold|lto_priv|localalias|llvm)(?:\.\d+)?)+$")
 FROZEN_STDIN_NAME = "stdin.bin"
 RUNNER_LAUNCH_MS = 2.0
+WAITING_MIN_OFF_CPU_MS = 5.0
 SIMULATE_MODES = ("auto", "always", "never")
 SIMULATE_AUTO_MAX_NATIVE_MS = 2000.0
 SIMULATION_TOP_DELTAS = 8
@@ -910,16 +911,22 @@ def _resource_checks(abba: ABBAResult | None) -> dict[str, Any] | None:
         return None
     out: dict[str, Any] = {"notes": []}
     for side, label in (("baseline", abba.baseline_label), ("candidate", abba.candidate_label)):
-        ratios = [s.task_clock_ms / s.wall_ms for s in abba.samples
-                  if s.label == label and s.task_clock_ms is not None and s.wall_ms > 0]
-        out[f"{side}_cpu_wall_ratio"] = round(statistics.median(ratios), 3) if ratios else None
+        chosen = [s for s in abba.samples if s.label == label and s.task_clock_ms is not None and s.wall_ms > 0]
+        out[f"{side}_cpu_wall_ratio"] = (round(statistics.median(s.task_clock_ms / s.wall_ms for s in chosen), 3)
+                                         if chosen else None)
+        # Wall time includes the runner's fork/exec per run, which CPU time does not see:
+        # judge waiting on the absolute off-CPU time per run as well.
+        out[f"{side}_off_cpu_ms_per_run"] = (
+            round(statistics.median((s.wall_ms - s.task_clock_ms) / max(1, s.batch or 1) for s in chosen), 3)
+            if chosen else None)
     waiting = [side for side in ("baseline", "candidate")
-               if out[f"{side}_cpu_wall_ratio"] is not None and out[f"{side}_cpu_wall_ratio"] < 0.7]
+               if out[f"{side}_cpu_wall_ratio"] is not None and out[f"{side}_cpu_wall_ratio"] < 0.7
+               and (out[f"{side}_off_cpu_ms_per_run"] or 0.0) > WAITING_MIN_OFF_CPU_MS]
     if waiting:
         out["notes"].append(
             f"Mostly waiting: CPU time / wall is {out['baseline_cpu_wall_ratio']} (baseline) and "
             f"{out['candidate_cpu_wall_ratio']} (candidate). Time off CPU (I/O, sleeps, locks) is invisible "
-            "to cycles and CPU time; check the wall-time result and consider `strace -c` or an I/O profiler.")
+            "to cycles and CPU time; check the wall-time result and run `cpu-xray syscalls -- <cmd>`.")
     rss = _abba_rss_energy(abba)
     out["baseline_rss_mb"], out["candidate_rss_mb"] = rss["baseline_rss_mb"], rss["candidate_rss_mb"]
     if rss["baseline_rss_mb"] and rss["candidate_rss_mb"]:
@@ -1018,9 +1025,19 @@ def _cached_simulation(argv: list[str], *, sdir: Path, cwd: Path, stdin_path: st
     from .cachegrind import simulate_command
 
     exe = Path(argv[0]) if os.path.isabs(argv[0]) else (cwd / argv[0])
+    # Files named in the arguments (an interpreter's script, input data) are part of the run too.
+    arg_files: dict[str, str] = {}
+    for arg in argv[1:]:
+        candidate = Path(arg) if os.path.isabs(arg) else cwd / arg
+        try:
+            if candidate.is_file() and candidate.stat().st_size <= 64 << 20:
+                arg_files[arg] = _sha256(candidate)
+        except (OSError, ValueError):
+            continue
     material = {
         "binary_sha256": _sha256(exe),
         "args": list(argv[1:]),
+        "arg_files_sha256": arg_files,
         "cwd": str(cwd),
         "stdin_sha256": stdin_sha,
         "valgrind": _valgrind_version(valgrind),
@@ -1253,7 +1270,8 @@ def _cachegrind_hotspots(
     project functions are not added. Only functions whose source file resolves
     inside a project root (repo, else working directory) are ranked.
     """
-    from .cachegrind import attribute_to_project, callgrind_command, find_valgrind, parse_callgrind_output
+    from .cachegrind import (attribute_to_project, callgrind_command, find_valgrind, merge_callgrind,
+                             parse_callgrind_output)
 
     if find_valgrind() is None:
         return [], []
@@ -1263,69 +1281,96 @@ def _cachegrind_hotspots(
     roots = [root.resolve() for root in (project_roots or [cwd])]
     timeout = min(600.0, max(120.0, native_wall_ms / 1000.0 * 150.0))
     try:
-        text, reason, _ = callgrind_command(argv, cwd=cwd, timeout_s=timeout, stdin_path=stdin_path,
-                                            clean_outputs=clean_outputs)
+        texts, reason, _ = callgrind_command(argv, cwd=cwd, timeout_s=timeout, stdin_path=stdin_path,
+                                             clean_outputs=clean_outputs)
     finally:
         _clean_files(clean_outputs)
-    if text is None:
+    if texts is None:
         return [], [f"INSTRUCTION_COUNT_FALLBACK_UNAVAILABLE: {reason}"]
-    total, functions = parse_callgrind_output(text)
+    total, functions = merge_callgrind([parse_callgrind_output(text) for text in texts])
     if not total:
         return [], ["INSTRUCTION_COUNT_FALLBACK_UNAVAILABLE: no instructions were counted"]
 
     resolved_files: dict[str, Path | None] = {}
+
+    def inside(path: Path) -> Path | None:
+        try:
+            resolved = path.resolve()
+        except OSError:
+            return None
+        if resolved.is_file() and any(resolved.is_relative_to(root) for root in roots):
+            return resolved
+        return None
 
     def project_file(raw: str) -> Path | None:
         if raw in resolved_files:
             return resolved_files[raw]
         found = None
         if raw and raw != "???":
-            candidates = [Path(raw)] if Path(raw).is_absolute() else [root / raw for root in roots] + [cwd / raw]
+            candidates = []
+            if "//" in raw:  # clang DWARF joined as `<comp_dir>//<absolute path>`
+                candidates.append(Path("/" + raw.split("//", 1)[1].lstrip("/")))
+            candidates += [Path(raw)] if Path(raw).is_absolute() else [root / raw for root in roots] + [cwd / raw]
             for candidate in candidates:
-                try:
-                    resolved = candidate.resolve()
-                except OSError:
-                    continue
-                if resolved.is_file() and any(resolved.is_relative_to(root) for root in roots):
-                    found = resolved
+                found = inside(candidate)
+                if found:
                     break
+            if found is None and not Path(raw).is_absolute():
+                # Relative to an unknown compilation directory (`../src/x.c`): match the path suffix.
+                parts = [p for p in Path(raw).parts if p not in ("..", ".")]
+                if parts:
+                    matches = {m.resolve() for root in roots for m in root.rglob(parts[-1])
+                               if m.parts[-len(parts):] == tuple(parts) and inside(m)}
+                    found = matches.pop() if len(matches) == 1 else None
         resolved_files[raw] = found
         return found
 
     rows = attribute_to_project(total, functions, lambda raw: project_file(raw) is not None)
-    entries: list[HotspotEntry] = []
-    project_self = 0
+    # Merge GCC/LLVM clones (`f.constprop.0`, `f.cold`, `f.llvm.123`) and recursion levels (`f'2`).
+    merged: dict[tuple[str, str], dict[str, Any]] = {}
     for row in rows:
         path = project_file(row["file"])
-        project_self += row["self_ir"]
-        if path is None or not row["attributed_ir"] or len(entries) >= 60:
+        if path is None or not row["attributed_ir"]:
             continue
+        bare = _GCC_CLONE_SUFFIX.sub("", re.sub(r"'\d+$", "", short_symbol_leaf(row["function"]))) or row["function"]
+        slot = merged.get((bare, str(path)))
+        if slot is None:
+            merged[(bare, str(path))] = dict(row, bare=bare, path=path)
+        else:
+            if row["attributed_ir"] > slot["attributed_ir"]:
+                slot["hot_line"], slot["function"] = row["hot_line"], row["function"]
+            for name in ("self_ir", "library_ir", "attributed_ir"):
+                slot[name] += row[name]
+            slot["inclusive_ir"] = min(total, max(slot["inclusive_ir"], row["inclusive_ir"]))
+    entries: list[HotspotEntry] = []
+    for row in sorted(merged.values(), key=lambda r: r["attributed_ir"], reverse=True)[:60]:
         share = 100.0 * row["attributed_ir"] / total
         inclusive = 100.0 * row["inclusive_ir"] / total
-        # GCC clones (`f.constprop.0`, `f.isra.0`, `f.part.0`, `f.cold`) keep the declaration's name.
-        bare = _GCC_CLONE_SUFFIX.sub("", short_symbol_leaf(row["function"])) or row["function"]
         line = row["hot_line"]
         entries.append(HotspotEntry(
-            rank=len(entries) + 1, symbol=row["function"], demangled=row["function"], bare_name=bare,
+            rank=len(entries) + 1, symbol=row["function"], demangled=row["function"], bare_name=row["bare"],
             binary=str(exe_path), exclusive_pct=round(share, 2), inclusive_pct=round(inclusive, 2),
             exclusive_weight=float(row["attributed_ir"]), inclusive_weight=float(row["inclusive_ir"]),
-            top_caller="", source_location=f"{path}:{line}" if line else str(path),
+            top_caller="", source_location=f"{row['path']}:{line}" if line else str(row["path"]),
             amdahl_speedup_if_1_5x=None, amdahl_speedup_if_2_0x=None, amdahl_max_ceiling=None,
         ))
-    library_share = 100.0 * (total - project_self) / total
+    attributed_library = sum(r["library_ir"] for r in merged.values())
     warnings = [
         "HOTSPOTS_FROM_INSTRUCTION_COUNTS: time sampling found no actionable hotspot, so functions are ranked "
         "by exact Callgrind instruction counts. Instruction share is not time share (memory- and "
         "mispredict-bound code ranks low); Amdahl estimates are unavailable.",
-        f"LIBRARY_INSTRUCTIONS_ATTRIBUTED({library_share:.1f}%): instructions in libc/runtime code are credited "
-        "to the project function that called it directly; a library routine calling back into the project "
-        "(qsort comparators) counts the callback twice.",
+        f"LIBRARY_INSTRUCTIONS_ATTRIBUTED({100.0 * attributed_library / total:.1f}%): instructions in "
+        "libc/runtime/standard-library code are credited to the project function that called it directly, "
+        "minus any part spent in project callbacks (qsort comparators, closures).",
         "VALGRIND_CPU_DISPATCH: Valgrind reports a different CPU, so runtime-dispatched code (glibc ifuncs, "
         "hand-written SIMD dispatch) may take a different path than native runs.",
     ]
+    if len(texts) > 1:
+        warnings.append(f"MULTIPLE_PROCESSES({len(texts)}): counts from the command and its child processes "
+                        "are combined.")
     if not entries:
-        warnings.append("INSTRUCTION_COUNT_FALLBACK_EMPTY: no counted function has a source file on disk "
-                        "(build with -g and keep sources in place).")
+        warnings.append("INSTRUCTION_COUNT_FALLBACK_EMPTY: no counted function has a source file inside the "
+                        "project (build with -g and keep sources in place).")
     return entries, warnings
 
 

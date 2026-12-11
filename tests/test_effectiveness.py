@@ -173,7 +173,7 @@ class CallgrindAttributionTests(unittest.TestCase):
             src.write_text("int main(void){return 0;}\n")
             text = CALLGRIND_SAMPLE.format(src=src)
             with patch("cpu_xray.cachegrind.find_valgrind", return_value="/usr/bin/valgrind"), \
-                    patch("cpu_xray.cachegrind.callgrind_command", return_value=(text, "", 0)):
+                    patch("cpu_xray.cachegrind.callgrind_command", return_value=([text], "", 0)):
                 entries, warnings = autopilot._cachegrind_hotspots(
                     ["x"], cwd=Path(td), exe_path=Path(td) / "x", native_wall_ms=10.0, clean_outputs=[])
         self.assertEqual([e.bare_name for e in entries], ["upcase", "main"])
@@ -189,6 +189,92 @@ class CallgrindAttributionTests(unittest.TestCase):
         with patch("cpu_xray.cachegrind.find_valgrind", return_value=None):
             self.assertEqual(autopilot._cachegrind_hotspots(
                 ["x"], cwd=Path("."), exe_path=Path("x"), native_wall_ms=1.0, clean_outputs=[]), ([], []))
+
+    def test_callbacks_are_not_charged_to_the_wrapper(self):
+        from cpu_xray.cachegrind import attribute_to_project, parse_callgrind_output
+
+        text = ("events: Ir\nob=/p/prog\nfl=/p/prog.c\nfn=main\n1 5\ncfn=sort_all\ncalls=1 0\n2 1010\n"
+                "fn=sort_all\n10 10\ncob=/lib/libc.so.6\ncfl=???\ncfn=qsort\ncalls=1 0\n11 1000\n"
+                "fn=cmp\n20 940\n"
+                "ob=/lib/libc.so.6\nfl=???\nfn=qsort\n0 60\ncob=/p/prog\ncfl=/p/prog.c\ncfn=cmp\n"
+                "calls=900 0\n0 940\n")
+        total, functions = parse_callgrind_output(text)
+        rows = attribute_to_project(total, functions, lambda f: f == "/p/prog.c")
+        self.assertEqual([r["function"] for r in rows][:2], ["cmp", "sort_all"])
+        by_name = {r["function"]: r for r in rows}
+        self.assertEqual(by_name["sort_all"]["attributed_ir"], 70)  # own 10 + qsort's own 60
+        self.assertNotIn("qsort", by_name)
+
+    def test_header_first_function_is_project_code_with_an_own_file_hot_line(self):
+        from cpu_xray.cachegrind import attribute_to_project, parse_callgrind_output
+
+        # Rust/C++: the function's first instruction comes from an inlined header, its loop from main.rs.
+        text = ("events: Ir\nfl=/rustc/lib/core/src/cmp.rs\nfn=prog::hot\n5 10\nfi=/p/src/main.rs\n"
+                "7 100\nfi=/rustc/lib/core/src/iter.rs\n90 500\nfi=/p/src/main.rs\n8 50\n"
+                "fl=/rustc/lib/core/src/cmp.rs\nfn=core::cmp::max\n5 30\n")
+        total, functions = parse_callgrind_output(text)
+        rows = attribute_to_project(total, functions, lambda f: f.startswith("/p/"))
+        self.assertEqual([r["function"] for r in rows], ["prog::hot"])
+        self.assertEqual(rows[0]["file"], "/p/src/main.rs")
+        # The inlined iterator cost (500) is charged to the main.rs line before it.
+        self.assertEqual(rows[0]["hot_line"], 7)
+
+    def test_callee_without_cfl_is_in_the_current_inline_file(self):
+        from cpu_xray.cachegrind import parse_callgrind_output
+
+        text = "events: Ir\nfl=/p/a.cc\nfn=f\n1 1\nfi=/usr/include/c++/bits/stl_algo.h\ncfn=g\ncalls=1 0\n9 5\n"
+        _, functions = parse_callgrind_output(text)
+        self.assertEqual(functions[("f", "/p/a.cc")].calls, {("g", "/usr/include/c++/bits/stl_algo.h"): 5})
+
+    def test_std_names_inside_the_binary_are_library_code(self):
+        from cpu_xray.cachegrind import classify_functions, parse_callgrind_output
+
+        text = ("events: Ir\nob=/p/prog\nfl=/p/a.cc\nfn=main\n1 1\n"
+                "fn=std::vector<int>::push_back\n2 5\nfn=work(int)\n3 9\n"
+                "ob=/lib/libm.so.6\nfl=/p/a.cc\nfn=helper\n4 2\n")
+        _, functions = parse_callgrind_output(text)
+        project = {key[0]: value for key, value in classify_functions(functions, lambda f: f == "/p/a.cc").items()}
+        self.assertEqual(project, {"main": True, "std::vector<int>::push_back": False, "work(int)": True,
+                                   "helper": False})
+
+    def test_recursion_levels_and_clones_merge_into_one_row(self):
+        from unittest.mock import patch
+        from cpu_xray import autopilot
+
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "prog.c"
+            src.write_text("int main(void){return 0;}\n")
+            text = (f"events: Ir\nfl={src}\nfn=main\n1 10\ncfn=walk\ncalls=1 0\n2 400\n"
+                    f"fn=walk\n5 100\ncfn=walk'2\ncalls=1 0\n6 300\nfn=walk'2\n5 200\ncfi=???\ncfn=strlen\n"
+                    f"calls=1 0\n7 100\nfn=walk.constprop.0\n5 50\n")
+            with patch("cpu_xray.cachegrind.find_valgrind", return_value="/usr/bin/valgrind"), \
+                    patch("cpu_xray.cachegrind.callgrind_command", return_value=([text, text], "", 0)):
+                entries, warnings = autopilot._cachegrind_hotspots(
+                    ["x"], cwd=Path(td), exe_path=Path(td) / "x", native_wall_ms=10.0, clean_outputs=[])
+        self.assertEqual([e.bare_name for e in entries], ["walk", "main"])
+        # Two processes x (100 + 200 + 100 strlen + 50 clone).
+        self.assertEqual(entries[0].exclusive_weight, 900.0)
+        self.assertTrue(any(w.startswith("MULTIPLE_PROCESSES(2)") for w in warnings))
+
+    def test_clang_comp_dir_double_slash_and_relative_paths_resolve(self):
+        from unittest.mock import patch
+        from cpu_xray import autopilot
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "src").mkdir()
+            src = root / "src" / "prog.c"
+            src.write_text("int main(void){return 0;}\n")
+            other = root / "src" / "util.c"
+            other.write_text("\n")
+            text = (f"events: Ir\nfl=/build/dir//{str(src).lstrip('/')}\nfn=main\n3 40\n"
+                    f"fl=../src/util.c\nfn=util\n2 60\n")
+            with patch("cpu_xray.cachegrind.find_valgrind", return_value="/usr/bin/valgrind"), \
+                    patch("cpu_xray.cachegrind.callgrind_command", return_value=([text], "", 0)):
+                entries, _ = autopilot._cachegrind_hotspots(
+                    ["x"], cwd=root, exe_path=root / "x", native_wall_ms=10.0, clean_outputs=[])
+        self.assertEqual([(e.bare_name, Path(e.source_location.rsplit(":", 1)[0]).name) for e in entries],
+                         [("util", "util.c"), ("main", "prog.c")])
 
     @unittest.skipUnless(shutil.which("valgrind") and shutil.which("cc"), "needs valgrind and a C compiler")
     def test_real_callgrind_finds_strlen_loop(self):
@@ -489,6 +575,18 @@ class IterationSimulationTests(unittest.TestCase):
 
 
 
+class SimulateProcessTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("valgrind") and shutil.which("sh"), "needs valgrind")
+    def test_child_processes_are_combined_and_binary_stdout_is_ignored(self):
+        from cpu_xray.cachegrind import simulate_command
+
+        report = simulate_command(["sh", "-c", "head -c 4096 /dev/urandom; cat /dev/null"], cache_sim=False,
+                                  branch_sim=False, timeout_s=300)
+        self.assertTrue(report.available, report.unavailable_reason)
+        self.assertTrue(any("processes" in w for w in report.warnings), report.warnings)
+        self.assertGreater(report.totals["Ir"], 0)
+
+
 class ResourceCheckTests(unittest.TestCase):
     def test_waiting_and_rss_growth_are_flagged(self):
         from cpu_xray.autopilot import _resource_checks
@@ -504,6 +602,16 @@ class ResourceCheckTests(unittest.TestCase):
         self.assertEqual(checks["rss_ratio"], 1.5)
         self.assertEqual(len(checks["notes"]), 2)
         self.assertIsNone(_resource_checks(None))
+
+    def test_launch_overhead_on_short_runs_is_not_waiting(self):
+        from cpu_xray.autopilot import _resource_checks
+
+        result = _abba([1.0] * 6)
+        for sample in result.samples:
+            sample.wall_ms, sample.task_clock_ms = 4.0, 1.0  # ratio 0.25 but only 3 ms off CPU per run
+        checks = _resource_checks(result)
+        self.assertEqual(checks["candidate_cpu_wall_ratio"], 0.25)
+        self.assertEqual(checks["notes"], [])
 
 
 

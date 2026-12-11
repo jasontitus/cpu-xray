@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import collections
 import os
+import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 import shutil
@@ -145,7 +146,8 @@ def simulate_command(argv: list[str], *, cwd: str | Path | None = None, top_k: i
     with tempfile.TemporaryDirectory(prefix="cpu-xray-cachegrind-") as temporary:
         output = Path(temporary) / "cachegrind.out"
         command = [valgrind, "--tool=cachegrind", f"--cache-sim={'yes' if cache_sim else 'no'}",
-                   f"--branch-sim={'yes' if branch_sim else 'no'}", f"--cachegrind-out-file={output}", "--", *argv]
+                   f"--branch-sim={'yes' if branch_sim else 'no'}",
+                   f"--cachegrind-out-file={temporary}/cachegrind.out.%p", "--trace-children=yes", "--", *argv]
         if clean_outputs:
             from .profiler import safe_unlink_regular
 
@@ -154,15 +156,12 @@ def simulate_command(argv: list[str], *, cwd: str | Path | None = None, top_k: i
         stdin_handle = None
         try:
             if stdin_path is not None:
-                fd = os.open(str(Path(stdin_path).absolute()), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-                             | getattr(os, "O_NONBLOCK", 0))
-                stdin_handle = os.fdopen(fd, "rb")
-                if not stat.S_ISREG(os.fstat(fd).st_mode):
-                    raise OSError(f"stdin is not a regular file: {stdin_path}")
-                os.set_blocking(fd, True)
-            result = subprocess.run(command, cwd=str(cwd) if cwd is not None else None, capture_output=True,
-                                    text=True, timeout=timeout_s,
+                stdin_handle = _open_regular_stdin(stdin_path)
+            # The workload's stdout is discarded (it may be binary or huge); stderr is Valgrind's.
+            result = subprocess.run(command, cwd=str(cwd) if cwd is not None else None,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=timeout_s,
                                     stdin=stdin_handle if stdin_handle is not None else subprocess.DEVNULL)
+            result.stderr = result.stderr.decode(errors="replace")
         except subprocess.TimeoutExpired:
             report.unavailable_reason = f"simulation exceeded {timeout_s:g}s"
             return report
@@ -176,10 +175,28 @@ def simulate_command(argv: list[str], *, cwd: str | Path | None = None, top_k: i
         for message in result.stderr.splitlines():
             if "warning" in message.lower() or "unhandled instruction" in message.lower():
                 report.warnings.append(message.strip("= ").strip())
-        if not output.exists():
+        outputs = sorted(Path(temporary).glob("cachegrind.out.*"))
+        if not outputs:
             report.unavailable_reason = f"cachegrind wrote no output (exit {result.returncode}): {result.stderr.strip()[-400:]}"
             return report
-        _, totals, functions, lines, descriptions = parse_cachegrind_output(output.read_text(errors="replace"))
+        if len(outputs) > 1:
+            # Child processes: sum every process's counts.
+            report.warnings.append(f"Counts combine {len(outputs)} processes (the command and its children).")
+            totals, functions, lines = collections.Counter(), collections.defaultdict(collections.Counter), \
+                collections.defaultdict(collections.Counter)
+            descriptions: list[str] = []
+            for out in outputs:
+                _, t, f, l, d = parse_cachegrind_output(out.read_text(errors="replace"))
+                totals.update(t)
+                for k, v in f.items():
+                    functions[k].update(v)
+                for k, v in l.items():
+                    lines[k].update(v)
+                descriptions = descriptions or d
+            totals, functions, lines = dict(totals), {k: dict(v) for k, v in functions.items()}, \
+                {k: dict(v) for k, v in lines.items()}
+        else:
+            _, totals, functions, lines, descriptions = parse_cachegrind_output(outputs[0].read_text(errors="replace"))
     if result.returncode != 0:
         report.unavailable_reason = f"workload exited with code {result.returncode} under valgrind"
         if result.returncode == -4 or "unhandled instruction" in result.stderr.lower() \
@@ -339,25 +356,35 @@ def render_comparison(result: dict[str, Any]) -> str:
 
 # --- Callgrind: instruction counts with call edges -------------------------------------------
 
+# Functions whose names place them in a language runtime or standard library,
+# even when monomorphized or instantiated inside the project binary.
+_LIBRARY_NAME = re.compile(
+    r"^<?(?:std|core|alloc|__gnu_cxx|__cxxabiv1|__cxx11|__1|__rust\w*|__libc\w*|_IO_\w+|__GI_\w+)(?:::|\b)")
+
+
 @dataclass
 class CallgrindFunction:
     function: str
-    file: str
+    file: str  # `fl=`: the file of the function's first instruction (often an inlined header)
+    obj: str = ""
     self_ir: int = 0
+    # self Ir per source file (own lines and inlined code from other files)
+    file_ir: dict[str, int] = field(default_factory=dict)
     # (callee function, callee file) -> inclusive Ir of those calls
     calls: dict[tuple[str, str], int] = field(default_factory=dict)
-    # source line in the function's own file -> self Ir there
-    line_ir: dict[int, int] = field(default_factory=dict)
-    # (source line, callee file, inclusive Ir) for calls made from the function's own file
-    line_calls: list[tuple[int, str, int]] = field(default_factory=list)
+    # (source file, line) -> self Ir
+    line_ir: dict[tuple[str, int], int] = field(default_factory=dict)
+    # Cost lines in file order: (source file, line, Ir, callee key or None for self cost)
+    events: list[tuple[str, int, int, tuple[str, str] | None]] = field(default_factory=list)
 
 
 def parse_callgrind_output(text: str) -> tuple[int, dict[tuple[str, str], CallgrindFunction]]:
-    """Parse an uncompressed or name-compressed Callgrind profile with `positions: line`.
+    """Parse a Callgrind profile (`positions: line`, name compression optional).
 
-    Returns the total Ir and, per (function, file), the exclusive Ir, the
-    inclusive Ir of each call edge and per-line costs. Only the first event
-    (Ir, the default) is read.
+    Returns the total Ir and, per (function, `fl` file), the exclusive Ir with
+    its split by source file, the inclusive Ir of each call edge, and per-line
+    costs. A callee without `cfi=`/`cfl=` is in the current `fi`/`fe` file, as
+    `callgrind_annotate` reads it. Only the first event (Ir) is read.
     """
     names: dict[str, dict[str, str]] = {"fl": {}, "fn": {}, "ob": {}}
 
@@ -376,7 +403,7 @@ def parse_callgrind_output(text: str) -> tuple[int, dict[tuple[str, str], Callgr
     functions: dict[tuple[str, str], CallgrindFunction] = {}
     total = 0
     summary = None
-    fl = fi = ""
+    fl = fi = ob = ""
     current: CallgrindFunction | None = None
     cfl: str | None = None
     cfn: str | None = None
@@ -397,19 +424,20 @@ def parse_callgrind_output(text: str) -> tuple[int, dict[tuple[str, str], Callgr
                 continue
             if current is None:
                 continue
-            own_line = number is not None and fi == current.file
             if pending_call:
-                key = (cfn or "???", cfl if cfl is not None else fl)
+                key = (cfn or "???", cfl if cfl is not None else fi)
                 current.calls[key] = current.calls.get(key, 0) + cost
-                if own_line:
-                    current.line_calls.append((number, key[1], cost))
+                if number is not None:
+                    current.events.append((fi, number, cost, key))
                 pending_call = False
                 cfl = cfn = None
             else:
                 current.self_ir += cost
+                current.file_ir[fi] = current.file_ir.get(fi, 0) + cost
                 total += cost
-                if own_line:
-                    current.line_ir[number] = current.line_ir.get(number, 0) + cost
+                if number is not None:
+                    current.line_ir[(fi, number)] = current.line_ir.get((fi, number), 0) + cost
+                    current.events.append((fi, number, cost, None))
             continue
         key, _, value = line.partition("=")
         if key in ("fl", "fi", "fe", "fn", "cfl", "cfi", "cfn", "ob", "cob"):
@@ -419,9 +447,11 @@ def parse_callgrind_output(text: str) -> tuple[int, dict[tuple[str, str], Callgr
                 fl = fi = name
             elif key in ("fi", "fe"):
                 fi = name
+            elif key == "ob":
+                ob = name
             elif key == "fn":
                 fi = fl
-                current = functions.setdefault((name, fl), CallgrindFunction(name, fl))
+                current = functions.setdefault((name, fl), CallgrindFunction(name, fl, ob))
             elif key in ("cfl", "cfi"):
                 cfl = name
             elif key == "cfn":
@@ -436,55 +466,180 @@ def parse_callgrind_output(text: str) -> tuple[int, dict[tuple[str, str], Callgr
     return (summary if summary else total), functions
 
 
-def attribute_to_project(total: int, functions: dict[tuple[str, str], CallgrindFunction],
-                         is_project_file) -> list[dict[str, Any]]:
-    """Credit each project function with its own Ir plus the inclusive Ir of calls it makes
-    directly into non-project code (libc, runtime, PLT stubs).
+def merge_callgrind(parsed: list[tuple[int, dict[tuple[str, str], CallgrindFunction]]]
+                    ) -> tuple[int, dict[tuple[str, str], CallgrindFunction]]:
+    """Combine profiles of several processes (fork/exec children) into one."""
+    total = 0
+    merged: dict[tuple[str, str], CallgrindFunction] = {}
+    for part_total, functions in parsed:
+        total += part_total
+        for key, fn in functions.items():
+            into = merged.setdefault(key, CallgrindFunction(fn.function, fn.file, fn.obj))
+            into.self_ir += fn.self_ir
+            for name, table in (("file_ir", fn.file_ir), ("calls", fn.calls), ("line_ir", fn.line_ir)):
+                target = getattr(into, name)
+                for k, v in table.items():
+                    target[k] = target.get(k, 0) + v
+            into.events.extend(fn.events)
+    return total, merged
 
-    This charges `strlen` in a loop to the project function that calls it. Calls
-    from one project function to another are not added, so project costs are not
-    double counted along project call chains; a library routine that calls back
-    into the project (qsort comparators) is the exception, and its callback's
-    own Ir is then counted twice. `inclusive_ir` adds every callee.
+
+def _main_object(functions: dict[tuple[str, str], CallgrindFunction]) -> str:
+    for (name, _), fn in functions.items():
+        if name == "main" and fn.obj:
+            return fn.obj
+    return ""
+
+
+def classify_functions(functions: dict[tuple[str, str], CallgrindFunction], is_project_file) -> dict[tuple[str, str], bool]:
+    """True for project functions.
+
+    Library: code in another object than `main`'s (shared libraries), or a name
+    in a runtime/standard-library namespace (`std::`, `core::`, ...), even when
+    instantiated inside the binary. Otherwise a function is project code when
+    its first instruction or any of its own cost lines is in a project file;
+    Callgrind's `fl=` alone is often an inlined header (Rust `core::cmp`, C++
+    `<algorithm>`), so the per-file split is checked too.
     """
-    project_cache: dict[str, bool] = {}
+    file_cache: dict[str, bool] = {}
 
     def in_project(path: str) -> bool:
-        if path not in project_cache:
-            project_cache[path] = bool(path) and path != "???" and bool(is_project_file(path))
-        return project_cache[path]
+        if path not in file_cache:
+            file_cache[path] = bool(path) and path != "???" and bool(is_project_file(path))
+        return file_cache[path]
+
+    main_obj = _main_object(functions)
+    out = {}
+    for key, fn in functions.items():
+        if main_obj and fn.obj and fn.obj != main_obj:
+            out[key] = False
+        elif _LIBRARY_NAME.match(fn.function):
+            out[key] = False
+        else:
+            out[key] = in_project(fn.file) or any(in_project(path) for path, ir in fn.file_ir.items() if ir)
+    return out
+
+
+def attribute_to_project(total: int, functions: dict[tuple[str, str], CallgrindFunction],
+                         is_project_file) -> list[dict[str, Any]]:
+    """Credit each project function with its own Ir plus the cost of library code it calls directly.
+
+    This charges `strlen` in a loop to the project function that calls it.
+    Calls between project functions are not added. A library routine that calls
+    back into the project (qsort comparators, iterator adaptors, event loops)
+    is discounted by the share of its inclusive cost that re-enters project
+    code, so a thin wrapper around `qsort` does not outrank the comparator.
+    """
+    project = classify_functions(functions, is_project_file)
+    by_name: dict[str, list[tuple[str, str]]] = {}
+    for key in functions:
+        by_name.setdefault(key[0], []).append(key)
+
+    def resolve(callee: tuple[str, str]) -> tuple[str, str] | None:
+        if callee in functions:
+            return callee
+        candidates = by_name.get(callee[0]) or []
+        return candidates[0] if len(candidates) == 1 else None
+
+    def callee_is_project(callee: tuple[str, str]) -> bool:
+        key = resolve(callee)
+        if key is not None:
+            return project[key]
+        return not _LIBRARY_NAME.match(callee[0]) and callee[1] not in ("", "???") and bool(is_project_file(callee[1]))
+
+    reentry_cache: dict[tuple[str, str], float] = {}
+
+    def reentry_share(key: tuple[str, str], visiting: frozenset = frozenset()) -> float:
+        """Share of a library function's inclusive cost spent in project code it calls back."""
+        if key in reentry_cache:
+            return reentry_cache[key]
+        if key in visiting:
+            return 0.0
+        fn = functions[key]
+        # Self-recursive edges repeat nested levels' cost; leave them out of both sides.
+        edges = [(callee, cost) for callee, cost in fn.calls.items() if resolve(callee) != key]
+        inclusive = fn.self_ir + sum(cost for _, cost in edges)
+        if inclusive <= 0:
+            return 0.0
+        back = 0.0
+        for callee, cost in edges:
+            if callee_is_project(callee):
+                back += cost
+            else:
+                resolved = resolve(callee)
+                if resolved is not None:
+                    back += cost * reentry_share(resolved, visiting | {key})
+        share = min(1.0, back / inclusive)
+        reentry_cache[key] = share
+        return share
+
+    def library_cost(callee: tuple[str, str], cost: int) -> float:
+        resolved = resolve(callee)
+        return cost * (1.0 - reentry_share(resolved)) if resolved is not None else float(cost)
 
     rows = []
-    for (name, path), fn in functions.items():
-        if not in_project(path):
+    for key, fn in functions.items():
+        if not project[key]:
             continue
-        library = sum(cost for (callee, callee_file), cost in fn.calls.items() if not in_project(callee_file))
-        inclusive = fn.self_ir + sum(cost for (callee, _), cost in fn.calls.items() if callee != name)
-        per_line = dict(fn.line_ir)
-        for number, callee_file, cost in fn.line_calls:
-            if not in_project(callee_file):
-                per_line[number] = per_line.get(number, 0) + cost
+        library = 0.0
+        for callee, cost in fn.calls.items():
+            if not callee_is_project(callee):
+                library += library_cost(callee, cost)
+        # Hot line, in the function's own project file: the `fl` file if it is a
+        # project file, else the project file holding most of its own cost.
+        own = fn.file
+        if not is_project_file(own):
+            project_paths = [p for p, ir in fn.file_ir.items() if ir and is_project_file(p)]
+            own = max(project_paths, key=lambda p: fn.file_ir[p]) if project_paths else own
+        per_line: dict[int, float] = {}
+        last_own: int | None = None
+        for path, line, cost, callee in fn.events:
+            if callee is not None and callee_is_project(callee):
+                continue
+            amount = cost if callee is None else library_cost(callee, cost)
+            if path == own:
+                last_own = line
+                per_line[line] = per_line.get(line, 0.0) + amount
+            elif last_own is not None:
+                # Inlined code or a call from it: charge the last own-file line seen.
+                per_line[last_own] = per_line.get(last_own, 0.0) + amount
+        inclusive = fn.self_ir + sum(cost for callee, cost in fn.calls.items() if callee[0] != fn.function)
         hot_line = max(per_line.items(), key=lambda item: item[1])[0] if per_line else None
         rows.append({
-            "function": name, "file": path, "self_ir": fn.self_ir, "library_ir": library,
-            "attributed_ir": fn.self_ir + library, "inclusive_ir": min(inclusive, total) if total else inclusive,
-            "hot_line": hot_line,
+            "function": fn.function, "file": own, "self_ir": fn.self_ir, "library_ir": int(round(library)),
+            "attributed_ir": int(round(fn.self_ir + library)),
+            "inclusive_ir": min(inclusive, total) if total else inclusive, "hot_line": hot_line,
         })
     rows.sort(key=lambda row: row["attributed_ir"], reverse=True)
     return rows
 
 
+def _open_regular_stdin(stdin_path: str | Path):
+    fd = os.open(str(Path(stdin_path).absolute()), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                 | getattr(os, "O_NONBLOCK", 0))
+    handle = os.fdopen(fd, "rb")
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        handle.close()
+        raise OSError(f"stdin is not a regular file: {stdin_path}")
+    os.set_blocking(fd, True)
+    return handle
+
+
 def callgrind_command(argv: list[str], *, cwd: str | Path | None = None, timeout_s: float = 600.0,
                       stdin_path: str | Path | None = None,
-                      clean_outputs: list[Path] | None = None) -> tuple[str | None, str, int | None]:
-    """Run `argv` once under Callgrind. Returns (profile text or None, failure reason, exit code)."""
+                      clean_outputs: list[Path] | None = None) -> tuple[list[str] | None, str, int | None]:
+    """Run `argv` once under Callgrind, following forked children.
+
+    Returns (one profile text per process, or None; failure reason; exit code).
+    The workload's stdout is discarded, not buffered.
+    """
     valgrind = find_valgrind()
     if valgrind is None:
         return None, "valgrind is not installed (apt install valgrind)", None
     with tempfile.TemporaryDirectory(prefix="cpu-xray-callgrind-") as temporary:
-        output = Path(temporary) / "callgrind.out"
-        command = [valgrind, "--tool=callgrind", f"--callgrind-out-file={output}", "--compress-strings=no",
-                   "--compress-pos=no", "--", *argv]
+        command = [valgrind, "--tool=callgrind", f"--callgrind-out-file={temporary}/callgrind.out.%p",
+                   "--compress-strings=no", "--compress-pos=no", "--separate-recs=1", "--trace-children=yes",
+                   "--", *argv]
         if clean_outputs:
             from .profiler import safe_unlink_regular
 
@@ -493,14 +648,9 @@ def callgrind_command(argv: list[str], *, cwd: str | Path | None = None, timeout
         stdin_handle = None
         try:
             if stdin_path is not None:
-                fd = os.open(str(Path(stdin_path).absolute()), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-                             | getattr(os, "O_NONBLOCK", 0))
-                stdin_handle = os.fdopen(fd, "rb")
-                if not stat.S_ISREG(os.fstat(fd).st_mode):
-                    raise OSError(f"stdin is not a regular file: {stdin_path}")
-                os.set_blocking(fd, True)
-            result = subprocess.run(command, cwd=str(cwd) if cwd is not None else None, capture_output=True,
-                                    timeout=timeout_s,
+                stdin_handle = _open_regular_stdin(stdin_path)
+            result = subprocess.run(command, cwd=str(cwd) if cwd is not None else None,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=timeout_s,
                                     stdin=stdin_handle if stdin_handle is not None else subprocess.DEVNULL)
         except subprocess.TimeoutExpired:
             return None, f"simulation exceeded {timeout_s:g}s", None
@@ -511,6 +661,7 @@ def callgrind_command(argv: list[str], *, cwd: str | Path | None = None, timeout
                 stdin_handle.close()
         if result.returncode != 0:
             return None, f"workload exited with code {result.returncode} under valgrind", result.returncode
-        if not output.exists():
+        outputs = sorted(Path(temporary).glob("callgrind.out.*"))
+        if not outputs:
             return None, "callgrind wrote no output", result.returncode
-        return output.read_text(errors="replace"), "", result.returncode
+        return [p.read_text(errors="replace") for p in outputs], "", result.returncode
