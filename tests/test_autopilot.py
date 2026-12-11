@@ -253,6 +253,15 @@ class AutopilotTests(unittest.TestCase):
         self.assertEqual(unc["verdict"], "REJECTED_UNCERTAINTY")
 
         # 6. Confirmed win + shell build/verify pipelines + promotion updates incumbent!
+        #    A recipe change cannot be promoted silently.
+        with self.assertRaisesRegex(ValueError, "allow-build-change"):
+            iterate_session(
+                sess_dir,
+                hypothesis="recipe drift without acknowledgement",
+                build_cmd='CFLAGS="-O2" make -j ztool',
+                rounds=5,
+                promote=True,
+            )
         with mock.patch("cpu_xray.autopilot.run_abba_comparison", return_value=_fake_good_abba()) as m_abba:
             good = iterate_session(
                 sess_dir,
@@ -262,10 +271,13 @@ class AutopilotTests(unittest.TestCase):
                 rounds=5,
                 allow_unchanged_binary=True,
                 promote=True,
+                allow_build_change=True,
             )
         self.assertTrue(good["accepted"])
         self.assertEqual(good["verdict"], "ACCEPTED")
         self.assertTrue(good["promoted"])
+        self.assertTrue(good["build_recipe_changed"])
+        self.assertEqual(good["correctness_mode"], "byte_exact")
         self.assertEqual(good["compared_against"], "baseline")
         self.assertEqual(m_abba.call_args.kwargs["clean_outputs"], [self.out_file])
         self.assertTrue((sess_dir / "best" / "promoted.patch").is_file())
@@ -281,6 +293,7 @@ class AutopilotTests(unittest.TestCase):
             bad = iterate_session(sess_dir, hypothesis="regression over best", rounds=5, revert_on_reject=True)
         self.assertFalse(bad["accepted"])
         self.assertEqual(bad["compared_against"], "incumbent")
+        self.assertIsNotNone(m_inc.call_args, bad)
         self.assertEqual(Path(m_inc.call_args.args[0][0]), sess_dir / "best" / "ztool")
         self.assertTrue(bad["reverted"])
         self.assertEqual((self.repo / "ztool.c").read_text(encoding="utf-8"), _C_SOURCE_FAST)
@@ -342,13 +355,26 @@ class AutopilotTests(unittest.TestCase):
         self.assertFalse(c_fail_ho["ship_ready"])
         self.assertEqual(c_fail_ho["held_out"][0]["verdict"], "HELD_OUT_REGRESSION")
 
-        # 11c. All gates passing -> SHIP_READY + CLI exit 0!
+        # 11c. A promoted recipe change blocks SHIP_READY until re-acknowledged.
+        with mock.patch("cpu_xray.autopilot.run_abba_comparison", return_value=_fake_good_abba()):
+            c_confounded = confirm_session(
+                sess_dir,
+                held_out=[ho_args],
+                test_cmds=['test -x "$CPU_XRAY_BASELINE_BIN" && test -x "$CPU_XRAY_CANDIDATE_BIN"'],
+                rounds=5,
+            )
+        self.assertFalse(c_confounded["ship_ready"])
+        self.assertTrue(c_confounded["build_recipe"]["changed"])
+        self.assertFalse(c_confounded["build_recipe"]["change_allowed"])
+
+        # 11d. All gates passing (recipe change re-acknowledged) -> SHIP_READY + CLI exit 0!
         with mock.patch("cpu_xray.autopilot.run_abba_comparison", return_value=_fake_good_abba()):
             c_ok = confirm_session(
                 sess_dir,
                 held_out=[ho_args],
                 test_cmds=['test -x "$CPU_XRAY_BASELINE_BIN" && test -x "$CPU_XRAY_CANDIDATE_BIN"'],
                 rounds=5,
+                allow_build_change=True,
             )
             self.assertTrue(c_ok["ship_ready"])
             self.assertTrue((sess_dir / "confirm" / "confirm_brief.md").is_file())
@@ -358,6 +384,7 @@ class AutopilotTests(unittest.TestCase):
                 "--held-out", ho_args,
                 "--test-cmd", 'test -x "$CPU_XRAY_BASELINE_BIN" && test -x "$CPU_XRAY_CANDIDATE_BIN"',
                 "--rounds", "5",
+                "--allow-build-change",
             ])
             self.assertEqual(rc_conf, 0)
 

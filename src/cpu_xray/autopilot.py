@@ -58,6 +58,7 @@ from .profiler import (
     safe_unlink_regular,
     uncertainty_supports_gain,
 )
+from .tolerance import compare_stdout, normalize_tolerance
 
 SESSION_VERSION = 1
 _IMPLICIT_OUT_SUFFIXES = (".zst", ".zstd", ".gz", ".lz4", ".bz2", ".xz")
@@ -82,6 +83,23 @@ _SYSTEM_BINARY_PATTERNS = (
     "libm.",
     "ld-linux",
 )
+
+
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+_MAX_TOLERANCE_STDOUT_BYTES = 64 * 1024 * 1024
+
+
+def _read_stdout_for_tolerance(path: Path) -> bytes:
+    size = path.stat().st_size
+    if size > _MAX_TOLERANCE_STDOUT_BYTES:
+        raise ValueError(
+            f"stdout is {size} bytes, above the {_MAX_TOLERANCE_STDOUT_BYTES}-byte "
+            "typed-tolerance limit; use --verify + --allow-different-output for very large outputs"
+        )
+    return path.read_bytes()
 
 
 def _sha256(path: Path) -> str:
@@ -908,8 +926,18 @@ def _render_turn2_brief(session: dict[str, Any], row: dict[str, Any], history: l
         f"- **Compared against:** `{row['compared_against']}` (iter {row['incumbent_iteration_before']})",
         f"- **Changed files:** {', '.join(f'`{f}`' for f in row['changed_files']) or '(none detected by git)'}",
         f"- **Build:** {'OK' if row['build_ok'] else 'FAILED'} ({row['build_ms']:.0f} ms)",
-        f"- **Correctness / Parity:** {'PASS' if row['parity_ok'] else 'FAIL'}",
+        f"- **Correctness / Parity:** {'PASS' if row['parity_ok'] else 'FAIL'} "
+        f"(`{row.get('correctness_mode', 'byte_exact')}`)",
     ]
+    if row.get("tolerance"):
+        lines.append(f"- **Tolerance:** `{json.dumps(row['tolerance'], sort_keys=True)}`")
+    if row.get("tolerance_evidence"):
+        ev = row["tolerance_evidence"]
+        lines.append(
+            f"- **Observed error:** abs `{ev['abs']:.6g}`, rel `{ev['rel']:.3g}`, ulp `{ev['ulp']}`"
+        )
+    if row.get("build_recipe_changed"):
+        lines.append("- **Build recipe:** changed from the session baseline (confounded; allowed explicitly).")
     if row.get("error"):
         lines.append(f"- **Failure detail:** {row['error']}")
     if row.get("abba"):
@@ -1226,6 +1254,7 @@ def hunt_command(
             "repo": str(detected_repo) if detected_repo else None,
             "git_root": str(git_root) if git_root else None,
             "build_cmd": detected_build,
+            "build_cmd_sha256": _sha256_text(detected_build) if detected_build else None,
             "build_cmd_source": build_source,
             "verify_cmd": verify_cmd,
             "is_git_repo": is_git,
@@ -1360,6 +1389,8 @@ def iterate_session(
     allow_unchanged_binary: bool = False,
     revert_on_reject: bool = False,
     promote: bool = False,
+    tolerance: dict[str, Any] | None = None,
+    allow_build_change: bool = False,
     timeout_seconds: float = 60.0,
 ) -> dict[str, Any]:
     """Build, verify parity, run hardware ABBA, record durable history, and emit Turn-2 brief."""
@@ -1392,6 +1423,8 @@ def iterate_session(
                 allow_unchanged_binary=allow_unchanged_binary,
                 revert_on_reject=revert_on_reject,
                 promote=promote,
+                tolerance=tolerance,
+                allow_build_change=allow_build_change,
                 timeout_seconds=timeout_seconds,
             )
         finally:
@@ -1413,6 +1446,8 @@ def _iterate_session_locked(
     allow_unchanged_binary: bool,
     revert_on_reject: bool,
     promote: bool,
+    tolerance: dict[str, Any] | None,
+    allow_build_change: bool,
     timeout_seconds: float,
 ) -> dict[str, Any]:
     session_path = sdir / "session.json"
@@ -1443,6 +1478,23 @@ def _iterate_session_locked(
         raise ValueError("--verify command must not be empty")
     if allow_different_output and not effective_verify:
         raise ValueError("--allow-different-output requires a --verify command as correctness oracle")
+    tol = normalize_tolerance(tolerance)
+    if tol is not None and allow_different_output:
+        raise ValueError("--tolerance and --allow-different-output are mutually exclusive")
+    correctness_mode = "typed_tolerance" if tol is not None else "byte_exact"
+    effective_build_sha = _sha256_text(effective_build) if effective_build else None
+    reference_build_sha = session.get("build_cmd_sha256")
+    if against == "incumbent" and incumbent_iter > 0:
+        # Compare against the binary this iteration is measured against, not only the
+        # original baseline: an earlier allowed recipe change must not become invisible.
+        reference_build_sha = session.get("incumbent_build_cmd_sha256") or reference_build_sha
+    build_recipe_changed = (
+        None if reference_build_sha is None else (effective_build_sha != reference_build_sha)
+    )
+    if promote and build_recipe_changed and not allow_build_change:
+        raise ValueError(
+            "--promote requires --allow-build-change when the build command differs from the session baseline"
+        )
 
     clean_outputs = [Path(p) for p in session.get("clean_outputs", [])]
     for cp in clean_outputs:
@@ -1465,6 +1517,7 @@ def _iterate_session_locked(
     patch_path = iter_dir / "candidate.patch"
     _write_text_atomic(patch_path, patch_text)
     patch_sha = _sha256(patch_path)
+    tolerance_evidence: dict[str, Any] | None = None
 
     def finish(
         *,
@@ -1492,10 +1545,18 @@ def _iterate_session_locked(
             session["incumbent_iteration"] = iter_num
             session["incumbent_binary"] = str(best_bin)
             session["incumbent_sha256"] = cand_sha or _sha256(best_bin)
+            session["incumbent_build_cmd"] = effective_build
+            session["incumbent_build_cmd_sha256"] = effective_build_sha
+            session["incumbent_correctness_mode"] = correctness_mode
             _write_json_atomic(session_path, session)
             promoted = True
 
         coaching = _diagnose_iteration(abba, verdict)
+        if ok and build_recipe_changed:
+            coaching.append(
+                "Build command differs from the session baseline; the win is confounded by the recipe change "
+                "(allowed via --allow-build-change)."
+            )
         if revert_note and not reverted:
             coaching.append(revert_note)
         if new_untracked and reverted:
@@ -1514,6 +1575,12 @@ def _iterate_session_locked(
             "candidate_sha256": cand_sha,
             "build_ok": build_ok,
             "build_ms": round(build_ms, 1),
+            "build_cmd": effective_build,
+            "build_cmd_sha256": effective_build_sha,
+            "build_recipe_changed": build_recipe_changed,
+            "correctness_mode": correctness_mode,
+            "tolerance": tol,
+            "tolerance_evidence": tolerance_evidence,
             "parity_ok": parity_ok,
             "verdict": verdict,
             "accepted": ok,
@@ -1603,7 +1670,28 @@ def _iterate_session_locked(
                 cand_sha=cand_sha,
             )
 
-    # 2. Correctness & exact parity check BEFORE ABBA timing.
+    # 2. Correctness & parity check BEFORE ABBA timing.
+    base_stdout_bytes: bytes | None = None
+    if tol is not None and not allow_different_output:
+        base_stdout_path = iter_dir / "base_stdout.bin"
+        try:
+            base_sample = exec_with_counters(
+                session["baseline_argv"], label="base_parity", cwd=work_cwd,
+                stdout_path=base_stdout_path, timeout_s=timeout_seconds, clean_outputs=clean_outputs,
+            )
+            if base_sample.timed_out or base_sample.exit_code != session["baseline"]["exit_code"]:
+                return finish(
+                    ok=False, verdict="PARITY_FAILED", build_ok=True, build_ms=build_ms, parity_ok=False,
+                    error=(
+                        "frozen baseline re-run failed under typed tolerance "
+                        f"(exit={base_sample.exit_code}, timed_out={base_sample.timed_out})"
+                    ),
+                    cand_sha=cand_sha,
+                )
+            base_stdout_bytes = _read_stdout_for_tolerance(base_stdout_path)
+        finally:
+            base_stdout_path.unlink(missing_ok=True)
+
     cand_stdout = iter_dir / "cand_stdout.bin"
     try:
         cand_sample = exec_with_counters(
@@ -1620,15 +1708,26 @@ def _iterate_session_locked(
                 cand_sha=cand_sha,
             )
         if not allow_different_output:
-            if _sha256(cand_stdout) != session["baseline"]["stdout_sha256"]:
-                return finish(
-                    ok=False, verdict="PARITY_FAILED", build_ok=True, build_ms=build_ms, parity_ok=False,
-                    error=(
-                        "candidate stdout differs from frozen baseline "
-                        "(supply --verify + --allow-different-output if non-identical encodings are legal)"
-                    ),
-                    cand_sha=cand_sha,
-                )
+            if tol is None:
+                if _sha256(cand_stdout) != session["baseline"]["stdout_sha256"]:
+                    return finish(
+                        ok=False, verdict="PARITY_FAILED", build_ok=True, build_ms=build_ms, parity_ok=False,
+                        error=(
+                            "candidate stdout differs from frozen baseline "
+                            "(supply --verify + --allow-different-output if non-identical encodings are legal)"
+                        ),
+                        cand_sha=cand_sha,
+                    )
+            else:
+                comparison = compare_stdout(
+                    base_stdout_bytes or b"", _read_stdout_for_tolerance(cand_stdout), tol)
+                if not comparison["ok"]:
+                    return finish(
+                        ok=False, verdict="PARITY_FAILED", build_ok=True, build_ms=build_ms, parity_ok=False,
+                        error=f"candidate stdout exceeds typed tolerance: {comparison['detail']}",
+                        cand_sha=cand_sha,
+                    )
+                tolerance_evidence = comparison["observed_error"]
             for out_rec in session.get("output_files", []):
                 p = Path(out_rec["path"])
                 if not p.is_file() or p.is_symlink() or _sha256(p) != out_rec["sha256"]:
@@ -1724,8 +1823,24 @@ def _render_confirm_brief(report: dict[str, Any]) -> str:
         f"- **Verdict:** `{verdict}` (primary=`{prim['passed']}`, held-out=`{report['held_out_passed']}/{len(report['held_out'])}`, tests=`{report['tests_passed']}/{len(report['tests'])}`)",
         "",
         "## 1. Fresh Cumulative Confirmation vs Frozen Baseline",
-        f"- **Parity:** {'PASS' if prim['parity_ok'] else 'FAIL'}",
+        f"- **Parity:** {'PASS' if prim['parity_ok'] else 'FAIL'} "
+        f"(`{report.get('correctness_mode', 'byte_exact')}`)",
     ]
+    if report.get("tolerance"):
+        lines.append(f"- **Tolerance:** `{json.dumps(report['tolerance'], sort_keys=True)}`")
+    if report.get("tolerance_evidence"):
+        ev = report["tolerance_evidence"]
+        lines.append(
+            f"- **Observed error:** abs `{ev['abs']:.6g}`, rel `{ev['rel']:.3g}`, ulp `{ev['ulp']}`"
+        )
+    recipe = report.get("build_recipe") or {}
+    if recipe.get("changed") is not None:
+        lines.append(
+            f"- **Build recipe:** {'CHANGED' if recipe['changed'] else 'unchanged'} "
+            f"(baseline `{(recipe.get('baseline_sha256') or 'unknown')[:12]}`, "
+            f"candidate `{(recipe.get('candidate_sha256') or 'unknown')[:12]}`, "
+            f"allowed=`{recipe.get('change_allowed')}`)"
+        )
     if prim.get("error"):
         lines.append(f"- **Failure detail:** {prim['error']}")
     if prim.get("abba") and prim["abba"].get("ok"):
@@ -1798,6 +1913,8 @@ def confirm_session(
     pin_cpu: int | str | list[int] | None = None,
     timeout_seconds: float = 60.0,
     use_current_binary: bool = False,
+    tolerance: dict[str, Any] | None = None,
+    allow_build_change: bool = False,
 ) -> dict[str, Any]:
     """Independently vet a discovered candidate before shipping: fresh cumulative ABBA,
     held-out parity/non-regression checks, and differential/unit `--test-cmd` gates."""
@@ -1827,6 +1944,8 @@ def confirm_session(
                 pin_cpu=norm_pin,
                 timeout_seconds=timeout_seconds,
                 use_current_binary=use_current_binary,
+                tolerance=tolerance,
+                allow_build_change=allow_build_change,
             )
         finally:
             fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
@@ -1846,6 +1965,8 @@ def _confirm_session_locked(
     pin_cpu: str | None,
     timeout_seconds: float,
     use_current_binary: bool,
+    tolerance: dict[str, Any] | None,
+    allow_build_change: bool,
 ) -> dict[str, Any]:
     session, _ = _load_validated_session(sdir)
     frozen_exe = Path(session["frozen_baseline"])
@@ -1858,6 +1979,10 @@ def _confirm_session_locked(
     effective_verify = verify_cmd if verify_cmd is not None else session.get("verify_cmd")
     if allow_different_output and not effective_verify:
         raise ValueError("--allow-different-output requires --verify as correctness oracle")
+    tol = normalize_tolerance(tolerance)
+    if tol is not None and allow_different_output:
+        raise ValueError("--tolerance and --allow-different-output are mutually exclusive")
+    correctness_mode = "typed_tolerance" if tol is not None else "byte_exact"
 
     incumbent_iter = int(session.get("incumbent_iteration", 0))
     if use_current_binary:
@@ -1884,6 +2009,43 @@ def _confirm_session_locked(
         _assert_not_symlink_path(cp, label="clean_outputs entry")
 
     advisories: list[str] = []
+    base_build_sha = session.get("build_cmd_sha256")
+    if use_current_binary:
+        cand_build_sha = None
+        build_recipe_changed = None
+        advisories.append(
+            "Candidate was taken from the current repo binary (--use-current-binary); its build recipe is unverified."
+        )
+    else:
+        cand_build_sha = session.get("incumbent_build_cmd_sha256")
+        build_recipe_changed = (
+            None if base_build_sha is None else (cand_build_sha != base_build_sha)
+        )
+    if build_recipe_changed:
+        if allow_build_change:
+            advisories.append(
+                "Build command differs from the session baseline (allowed via --allow-build-change); "
+                "the gain is confounded by the recipe change."
+            )
+        else:
+            advisories.append(
+                "Build command differs from the session baseline; candidate cannot be SHIP_READY "
+                "without --allow-build-change."
+            )
+    elif build_recipe_changed is None and not use_current_binary:
+        advisories.append(
+            "Session has no recorded build command; candidate and baseline build recipes were not compared."
+        )
+    if not use_current_binary and build_recipe_changed is not None:
+        advisories.append(
+            "Build-recipe parity compares the effective build command string; flags resolved inside the "
+            "build system (e.g. Makefile defaults) are not independently fingerprinted."
+        )
+    if tol is not None:
+        advisories.append(
+            "Typed tolerance applies to decimal/exponent numbers in stdout only; integers, non-numeric bytes, "
+            "and output-file digests remain byte-exact."
+        )
     if not held_out:
         advisories.append("No --held-out workloads supplied: generalization beyond the tuning input was not checked.")
     if not test_cmds:
@@ -1896,6 +2058,21 @@ def _confirm_session_locked(
     prim_stdout = confirm_dir / "primary_stdout.bin"
     prim_parity_ok = False
     prim_error: str | None = None
+    prim_tolerance_evidence: dict[str, Any] | None = None
+    prim_base_bytes: bytes | None = None
+    if tol is not None and not allow_different_output:
+        prim_base_path = confirm_dir / "primary_base_stdout.bin"
+        try:
+            pbs = exec_with_counters(
+                session["baseline_argv"], label="confirm_primary_base", cwd=work_cwd,
+                stdout_path=prim_base_path, timeout_s=timeout_seconds, clean_outputs=clean_outputs,
+            )
+            if pbs.timed_out or pbs.exit_code != session["baseline"]["exit_code"]:
+                prim_error = "frozen baseline re-run failed under typed tolerance"
+            else:
+                prim_base_bytes = _read_stdout_for_tolerance(prim_base_path)
+        finally:
+            prim_base_path.unlink(missing_ok=True)
     try:
         ps = exec_with_counters(
             prim_cand_argv, label="confirm_primary_parity", cwd=work_cwd,
@@ -1903,11 +2080,24 @@ def _confirm_session_locked(
         )
         if ps.timed_out or ps.exit_code != session["baseline"]["exit_code"]:
             prim_error = f"candidate exited with {ps.exit_code} (timed_out={ps.timed_out}): {ps.error or ''}"
-        elif not allow_different_output and _sha256(prim_stdout) != session["baseline"]["stdout_sha256"]:
-            prim_error = "candidate stdout differs from frozen baseline"
         else:
             out_ok = True
             if not allow_different_output:
+                if tol is None:
+                    if _sha256(prim_stdout) != session["baseline"]["stdout_sha256"]:
+                        prim_error = "candidate stdout differs from frozen baseline"
+                        out_ok = False
+                elif prim_base_bytes is None:
+                    out_ok = False
+                else:
+                    comparison = compare_stdout(
+                        prim_base_bytes, _read_stdout_for_tolerance(prim_stdout), tol)
+                    if not comparison["ok"]:
+                        prim_error = f"candidate stdout exceeds typed tolerance: {comparison['detail']}"
+                        out_ok = False
+                    else:
+                        prim_tolerance_evidence = comparison["observed_error"]
+            if out_ok and not allow_different_output:
                 for out_rec in session.get("output_files", []):
                     p = Path(out_rec["path"])
                     if not p.is_file() or p.is_symlink() or _sha256(p) != out_rec["sha256"]:
@@ -2009,11 +2199,25 @@ def _confirm_session_locked(
                 )
                 if cs.timed_out or cs.exit_code != bs.exit_code:
                     ho_err = f"held-out candidate failed (exit={cs.exit_code}, timed_out={cs.timed_out})"
-                elif not allow_different_output and _sha256(c_out_f) != base_stdout_sha:
-                    ho_err = "held-out candidate stdout differs from frozen baseline"
                 else:
-                    files_ok = True
+                    parity_ok = True
                     if not allow_different_output:
+                        if tol is None:
+                            parity_ok = _sha256(c_out_f) == base_stdout_sha
+                        else:
+                            comparison = compare_stdout(
+                                _read_stdout_for_tolerance(b_out_f),
+                                _read_stdout_for_tolerance(c_out_f), tol)
+                            parity_ok = comparison["ok"]
+                            if not parity_ok:
+                                ho_err = (
+                                    "held-out candidate stdout exceeds typed tolerance: "
+                                    + str(comparison["detail"])
+                                )
+                        if not parity_ok and ho_err is None:
+                            ho_err = "held-out candidate stdout differs from frozen baseline"
+                    files_ok = True
+                    if parity_ok and not allow_different_output:
                         for p, exp_sha in ho_out_hashes.items():
                             if not p.is_file() or p.is_symlink() or _sha256(p) != exp_sha:
                                 ho_err = f"held-out candidate output differs: {p}"
@@ -2106,6 +2310,7 @@ def _confirm_session_locked(
         prim_passed
         and ho_pass_count == len(held_out_results)
         and test_pass_count == len(test_results)
+        and not (build_recipe_changed and not allow_build_change)
     )
     advisories.append("Warm-cache execution measured; cold-disk/first-touch I/O regimes are not established unless explicitly tested.")
 
@@ -2118,6 +2323,17 @@ def _confirm_session_locked(
         "candidate_binary": str(cand_exe),
         "candidate_sha256": cand_sha,
         "candidate_source": cand_source,
+        "correctness_mode": correctness_mode,
+        "tolerance": tol,
+        "tolerance_evidence": prim_tolerance_evidence,
+        "build_recipe": {
+            "baseline_cmd": session.get("build_cmd"),
+            "baseline_sha256": base_build_sha,
+            "candidate_cmd": None if use_current_binary else session.get("incumbent_build_cmd"),
+            "candidate_sha256": cand_build_sha,
+            "changed": build_recipe_changed,
+            "change_allowed": bool(allow_build_change),
+        },
         "primary": primary_summary,
         "held_out": held_out_results,
         "held_out_passed": ho_pass_count,

@@ -11,9 +11,10 @@ constants and metallib linking do not apply; the CPU contract is:
     the build environment;
   - the sealed bundle recompiles its own frozen copy twice and requires the two
     baseline builds to be byte-identical;
-  - a candidate must replace declared source(s) (by basename or explicit
-    ``sealed_rel=candidate_path`` mapping) under the exact same recipe, stay
-    inside the sealed dependency closure, and define the declared entrypoint.
+  - a candidate must replace a declared source or sealed header (by basename or
+    explicit ``sealed_rel=candidate_path`` mapping) under the exact same recipe,
+    stay inside the sealed dependency closure, and define the declared
+    entrypoint.
 
 A sealed document hashes its own canonical JSON, so accidental drift and partial
 edits are detected. Public SHA-256 seals are tamper-evident integrity checks, not
@@ -1079,14 +1080,21 @@ def verify_compilation(path: str | Path, *, timeout: float = 60.0) -> dict[str, 
     return manifest
 
 
-def _match_sources(manifest: dict[str, Any], candidates: list[str | Path], root: Path) -> dict[str, Path]:
-    """Map candidate specs to sealed source keys.
+def _sealed_headers(manifest: dict[str, Any]) -> set[str]:
+    """Files in the sealed closure that are neither translation units nor link inputs."""
+    link_names = set(manifest.get("link_inputs") or [])
+    return set(manifest["files"]) - set(manifest["sources"]) - link_names
+
+
+def _match_sources(manifest: dict[str, Any], candidates: list[str | Path], root: Path,
+                   *, targets: set[str] | None = None) -> dict[str, Path]:
+    """Map candidate specs to sealed file keys (sources, or sources plus headers).
 
     Accepts either an explicit ``sealed_rel=candidate_path`` pair (supporting
     out-of-tree differently-named files and duplicate basenames across dirs) or
     a plain path matched by source-root-relative path or unique basename.
     """
-    sealed = list(manifest["sources"])
+    sealed = sorted(targets) if targets is not None else list(manifest["sources"])
     by_name: dict[str, list[str]] = {}
     for name in sealed:
         by_name.setdefault(Path(name).name, []).append(name)
@@ -1105,7 +1113,7 @@ def _match_sources(manifest: dict[str, Any], candidates: list[str | Path], root:
                     explicit_target = matches[0]
                     raw = Path(right)
                 else:
-                    raise ValueError("explicit replacement target does not uniquely match a sealed source: " + left
+                    raise ValueError("explicit replacement target does not uniquely match a sealed file: " + left
                                      + " (sealed: " + ", ".join(sealed) + ")")
         else:
             raw = Path(item)
@@ -1133,11 +1141,11 @@ def _match_sources(manifest: dict[str, Any], candidates: list[str | Path], root:
                     )
                 name = matches[0] if len(matches) == 1 else ""
         if name not in sealed:
-            raise ValueError("candidate does not replace a sealed source: " + str(item)
+            raise ValueError("candidate does not replace a sealed source or header: " + str(item)
                              + " (sealed: " + ", ".join(sealed)
                              + "; use 'sealed_rel=path' for differently named files)")
         if name in replacements:
-            raise ValueError("duplicate candidate for sealed source: " + name)
+            raise ValueError("duplicate candidate for sealed file: " + name)
         replacements[name] = path
     if not replacements:
         raise ValueError("no candidate sources supplied")
@@ -1161,7 +1169,7 @@ def verify_source_matches_sealed(manifest: dict[str, Any], sources: list[str | P
 
 def prepare_candidate(provenance_path: str | Path, candidates: list[str | Path],
                       output: str | Path, *, timeout: float = 120.0) -> dict[str, Any]:
-    """Rebuild the sealed baseline, then substitute declared sources and rebuild."""
+    """Rebuild the sealed baseline, then substitute declared sources or headers and rebuild."""
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("timeout must be finite and positive")
     raw_prov = Path(provenance_path)
@@ -1178,7 +1186,11 @@ def prepare_candidate(provenance_path: str | Path, candidates: list[str | Path],
         raise ValueError("candidate output must not modify the sealed provenance tree")
     if output.exists():
         raise ValueError("candidate output already exists: " + str(output))
-    replacements = _match_sources(manifest, candidates, source_root)
+    header_names = _sealed_headers(manifest)
+    replacements = _match_sources(
+        manifest, candidates, source_root,
+        targets=set(manifest["sources"]) | header_names,
+    )
     candidate_records = {name: _fingerprint(path) for name, path in replacements.items()}
 
     with _cleanup_on_failure(output):
@@ -1219,8 +1231,11 @@ def _prepare_candidate_into(
             raise ValueError("candidate source changed while freezing: " + name)
         files[name] = replacement
         if replacement["sha256"] != manifest["files"][name]["sha256"]:
-            changed.append({"source": name, "baseline_sha256": manifest["files"][name]["sha256"],
-                            "candidate_sha256": replacement["sha256"]})
+            record = {"source": name, "baseline_sha256": manifest["files"][name]["sha256"],
+                      "candidate_sha256": replacement["sha256"]}
+            if name not in manifest["sources"]:
+                record["kind"] = "header"
+            changed.append(record)
     if not changed:
         raise ValueError("candidate sources are identical to the sealed baseline")
 
@@ -1308,13 +1323,19 @@ def verify_candidate(path: str | Path, *, timeout: float = 60.0) -> dict[str, An
 
     if not isinstance(proof["changed_sources"], list) or not proof["changed_sources"]:
         raise ValueError("candidate proof records no changed source")
+    header_names = _sealed_headers(sealed)
     changed_names: set[str] = set()
     for row in proof["changed_sources"]:
-        if not isinstance(row, dict) or set(row) != {"source", "baseline_sha256", "candidate_sha256"}:
+        if not isinstance(row, dict) or not {"source", "baseline_sha256", "candidate_sha256"} <= set(row) \
+                or set(row) - {"source", "baseline_sha256", "candidate_sha256", "kind"}:
             raise ValueError("invalid changed-source record")
         src_name = row["source"]
-        if src_name not in sealed["sources"] or src_name in changed_names:
-            raise ValueError("changed_sources must list unique declared sealed sources: " + repr(src_name))
+        kind = row.get("kind", "source")
+        if kind not in ("source", "header"):
+            raise ValueError("invalid changed-file kind: " + repr(kind))
+        allowed = sealed["sources"] if kind == "source" else header_names
+        if src_name not in allowed or src_name in changed_names:
+            raise ValueError("changed_sources must list unique declared sealed files: " + repr(src_name))
         changed_names.add(src_name)
         if row["baseline_sha256"] != sealed["files"][src_name]["sha256"]:
             raise ValueError("changed_sources baseline_sha256 diverges from sealed source: " + src_name)

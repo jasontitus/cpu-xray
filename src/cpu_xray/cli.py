@@ -12,6 +12,7 @@ from typing import Any
 
 from . import __version__
 from .autopilot import confirm_session, hunt_command, iterate_session, session_status
+from .pr_dossier import export_pr_dossier
 from .autotuner import (
     build_llm_optimization_prompt,
     evaluate_and_sweep_llm_response,
@@ -785,6 +786,20 @@ def cmd_hunt(args: argparse.Namespace) -> int:
     return 0
 
 
+def _load_json_option(raw: str | None, flag: str) -> object:
+    if raw is None:
+        return None
+    text = raw.strip()
+    if not text:
+        raise ValueError(f"{flag} must not be empty")
+    if text.startswith("{"):
+        return json.loads(text)
+    path = Path(text)
+    if path.is_file() and not path.is_symlink():
+        return json.loads(path.read_text(encoding="utf-8"))
+    raise ValueError(f"{flag} must be a JSON object or an existing regular file")
+
+
 def cmd_iterate(args: argparse.Namespace) -> int:
     res = iterate_session(
         args.session,
@@ -800,6 +815,8 @@ def cmd_iterate(args: argparse.Namespace) -> int:
         allow_unchanged_binary=args.allow_unchanged_binary,
         revert_on_reject=args.revert_on_reject,
         promote=args.promote,
+        tolerance=_load_json_option(args.tolerance, "--tolerance"),
+        allow_build_change=args.allow_build_change,
         timeout_seconds=args.timeout_seconds,
     )
     if args.json:
@@ -816,6 +833,8 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 
 def cmd_confirm(args: argparse.Namespace) -> int:
+    if args.target_relpath is not None and args.export_pr is None:
+        raise ValueError("--target-relpath requires --export-pr")
     res = confirm_session(
         args.session,
         held_out=args.held_out,
@@ -829,12 +848,29 @@ def cmd_confirm(args: argparse.Namespace) -> int:
         pin_cpu=args.pin_cpu,
         timeout_seconds=args.timeout_seconds,
         use_current_binary=args.use_current_binary,
+        tolerance=_load_json_option(args.tolerance, "--tolerance"),
+        allow_build_change=args.allow_build_change,
     )
+    if args.export_pr is not None:
+        res["pr_dossier"] = export_pr_dossier(
+            args.session, args.export_pr, target_relpath=args.target_relpath)
     if args.json:
         print(json.dumps(res, indent=2))
     else:
         print(Path(res["brief_path"]).read_text(encoding="utf-8"))
+        if args.export_pr is not None:
+            print(f"PR dossier: {res['pr_dossier']['summary_path']}", file=sys.stderr)
     return 0 if res.get("ship_ready") else 1
+
+
+def cmd_report(args: argparse.Namespace) -> int:
+    res = export_pr_dossier(args.session, args.export_pr, target_relpath=args.target_relpath)
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(Path(res["summary_path"]).read_text(encoding="utf-8"))
+        print(f"PR dossier: {res['output_dir']}", file=sys.stderr)
+    return 0
 
 def _add_c_build_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--compile-commands", default=None, help="C/C++ compilation database file or directory; ambiguous entries are rejected")
@@ -1200,6 +1236,8 @@ def build_parser() -> argparse.ArgumentParser:
     piter.add_argument("--allow-unchanged-binary", action="store_true", help="Allow iterating even if rebuilt binary SHA-256 equals frozen baseline (e.g. A/A check)")
     piter.add_argument("--revert-on-reject", action="store_true", help="Restore tracked git files back to last clean/promoted state if rejected (requires git-clean start)")
     piter.add_argument("--promote", action="store_true", help="Record accepted iteration as the new best milestone + promoted.patch")
+    piter.add_argument("--tolerance", default=None, help="Opt-in numeric stdout tolerance JSON or file: {\"stdout\": {\"atol\": 0, \"rtol\": 1e-5, \"max_ulp\": 1}}")
+    piter.add_argument("--allow-build-change", action="store_true", help="Allow --promote when the build command differs from the session baseline (records the confound)")
     piter.add_argument("--timeout-seconds", type=_positive_float, default=60.0, help="Per-run timeout in seconds")
     piter.add_argument("--json", action="store_true", help="Print iteration JSON instead of Turn-2 markdown brief")
     piter.set_defaults(func=cmd_iterate)
@@ -1224,8 +1262,22 @@ def build_parser() -> argparse.ArgumentParser:
     pconf.add_argument("--pin-cpu", default=None, help="Linux CPU affinity list")
     pconf.add_argument("--timeout-seconds", type=_positive_float, default=60.0, help="Per-run timeout in seconds")
     pconf.add_argument("--use-current-binary", action="store_true", help="Vet the current repo binary instead of best/ promoted binary")
+    pconf.add_argument("--tolerance", default=None, help="Opt-in numeric stdout tolerance JSON or file: {\"stdout\": {\"atol\": 0, \"rtol\": 1e-5, \"max_ulp\": 1}}")
+    pconf.add_argument("--allow-build-change", action="store_true", help="Allow a candidate whose build command differs from the session baseline (records the confound)")
+    pconf.add_argument("--export-pr", default=None, help="Export a read-only PR patch + Markdown dossier to this new directory")
+    pconf.add_argument("--target-relpath", default=None, help="Target file path recorded in the dossier (must be relative)")
     pconf.add_argument("--json", action="store_true", help="Print full confirm_report.json instead of markdown brief")
     pconf.set_defaults(func=cmd_confirm)
+
+    prep = sub.add_parser(
+        "report",
+        help="Export a read-only PR patch + Markdown dossier from an existing hunt/confirm session",
+    )
+    prep.add_argument("session", help="Session directory created by `cpu-xray hunt`")
+    prep.add_argument("--export-pr", required=True, help="New directory to receive candidate.patch and PR_SUMMARY.md")
+    prep.add_argument("--target-relpath", default=None, help="Target file path recorded in the dossier (must be relative)")
+    prep.add_argument("--json", action="store_true", help="Print export JSON instead of the Markdown summary")
+    prep.set_defaults(func=cmd_report)
     return p
 
 

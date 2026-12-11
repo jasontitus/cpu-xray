@@ -111,6 +111,55 @@ class CompilationProvenanceTests(unittest.TestCase):
         checked = compilation.verify_candidate(cand_dir / "candidate.json")
         self.assertEqual(checked["candidate_sha256"], proof["candidate_sha256"])
 
+    def test_candidate_may_replace_sealed_header(self):
+        header = self.src / "inc" / "kernel.h"
+        header.write_text(
+            "#ifndef KERNEL_H\n#define KERNEL_H\n"
+            "#include <stddef.h>\n#include <stdint.h>\n"
+            "static inline uint8_t mix(uint8_t v) { return (uint8_t)(v ^ 0x5Au); }\n"
+            "long long transform_buf(const uint8_t *inp, size_t n, uint8_t *out, size_t cap);\n"
+            "#endif\n",
+            encoding="utf-8",
+        )
+        (self.src / "kernel.c").write_text(
+            "#include \"kernel.h\"\n"
+            "long long transform_buf(const uint8_t *inp, size_t n, uint8_t *out, size_t cap) {\n"
+            "    if (cap < n) return -1;\n"
+            "    for (size_t i = 0; i < n; i++) out[i] = mix(inp[i]);\n"
+            "    return (long long)n;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        recipe = self.write_recipe(headers=["inc/kernel.h"])
+        sealed_dir = self.root / "sealed_hdr"
+        manifest = compilation.seal_compilation(recipe, sealed_dir)
+        self.assertIn("inc/kernel.h", manifest["files"])
+        self.assertNotIn("inc/kernel.h", manifest["sources"])
+
+        cand_header = self.root / "cand_work" / "kernel.h"
+        cand_header.parent.mkdir()
+        cand_header.write_text(
+            header.read_text(encoding="utf-8").replace("v ^ 0x5Au", "v ^ 0x33u"),
+            encoding="utf-8",
+        )
+        proof = compilation.prepare_candidate(
+            sealed_dir / "provenance.json", [cand_header], self.root / "cand_hdr_proof")
+        self.assertEqual(len(proof["changed_sources"]), 1)
+        self.assertEqual(proof["changed_sources"][0]["kind"], "header")
+        self.assertEqual(proof["changed_sources"][0]["source"], "inc/kernel.h")
+        checked = compilation.verify_candidate(self.root / "cand_hdr_proof" / "candidate.json")
+        self.assertNotEqual(checked["candidate_sha256"], manifest["baseline_sha256"])
+
+    def test_candidate_header_outside_closure_rejected(self):
+        extra = self.src / "inc" / "other.h"
+        extra.write_text("#define OTHER 1\n", encoding="utf-8")
+        recipe = self.write_recipe()
+        sealed_dir = self.root / "sealed_extra"
+        compilation.seal_compilation(recipe, sealed_dir)
+        with self.assertRaisesRegex(ValueError, "sealed source or header"):
+            compilation.prepare_candidate(
+                sealed_dir / "provenance.json", [extra], self.root / "cand_extra_proof")
+
     def test_seal_and_candidate_executable_mode_deterministic_with_debug_info(self):
         (self.src / "main.c").write_text(EXE_MAIN, encoding="utf-8")
         recipe = self.write_recipe(mode="executable", sources=["kernel.c", "main.c"])

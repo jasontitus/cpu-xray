@@ -35,7 +35,9 @@ When the user gives you a single CLI workload command (for example `zstd -19 x.t
      --hypothesis "<one-line falsifiable hypothesis>" \
      --rounds 5 --revert-on-reject --promote
    ```
-   - Rebuilds via `/bin/sh -c` in the repo, rejects silent/stale no-op rebuilds, verifies exact exit + stdout + output-file SHA-256 parity (+ optional `--verify`, which receives `CPU_XRAY_CANDIDATE_STDOUT`) BEFORE timing, runs **A/A-controlled** palindromic hardware ABBA against the **current promoted incumbent** (so regressions over an earlier win can never be promoted!), requires `accepts_optimization` + 95% paired bootstrap `uncertainty_supports_gain` (pass `--no-control` only for fast unverified screening; screening cannot `--promote`), logs durable `history.json` + `turn2_brief.md`, and exits `0` only on confirmed hardware acceptance.
+   - Rebuilds via `/bin/sh -c` in the repo, rejects silent/stale no-op rebuilds, verifies exit + stdout + output-file SHA-256 parity (+ optional `--verify`, which receives `CPU_XRAY_CANDIDATE_STDOUT`) BEFORE timing, runs **A/A-controlled** palindromic hardware ABBA against the **current promoted incumbent** (so regressions over an earlier win can never be promoted!), requires `accepts_optimization` + 95% paired bootstrap `uncertainty_supports_gain` (pass `--no-control` only for fast unverified screening; screening cannot `--promote`), logs durable `history.json` + `turn2_brief.md`, and exits `0` only on confirmed hardware acceptance.
+   - **Float parity:** byte-exact stdout is the default. When a legitimate reduction-order change moves printed distances by a ULP, pass `--tolerance '{"stdout":{"rtol":1e-5,"max_ulp":1}}'`. Only decimal/exponent literals are tolerant; integers (rowids/counts) and all other bytes stay exact, and the row records `correctness_mode=typed_tolerance` plus the observed error. Never combine it with `--allow-different-output`.
+   - **Build-recipe parity:** `--promote` is refused when the effective `--build` command differs from the recipe that produced the compared binary; acknowledge intentionally with `--allow-build-change` (recorded as a confound in history and briefs).
    - `--revert-on-reject` restores tracked git edits back to the last clean/promoted checkpoint on failure (refuses if tracked files were dirty at `hunt` or if git `HEAD` moved).
    - If a valid algorithmic change legally alters output bytes (e.g. different valid compressed bitstream), pass `--verify "<roundtrip check>" --allow-different-output`; never waive exact output parity without a strong semantic `--verify` oracle.
    - Inspect progress anytime with `./scripts/cpu-xray status <session_dir>`.
@@ -58,7 +60,9 @@ When the user gives you a single CLI workload command (for example `zstd -19 x.t
           --test-cmd "<adversarial differential edge-case script using $CPU_XRAY_BASELINE_BIN and $CPU_XRAY_CANDIDATE_BIN>" \
           --rounds 5 --wait-quiet-seconds 30
         ```
-        `confirm` independently re-verifies cumulative speedup vs original frozen `baseline/<exe>` (with 95% CI, RSS, and energy), verifies exact parity + `>= 0.98x` non-regression on every `--held-out` workload, runs every `--test-cmd`, writes `<session>/confirm/confirm_brief.md`, and exits `0` only on `SHIP_READY`.
+        `confirm` independently re-verifies cumulative speedup vs original frozen `baseline/<exe>` (with 95% CI, RSS, and energy), verifies parity (byte-exact or the same `--tolerance`) + `>= 0.98x` non-regression on every `--held-out` workload, runs every `--test-cmd`, blocks `SHIP_READY` when the promoted build command drifted unless re-acknowledged with `--allow-build-change`, writes `<session>/confirm/confirm_brief.md`, and exits `0` only on `SHIP_READY`.
+
+        For an upstream PR, export the evidence instead of retyping it: `./scripts/cpu-xray report <session_dir> --export-pr /tmp/pr-dossier` (or `confirm ... --export-pr`) writes `candidate.patch` (scoped to iteration history) and `PR_SUMMARY.md` (verdict, ABBA/held-out/test tables, correctness mode, recipe status, limitations) with absolute paths sanitized; it refuses an existing, symlinked, or session-overlapping directory and flags stale confirmations.
 
 For library-only C/C++ APIs without a CLI binary, multi-corpus screening matrices, or deep instruction-level analysis, use the full 6-step workflow below.
 ---
@@ -124,6 +128,7 @@ For Zig, retain optimized project-toolchain binaries with full DWARF and matchin
   # Seal a C/C++ compilation recipe (`mode: "objects"` for driver-linked replay; supports `sealed_rel=path` mapping):
   ./scripts/cpu-xray seal-compilation recipe.json --output results/sealed_comp
   ./scripts/cpu-xray verify-compilation results/sealed_comp/provenance.json
+  # Candidate may replace a declared TU or a sealed header (`kind: header` in the proof):
   ./scripts/cpu-xray prepare-candidate results/sealed_comp/provenance.json lz4hc.c=/tmp/cand_lz4hc.c --output results/cand_proof
   ./scripts/cpu-xray verify-candidate results/cand_proof/candidate.json
   ./scripts/cpu-xray c-harness ../lz4/lib/lz4.c ../lz4/lib/lz4hc.c --sequence results/lz4_seq \
