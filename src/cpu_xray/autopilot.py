@@ -32,6 +32,7 @@ import shlex
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 from typing import Any
@@ -63,12 +64,13 @@ from .profiler import (
     safe_unlink_regular,
     uncertainty_supports_gain,
 )
+from .file_access import check_file_access, describe_findings
 from .tolerance import compare_stdout, normalize_tolerance
 
-SESSION_VERSION = 2
+SESSION_VERSION = 3
 # Version 1 sessions predate stdin, batching and evidence tiers; they load with
 # stdin=None, batch=1 and hardware-only acceptance.
-SUPPORTED_SESSION_VERSIONS = (1, 2)
+SUPPORTED_SESSION_VERSIONS = (1, 2, 3)
 EVIDENCE_TIERS = ("hardware", "cpu-time")
 SHORT_WORKLOAD_MS = 80.0
 BATCH_TARGET_MS = 300.0
@@ -1158,6 +1160,20 @@ def _render_turn2_brief(session: dict[str, Any], row: dict[str, Any], history: l
         )
     if row.get("build_recipe_changed"):
         lines.append("- **Build recipe:** changed from the session baseline (confounded; allowed explicitly).")
+    cases = row.get("cases")
+    if cases:
+        lines.append(f"- **Recorded cases:** {cases['checked']}/{cases['total']} passed parity "
+                     f"({cases['mode']}); checked, not timed. `confirm` times some of them.")
+    access = row.get("file_access")
+    if access:
+        if access.get("available"):
+            lines.append("- **File access:** " + ("candidate touches only files the baseline touches "
+                                                  "(no disk cache; writes outside traced calls not covered)"
+                                                  if not access.get("findings") else
+                                                  f"{len(access['findings'])} path(s) only the candidate touches"))
+        else:
+            lines.append(f"- **File access check unavailable:** {access.get('reason')}. A candidate that caches "
+                         "results on disk would run warm in timed runs.")
     if row.get("error"):
         lines.append(f"- **Failure detail:** {row['error']}")
     if row.get("abba"):
@@ -1374,6 +1390,163 @@ def _cachegrind_hotspots(
     return entries, warnings
 
 
+def _run_case(argv: list[str], *, cwd: Path, stdin_path: str | None, timeout_s: float, outputs: list[Path],
+              stdout_path: Path, exe_paths: tuple[str, ...]) -> dict[str, Any]:
+    """Run one recorded case (no counters): exit code, stdout/stderr hashes and created output files."""
+    _clean_files(outputs)
+    stdin_handle = open(stdin_path, "rb") if stdin_path is not None else None  # noqa: SIM115
+    started = time.monotonic()
+    try:
+        with stdout_path.open("wb") as out:
+            proc = subprocess.run(argv, cwd=str(cwd), stdin=stdin_handle or subprocess.DEVNULL, stdout=out,
+                                  stderr=subprocess.PIPE, timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        return {"error": f"timed out after {timeout_s:g}s"}
+    except OSError as exc:
+        return {"error": f"failed to start: {exc}"}
+    finally:
+        if stdin_handle is not None:
+            stdin_handle.close()
+    if proc.returncode < 0:
+        return {"error": f"killed by signal {-proc.returncode}"}
+    stderr = proc.stderr
+    # Error messages name argv[0], which differs between the frozen baseline and the candidate.
+    for exe in exe_paths:
+        stderr = stderr.replace(exe.encode(), b"<exe>")
+    files = {}
+    for path in outputs:
+        if path.is_file() and not path.is_symlink():
+            files[str(path)] = _sha256(path)
+    return {
+        "exit_code": proc.returncode,
+        "wall_ms": round((time.monotonic() - started) * 1000.0, 1),
+        "stdout_sha256": _sha256(stdout_path),
+        "stderr_sha256": hashlib.sha256(stderr).hexdigest(),
+        "output_files": files,
+    }
+
+
+def _record_cases(raw_cases: list[str], *, primary_args: list[str], frozen_exe: Path, work_cwd: Path,
+                  stdin_path: str | None, timeout_s: float, primary_outputs: list[Path],
+                  scratch: Path) -> list[dict[str, Any]]:
+    """Run each `--case` twice on the frozen baseline and record what parity checks need."""
+    records: list[dict[str, Any]] = []
+    seen = {tuple(primary_args)}
+    for raw in raw_cases:
+        args = shlex.split(raw)
+        if tuple(args) in seen:
+            continue
+        seen.add(tuple(args))
+        index = len(records) + 1
+        argv = [str(frozen_exe), *args]
+        candidates, _, flagged = _candidate_output_paths(argv, work_cwd, None)
+        collisions = sorted(str(p) for p in candidates if p in set(primary_outputs))
+        if collisions:
+            raise ValueError(f"--case #{index} ({raw}) writes the primary command's output {collisions[0]}; "
+                             "give it a different output path")
+        _clean_files(primary_outputs)
+        before = _snapshot_paths(candidates)
+        for path in flagged:
+            if before[path][0]:
+                raise ValueError(f"--case #{index} ({raw}): output path already exists: {path}")
+        created = [p for p in candidates if not before[p][0]]
+        runs = []
+        for attempt in range(2):
+            run = _run_case(argv, cwd=work_cwd, stdin_path=stdin_path, timeout_s=timeout_s, outputs=created,
+                            stdout_path=scratch / f"case_{index}_{attempt}.out", exe_paths=(str(frozen_exe),))
+            if "error" in run:
+                _clean_files(created)
+                raise ValueError(f"--case #{index} ({raw}) {run['error']} on the baseline")
+            after = _snapshot_paths(candidates)
+            for path in candidates:
+                existed, size0, mtime0, inode0, _ = before[path]
+                if existed and (not after[path][0] or (size0, mtime0, inode0) != after[path][1:4]):
+                    raise ValueError(f"--case #{index} ({raw}) deleted or modified pre-existing file {path}")
+            runs.append(run)
+        _clean_files(created)
+        for attempt in range(2):
+            (scratch / f"case_{index}_{attempt}.out").unlink(missing_ok=True)
+        first, second = runs
+        if first["exit_code"] != second["exit_code"]:
+            raise ValueError(f"--case #{index} ({raw}) exits {first['exit_code']} then {second['exit_code']} "
+                             "on the baseline: it is not deterministic")
+        if first["stdout_sha256"] != second["stdout_sha256"] or first["output_files"] != second["output_files"]:
+            raise ValueError(f"--case #{index} ({raw}) produces different output on two baseline runs "
+                             "(times, PIDs, addresses?): make it deterministic or drop it")
+        records.append({
+            "raw": raw, "args": args, "exit_code": first["exit_code"],
+            "wall_ms": min(first["wall_ms"], second["wall_ms"]),
+            "stdout_sha256": first["stdout_sha256"],
+            "stderr_sha256": first["stderr_sha256"] if first["exit_code"] != 0 else None,
+            "stderr_stable": first["stderr_sha256"] == second["stderr_sha256"],
+            "output_files": [{"path": p, "sha256": h} for p, h in sorted(first["output_files"].items())],
+            "created_outputs": [str(p) for p in created],
+        })
+    return records
+
+
+def _check_cases(session: dict[str, Any], *, cand_exe: str, work_cwd: Path, stdin_path: str | None,
+                 timeout_s: float, scratch: Path, tol: dict[str, Any] | None, allow_different_output: bool,
+                 verify_cmd: str | None, verify_cases: bool) -> tuple[str | None, dict[str, Any]]:
+    """Parity-check every recorded case on the candidate. Returns (error or None, summary)."""
+    cases = session.get("cases") or []
+    if allow_different_output:
+        mode = "exit code and --verify" if verify_cases and verify_cmd else "exit code only"
+    else:
+        mode = "typed tolerance" if tol is not None else "byte-exact"
+    summary = {"checked": 0, "total": len(cases), "mode": mode, "timed": False}
+    primary_outputs = [Path(p) for p in session.get("clean_outputs") or []]
+    frozen = session["frozen_baseline"]
+    for index, case in enumerate(cases, start=1):
+        label = f"case #{index} ({case['raw']})"
+        outputs = [Path(p) for p in case.get("created_outputs") or []]
+        _clean_files(primary_outputs)
+        out = scratch / f"case_{index}_cand.out"
+        try:
+            run = _run_case([cand_exe, *case["args"]], cwd=work_cwd, stdin_path=stdin_path, timeout_s=timeout_s,
+                            outputs=outputs, stdout_path=out, exe_paths=(cand_exe, frozen))
+            if "error" in run:
+                return f"{label}: candidate {run['error']}", summary
+            if run["exit_code"] != case["exit_code"]:
+                return f"{label}: candidate exits {run['exit_code']}, baseline exits {case['exit_code']}", summary
+            if not allow_different_output:
+                if tol is None:
+                    if run["stdout_sha256"] != case["stdout_sha256"]:
+                        return f"{label}: candidate stdout differs from the frozen baseline", summary
+                    expected = {r["path"]: r["sha256"] for r in case.get("output_files") or []}
+                    if run["output_files"] != expected:
+                        return f"{label}: candidate output files differ from the frozen baseline", summary
+                else:
+                    base_out = scratch / f"case_{index}_base.out"
+                    try:
+                        base = _run_case([frozen, *case["args"]], cwd=work_cwd, stdin_path=stdin_path,
+                                         timeout_s=timeout_s, outputs=outputs, stdout_path=base_out,
+                                         exe_paths=(frozen,))
+                        if "error" in base:
+                            return f"{label}: frozen baseline {base['error']}", summary
+                        comparison = compare_stdout(_read_stdout_for_tolerance(base_out),
+                                                    _read_stdout_for_tolerance(out), tol)
+                    finally:
+                        base_out.unlink(missing_ok=True)
+                    if not comparison["ok"]:
+                        return f"{label}: candidate stdout exceeds typed tolerance: {comparison['detail']}", summary
+                if case.get("stderr_sha256") and case.get("stderr_stable") \
+                        and run["stderr_sha256"] != case["stderr_sha256"]:
+                    return f"{label}: candidate error output (stderr) differs from the frozen baseline", summary
+            elif verify_cases and verify_cmd:
+                proc = _run_shell_cmd(verify_cmd, timeout_s, cwd=work_cwd, extra_env={
+                    "CPU_XRAY_CANDIDATE_STDOUT": str(out), "CPU_XRAY_CASE_INDEX": str(index),
+                    "CPU_XRAY_CASE_ARGS": case["raw"]})
+                if proc.returncode != 0:
+                    detail = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()[-400:]
+                    return f"{label}: --verify failed (exit={proc.returncode}): {detail}", summary
+        finally:
+            out.unlink(missing_ok=True)
+            _clean_files(outputs)
+        summary["checked"] += 1
+    return None, summary
+
+
 def hunt_command(
     argv: list[str],
     *,
@@ -1392,8 +1565,13 @@ def hunt_command(
     timeout_seconds: float = 60.0,
     stdin_path: str | Path | None = None,
     batch: int | None = None,
+    cases: list[str] | None = None,
 ) -> dict[str, Any]:
     """Initialize a closed-loop optimization session from a single workload command.
+
+    `cases` are extra argument strings for the same executable (`--case`). Each
+    runs twice on the frozen baseline; its exit code and outputs are recorded,
+    `iterate` checks them for parity (not timed) and `confirm` times some.
 
     `stdin_path` is copied read-only into the session and fed to every run.
     `batch` is the number of runs per timed sample; by default it is chosen so a
@@ -1541,6 +1719,9 @@ def hunt_command(
                 detail = (v_proc.stderr or v_proc.stdout).strip()[-400:]
                 raise ValueError(f"baseline --verify command failed (exit={v_proc.returncode}): {detail}")
         stdout_file.unlink(missing_ok=True)
+        case_records = _record_cases(
+            list(cases or []), primary_args=list(argv[1:]), frozen_exe=frozen_exe, work_cwd=work_cwd,
+            stdin_path=frozen_stdin, timeout_s=timeout_seconds, primary_outputs=clean_outputs, scratch=base_dir)
 
         # 3. Profile live hotspots on the frozen baseline.
         if frozen_stdin is not None and platform.system() != "Linux":
@@ -1726,6 +1907,7 @@ def hunt_command(
             "hotspots": hotspot_rows,
             "target": target,
             "best_iteration": None,
+            "cases": case_records,
         }
         brief = _render_turn1_brief(session)
         _write_text_atomic(session_dir / "turn1_brief.md", brief)
@@ -1756,6 +1938,7 @@ def _load_validated_session(sdir: Path) -> tuple[dict[str, Any], list[dict[str, 
         raise ValueError(f"unsupported or corrupt hunt session version in {session_path}")
     session.setdefault("stdin", None)
     session.setdefault("batch", 1)
+    session.setdefault("cases", [])
     session.setdefault("hunt_saw_pmu", (session.get("baseline") or {}).get("pmu_ok") is True)
     if type(session["batch"]) is not int or session["batch"] < 1:
         raise ValueError(f"session.json batch must be a positive integer: {session_path}")
@@ -1844,6 +2027,9 @@ def iterate_session(
     evidence: str = "hardware",
     max_rounds: int | None = None,
     simulate: str = "auto",
+    verify_cases: bool = False,
+    file_access_check: bool = True,
+    allow_file_access: list[str] | None = None,
 ) -> dict[str, Any]:
     """Build, verify parity, run hardware ABBA, record durable history, and emit Turn-2 brief.
 
@@ -1892,6 +2078,9 @@ def iterate_session(
                 evidence=evidence,
                 max_rounds=max_rounds,
                 simulate=simulate,
+                verify_cases=verify_cases,
+                file_access_check=file_access_check,
+                allow_file_access=allow_file_access,
             )
         finally:
             fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
@@ -1918,6 +2107,9 @@ def _iterate_session_locked(
     evidence: str = "hardware",
     max_rounds: int | None = None,
     simulate: str = "auto",
+    verify_cases: bool = False,
+    file_access_check: bool = True,
+    allow_file_access: list[str] | None = None,
 ) -> dict[str, Any]:
     session_path = sdir / "session.json"
     history_path = sdir / "history.json"
@@ -1989,6 +2181,8 @@ def _iterate_session_locked(
     _write_text_atomic(patch_path, patch_text)
     patch_sha = _sha256(patch_path)
     tolerance_evidence: dict[str, Any] | None = None
+    case_summary: dict[str, Any] | None = None
+    file_access_result: dict[str, Any] | None = None
 
     def finish(
         *,
@@ -2100,6 +2294,8 @@ def _iterate_session_locked(
             "abba": abba.to_dict() if abba else None,
             "simulation": simulation,
             "resource_checks": resource_checks,
+            "cases": case_summary,
+            "file_access": file_access_result,
             "iter_dir": str(iter_dir),
         }
         history_entry = {k: v for k, v in row.items() if k != "abba"}
@@ -2266,6 +2462,32 @@ def _iterate_session_locked(
     finally:
         cand_stdout.unlink(missing_ok=True)
 
+    # 2b. Recorded cases: parity only (not timed).
+    if session.get("cases"):
+        case_error, case_summary = _check_cases(
+            session, cand_exe=session["candidate_argv"][0], work_cwd=work_cwd, stdin_path=stdin_path,
+            timeout_s=timeout_seconds, scratch=iter_dir, tol=tol, allow_different_output=allow_different_output,
+            verify_cmd=effective_verify, verify_cases=verify_cases)
+        _clean_files(clean_outputs)
+        if case_error:
+            return finish(ok=False, verdict="PARITY_FAILED", build_ok=True, build_ms=build_ms, parity_ok=False,
+                          error=case_error, cand_sha=cand_sha)
+
+    # 2c. Warm-cache guard: the candidate must not touch files the baseline does not.
+    if file_access_check:
+        file_access_result = check_file_access(
+            compare_argv, session["candidate_argv"], cwd=work_cwd, stdin_path=stdin_path,
+            timeout_s=timeout_seconds * 5, clean=lambda: _clean_files(clean_outputs), allow=allow_file_access)
+        if file_access_result["findings"]:
+            return finish(
+                ok=False, verdict="UNTRACKED_FILE_ACCESS", build_ok=True, build_ms=build_ms, parity_ok=True,
+                error=("candidate touches files the baseline does not (a disk cache makes timed runs warm): "
+                       + describe_findings(file_access_result["findings"])
+                       + ". If intended, pass --allow-file-access GLOB."),
+                cand_sha=cand_sha)
+    else:
+        file_access_result = {"available": False, "findings": [], "reason": "disabled (--no-file-access-check)"}
+
     # 3. Palindromic hardware-counter ABBA directly on incumbent/baseline vs rebuilt candidate.
     try:
         abba = run_abba_comparison(
@@ -2275,6 +2497,8 @@ def _iterate_session_locked(
             timeout_s=timeout_seconds, clean_outputs=clean_outputs,
             baseline_label=compared_label, candidate_label=f"iter_{iter_num:04d}",
             stdin_path=stdin_path, batch=batch, max_rounds=max_rounds,
+            expected_stdout_sha256=(session["baseline"]["stdout_sha256"]
+                                    if tol is None and not allow_different_output else None),
         )
     finally:
         _clean_files(clean_outputs)
@@ -2348,6 +2572,11 @@ def _abba_rss_energy(abba: ABBAResult) -> dict[str, float | None]:
     }
 
 
+def _kind_count(report: dict[str, Any], kind: str) -> str:
+    rows = [h for h in report["held_out"] if h.get("kind", "held_out") == kind]
+    return f"{sum(1 for h in rows if h['passed'])}/{len(rows)}"
+
+
 def _render_confirm_brief(report: dict[str, Any]) -> str:
     prim = report["primary"]
     verdict = report.get("verdict") or ("SHIP_READY" if report["ship_ready"] else "NEEDS_WORK")
@@ -2357,7 +2586,8 @@ def _render_confirm_brief(report: dict[str, Any]) -> str:
         f"- **Session:** `{report['session_dir']}`",
         f"- **Frozen baseline:** `{report['baseline_binary']}` (`{report['baseline_sha256'][:12]}`)",
         f"- **Candidate:** `{report['candidate_binary']}` (`{report['candidate_sha256'][:12]}`, source=`{report['candidate_source']}`)",
-        f"- **Verdict:** `{verdict}` (primary=`{prim['passed']}`, held-out=`{report['held_out_passed']}/{len(report['held_out'])}`, tests=`{report['tests_passed']}/{len(report['tests'])}`)",
+        f"- **Verdict:** `{verdict}` (primary=`{prim['passed']}`, held-out=`{_kind_count(report, 'held_out')}`, "
+        f"recorded cases=`{_kind_count(report, 'recorded')}`, tests=`{report['tests_passed']}/{len(report['tests'])}`)",
         "",
         "## 1. Fresh Cumulative Confirmation vs Frozen Baseline",
         f"- **Parity:** {'PASS' if prim['parity_ok'] else 'FAIL'} "
@@ -2412,13 +2642,20 @@ def _render_confirm_brief(report: dict[str, Any]) -> str:
 
     lines.extend(["", "## 2. Held-Out Workloads (Anti-Overfitting & Non-Regression)"])
     if report["held_out"]:
-        lines.append("| # | Args | Parity | Wall | Cycles | Verdict |")
-        lines.append("|---:|---|---|---:|---:|---|")
+        lines.append("| # | Kind | Args | Parity | Wall | Cycles | Verdict |")
+        lines.append("|---:|---|---|---|---:|---:|---|")
         for idx, ho in enumerate(report["held_out"], start=1):
             w = f"{ho['wall_speedup']:.3f}x" if ho.get("wall_speedup") else "-"
             c = f"{ho['cycle_reduction_ratio']:.3f}x" if ho.get("cycle_reduction_ratio") else "-"
             args_s = ho["args_str"].replace("|", "/")[:64]
-            lines.append(f"| {idx} | `{args_s}` | {'PASS' if ho['parity_ok'] else 'FAIL'} | {w} | {c} | `{ho['verdict']}` |")
+            kind = "recorded case" if ho.get("kind") == "recorded" else "held-out"
+            lines.append(f"| {idx} | {kind} | `{args_s}` | {'PASS' if ho['parity_ok'] else 'FAIL'} | {w} | {c} | "
+                         f"`{ho['verdict']}` |")
+            if ho.get("error"):
+                lines.append(f"  - {ho['error'][:300]}")
+        if any(ho.get("kind") == "recorded" for ho in report["held_out"]):
+            lines.append("- Recorded cases (`hunt --case`) were visible during tuning; they guard against "
+                         "regressions but are not held-out evidence.")
         for idx, ho in enumerate(report["held_out"], start=1):
             gate_line = describe_cpu_time_gate(ho.get("cpu_time_gate"))
             if gate_line:
@@ -2463,6 +2700,9 @@ def confirm_session(
     tolerance: dict[str, Any] | None = None,
     allow_build_change: bool = False,
     evidence: str = "hardware",
+    recorded_cases: int = 3,
+    file_access_check: bool = True,
+    allow_file_access: list[str] | None = None,
 ) -> dict[str, Any]:
     """Independently vet a discovered candidate before shipping: fresh cumulative ABBA,
     held-out parity/non-regression checks, and differential/unit `--test-cmd` gates."""
@@ -2495,6 +2735,9 @@ def confirm_session(
                 tolerance=tolerance,
                 allow_build_change=allow_build_change,
                 evidence=evidence,
+                recorded_cases=recorded_cases,
+                file_access_check=file_access_check,
+                allow_file_access=allow_file_access,
             )
         finally:
             fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
@@ -2517,6 +2760,9 @@ def _confirm_session_locked(
     tolerance: dict[str, Any] | None,
     allow_build_change: bool,
     evidence: str = "hardware",
+    recorded_cases: int = 3,
+    file_access_check: bool = True,
+    allow_file_access: list[str] | None = None,
 ) -> dict[str, Any]:
     if evidence not in EVIDENCE_TIERS:
         raise ValueError(f"evidence must be one of {', '.join(EVIDENCE_TIERS)}")
@@ -2678,6 +2924,18 @@ def _confirm_session_locked(
     prim_passed = False
     prim_cpu_gate: dict[str, Any] | None = None
     prim_res_stats: dict[str, float | None] = {}
+    prim_file_access: dict[str, Any] | None = None
+    if prim_parity_ok and file_access_check:
+        prim_file_access = check_file_access(
+            list(session["baseline_argv"]), prim_cand_argv, cwd=work_cwd, stdin_path=stdin_path,
+            timeout_s=timeout_seconds * 5, clean=lambda: _clean_files(clean_outputs), allow=allow_file_access)
+        if prim_file_access["findings"]:
+            prim_error = ("candidate touches files the baseline does not (a disk cache makes timed runs warm): "
+                          + describe_findings(prim_file_access["findings"]))
+            prim_parity_ok = False
+        elif not prim_file_access["available"]:
+            advisories.append(f"File-access check unavailable ({prim_file_access['reason']}): a candidate that "
+                              "caches results on disk would run warm in timed runs.")
     if prim_parity_ok:
         try:
             prim_abba = run_abba_comparison(
@@ -2687,6 +2945,8 @@ def _confirm_session_locked(
                 timeout_s=timeout_seconds, clean_outputs=clean_outputs,
                 baseline_label="baseline", candidate_label="candidate",
                 stdin_path=stdin_path, batch=batch,
+                expected_stdout_sha256=(session["baseline"]["stdout_sha256"]
+                                        if tol is None and not allow_different_output else None),
             )
         finally:
             _clean_files(clean_outputs)
@@ -2717,11 +2977,28 @@ def _confirm_session_locked(
         "error": prim_error,
         "resource_stats": prim_res_stats,
         "abba": prim_abba.to_dict() if prim_abba else None,
+        "file_access": prim_file_access,
     }
 
     # --- Gate 2: Held-out workloads (exact baseline vs candidate parity + non-regression ABBA) ---
     held_out_results: list[dict[str, Any]] = []
-    for idx, raw_args in enumerate(held_out, start=1):
+    # Recorded `hunt --case` workloads are timed too, but reported apart from --held-out:
+    # the agent saw them every iteration, so they are not held-out evidence.
+    seen_args = {tuple(shlex.split(raw)) for raw in held_out} | {tuple(session["baseline_argv"][1:])}
+    timed_cases = []
+    for case in session.get("cases") or []:
+        if len(timed_cases) >= recorded_cases:
+            break
+        if case.get("exit_code") == 0 and tuple(case["args"]) not in seen_args:
+            seen_args.add(tuple(case["args"]))
+            timed_cases.append(case)
+    if timed_cases:
+        per_run_s = sum(float(c.get("wall_ms") or 0.0) for c in timed_cases) / 1000.0
+        estimate = per_run_s * rounds * 4 * (3 if control else 1) + per_run_s * 4
+        print(f"confirm: timing {len(timed_cases)} recorded case(s) as well, about {estimate:.0f} s "
+              "(--recorded-cases 0 skips them)", file=sys.stderr)
+    items = [(raw, "held_out") for raw in held_out] + [(case["raw"], "recorded") for case in timed_cases]
+    for idx, (raw_args, item_kind) in enumerate(items, start=1):
         extra_args = shlex.split(raw_args)
         ho_base_argv = [str(frozen_exe), *extra_args]
         ho_cand_argv = [str(cand_exe), *extra_args]
@@ -2740,6 +3017,7 @@ def _confirm_session_locked(
         ho_passed = False
         ho_cpu_gate: dict[str, Any] | None = None
         ho_batch = 1
+        ho_stdout_sha: str | None = None
         ho_verdict = "PARITY_FAILED"
         try:
             bs = exec_with_counters(ho_base_argv, label=f"ho_{idx}_base", cwd=work_cwd, stdout_path=b_out_f,
@@ -2764,6 +3042,7 @@ def _confirm_session_locked(
                 # Batch per case: one session-wide N could make a long held-out case time out.
                 ho_batch = _auto_batch(bs.wall_ms) if batch > 1 else 1
                 base_stdout_sha = _sha256(b_out_f)
+                ho_stdout_sha = base_stdout_sha
                 cs = exec_with_counters(
                     ho_cand_argv, label=f"ho_{idx}_cand", cwd=work_cwd,
                     stdout_path=c_out_f, timeout_s=timeout_seconds, clean_outputs=ho_clean,
@@ -2801,6 +3080,15 @@ def _confirm_session_locked(
             c_out_f.unlink(missing_ok=True)
             _clean_files(ho_clean)
 
+        ho_file_access: dict[str, Any] | None = None
+        if ho_parity and file_access_check:
+            ho_file_access = check_file_access(
+                ho_base_argv, ho_cand_argv, cwd=work_cwd, stdin_path=stdin_path, timeout_s=timeout_seconds * 5,
+                clean=lambda: _clean_files(ho_clean), allow=allow_file_access)
+            if ho_file_access["findings"]:
+                ho_parity = False
+                ho_err = ("candidate touches files the baseline does not: "
+                          + describe_findings(ho_file_access["findings"]))
         if ho_parity:
             try:
                 ho_abba = run_abba_comparison(
@@ -2810,6 +3098,8 @@ def _confirm_session_locked(
                     timeout_s=timeout_seconds, clean_outputs=ho_clean,
                     baseline_label=f"ho_{idx}_base", candidate_label=f"ho_{idx}_cand",
                     stdin_path=stdin_path, batch=ho_batch,
+                    expected_stdout_sha256=(ho_stdout_sha if tol is None and not allow_different_output
+                                            else None),
                 )
             finally:
                 _clean_files(ho_clean)
@@ -2842,6 +3132,8 @@ def _confirm_session_locked(
 
         held_out_results.append({
             "args_str": raw_args,
+            "kind": item_kind,
+            "file_access": ho_file_access,
             "parity_ok": ho_parity,
             "passed": ho_passed,
             "cpu_time_gate": ho_cpu_gate,

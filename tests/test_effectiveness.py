@@ -365,7 +365,7 @@ class CpuTimeTierGateTests(unittest.TestCase):
             "hardware counters": dict(round_ratios=[1.3] * 6, pmu=True),
             "A/A controls": dict(round_ratios=[1.3] * 6, controls=False),
             "rounds": dict(round_ratios=[1.3] * 5),
-            "steal": dict(round_ratios=[1.3] * 6, steal=0.05),
+            "steal": dict(round_ratios=[1.3] * 6, steal=0.12),
             "needs at least 6 rounds": dict(round_ratios=[1.3] * 6, control_rounds=3),
         }
         for needle, kwargs in cases.items():
@@ -373,6 +373,22 @@ class CpuTimeTierGateTests(unittest.TestCase):
             self.assertFalse(gate["passed"], needle)
             self.assertTrue(any(needle in r for r in gate["reasons"]), (needle, gate["reasons"]))
         self.assertFalse(profiler.cpu_time_tier_gate(_abba([1.3] * 6), hunt_saw_pmu=True)["passed"])
+
+    def test_moderate_steal_raises_the_bar_instead_of_vetoing(self):
+        # 30x on a host with 2.1% steal: the bar rises negligibly and the gain passes.
+        self.assertTrue(profiler.cpu_time_tier_gate(_abba([30.0] * 6, steal=0.021), hunt_saw_pmu=False)["passed"])
+        clean = profiler.cpu_time_tier_gate(_abba([1.06] * 6, steal=0.01), hunt_saw_pmu=False)
+        self.assertTrue(clean["passed"], clean["reasons"])
+        self.assertAlmostEqual(clean["required_lower_bound"], 1.02)
+        noisy = profiler.cpu_time_tier_gate(_abba([1.06] * 6, steal=0.05), hunt_saw_pmu=False)
+        self.assertFalse(noisy["passed"])
+        self.assertAlmostEqual(noisy["required_lower_bound"], 1.02 * 1.06)
+        self.assertIn("raised the bar", profiler.describe_cpu_time_gate(noisy))
+        held = profiler.cpu_time_nonregression_gate(_abba([1.0] * 6, steal=0.05), hunt_saw_pmu=False,
+                                                    min_ratio=0.98)
+        self.assertFalse(held["passed"])
+        self.assertEqual(profiler.steal_bar_factor(0.02), 1.0)
+        self.assertEqual(profiler.steal_bar_factor(None), 1.0)
 
     def test_sequential_requires_corrected_gain(self):
         result = _abba([1.3] * 6)

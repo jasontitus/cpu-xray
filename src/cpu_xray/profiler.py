@@ -224,7 +224,24 @@ class ABBAResult:
 
 
 CPU_TIME_TIER_MIN_ROUNDS = 6
-CPU_TIME_TIER_MAX_STEAL = 0.02
+# Steal up to this share of busy CPU time costs nothing. Above it the required
+# bound rises (see steal_bar_factor) up to CPU_TIME_TIER_MAX_STEAL, where the
+# host is rejected outright.
+CPU_TIME_TIER_FREE_STEAL = 0.02
+CPU_TIME_TIER_MAX_STEAL = 0.10
+
+
+def steal_bar_factor(steal: float | None) -> float:
+    """Factor on the required CPU-time bound for hypervisor steal `steal` (share of busy time).
+
+    Worst case, all steal was charged to the baseline arm's task clock. With a
+    faster candidate the baseline holds at least half the timed CPU time, so its
+    time is inflated by at most about 2 * steal. Steal below the free share is
+    absorbed as before; the factor is continuous there.
+    """
+    if steal is None:
+        return 1.0
+    return 1.0 + 2.0 * max(0.0, steal - CPU_TIME_TIER_FREE_STEAL)
 # Sanity cap only: the candidate must already clear 1 + A/A resolution, so a
 # noisy A/A raises the bar instead of vetoing. Above this the host is unusable.
 CPU_TIME_TIER_MAX_AA_RESOLUTION = 0.25
@@ -270,6 +287,8 @@ def _cpu_tier_common(result: ABBAResult | None, *, hunt_saw_pmu: bool) -> tuple[
     elif result.host_steal_fraction > CPU_TIME_TIER_MAX_STEAL:
         reasons.append(f"hypervisor steal {100 * result.host_steal_fraction:.2f}% exceeds "
                        f"{100 * CPU_TIME_TIER_MAX_STEAL:.0f}%")
+    info["steal"] = result.host_steal_fraction if result is not None else None
+    info["steal_factor"] = steal_bar_factor(info["steal"])
     if result.rounds < CPU_TIME_TIER_MIN_ROUNDS:
         reasons.append(f"at least {CPU_TIME_TIER_MIN_ROUNDS} complete rounds are required")
     base = [s for i, s in enumerate(result.samples) if (i % 4 in (0, 3)) == (i // 4 % 2 == 0)]
@@ -294,15 +313,15 @@ def cpu_time_tier_gate(result: ABBAResult | None, *, hunt_saw_pmu: bool,
 
     Requires: no hardware counters anywhere (hunt, samples, controls); both A/A
     controls with Student-t resolution <= 25% (it raises the bar); quiet host and hypervisor steal
-    <= 2%; >= 6 rounds; CPU-time interval lower bound >= max(threshold, 1 + A/A
-    resolution); and a wall-time co-gate (interval lower bound > 1, paired
+    <= 10%; >= 6 rounds; CPU-time interval lower bound >= max(threshold, 1 + A/A
+    resolution) times steal_bar_factor (1 at <= 2% steal); and a wall-time co-gate (interval lower bound > 1, paired
     estimate >= 1.01), so a candidate that sleeps, blocks or uses fewer threads
     cannot pass on CPU time alone. After sequential stopping, the intervals use
     the Bonferroni-corrected level and the sequential decision must be "gain".
     """
     reasons, info = _cpu_tier_common(result, hunt_saw_pmu=hunt_saw_pmu)
     cpu, wall, resolution = info.get("cpu_time"), info.get("wall"), info.get("aa_resolution")
-    required = max(threshold, 1.0 + (resolution or 0.0))
+    required = max(threshold, 1.0 + (resolution or 0.0)) * info.get("steal_factor", 1.0)
     if resolution is None and "both before and after A/A controls are required" not in reasons:
         reasons.append("A/A resolution is unavailable")
     if cpu and cpu["lower"] < required:
@@ -320,11 +339,12 @@ def cpu_time_nonregression_gate(result: ABBAResult | None, *, hunt_saw_pmu: bool
                                 min_ratio: float) -> dict[str, Any]:
     """Held-out non-regression on CPU time: CPU and wall interval lower bounds >= min_ratio."""
     reasons, info = _cpu_tier_common(result, hunt_saw_pmu=hunt_saw_pmu)
+    floor = min_ratio * info.get("steal_factor", 1.0)
     for metric in ("cpu_time", "wall"):
         interval = info.get(metric)
-        if interval and interval["lower"] < min_ratio:
-            reasons.append(f"{metric} lower bound {interval['lower']:.4f} < {min_ratio:.4f}")
-    return {"tier": "cpu_time", "passed": not reasons, "min_ratio": min_ratio, "reasons": reasons, **info}
+        if interval and interval["lower"] < floor:
+            reasons.append(f"{metric} lower bound {interval['lower']:.4f} < {floor:.4f}")
+    return {"tier": "cpu_time", "passed": not reasons, "min_ratio": floor, "reasons": reasons, **info}
 
 
 def accepts_optimization(result: ABBAResult | None, *, parity_passed: bool) -> bool:
@@ -852,6 +872,8 @@ def describe_cpu_time_gate(gate: dict[str, Any] | None) -> str | None:
         parts.append(f"non-regression floor {_sig(gate['min_ratio'])}")
     if gate.get("aa_resolution") is not None:
         parts.append(f"A/A drift ±{100 * gate['aa_resolution']:.2g}%")
+    if (gate.get("steal_factor") or 1.0) > 1.0:
+        parts.append(f"steal {100 * gate['steal']:.2g}% raised the bar x{gate['steal_factor']:.3f}")
     if isinstance(wall, dict):
         parts.append(f"wall {_sig(wall.get('ratio'))}x [{_sig(wall.get('lower'))}, {_sig(wall.get('upper'))}]")
     return ", ".join(parts)
@@ -961,6 +983,7 @@ def run_abba_comparison(
     stdin_path: str | Path | None = None,
     batch: int = 1,
     max_rounds: int | None = None,
+    expected_stdout_sha256: str | None = None,
 ) -> ABBAResult:
     """Compare directly executed binaries; fixed_work attests equal iteration/input work, not equal time.
 
@@ -992,6 +1015,7 @@ def run_abba_comparison(
             wait_quiet_s=wait_quiet_s, control=control, pin_cpu=pin_cpu, env=env,
             clean_outputs=clean_outputs, stdin_path=stdin_path, batch=batch, max_rounds=max_rounds,
             warnings=warnings, controls=controls, stdout_path=scratch / "stdout.bin",
+            expected_stdout_sha256=expected_stdout_sha256,
         )
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
@@ -1020,10 +1044,24 @@ def _run_abba_comparison_inner(
     warnings: list[str],
     controls: list[ABBAResult],
     stdout_path: Path,
+    expected_stdout_sha256: str | None = None,
 ) -> ABBAResult:
     def measure(argv: list[str], label: str) -> ExecSample:
         return exec_batch(argv, batch, label=label, cwd=cwd, timeout_s=timeout_s, pin_cpu=pin_cpu, env=env,
                           clean_outputs=clean_outputs, stdin_path=stdin_path, stdout_path=stdout_path)
+
+    def stdout_changed(label: str) -> bool:
+        """Timed candidate output must equal the frozen output: a candidate must not act differently when timed."""
+        if expected_stdout_sha256 is None or not label.startswith(candidate_label):
+            return False
+        digest = hashlib.sha256()
+        try:
+            with open(stdout_path, "rb") as handle:
+                for block in iter(lambda: handle.read(1 << 20), b""):
+                    digest.update(block)
+        except OSError:
+            return True
+        return digest.hexdigest() != expected_stdout_sha256
 
     def failed(samples: list[ExecSample], completed_rounds: int, warning: str,
                verdict: str = "EXEC_FAILED") -> ABBAResult:
@@ -1126,6 +1164,9 @@ def _run_abba_comparison_inner(
             warmups.append(sample)
             if sample.exit_code != 0:
                 return failed(warmups, 0, f"{sample.label}: {sample.error or f'exited with code {sample.exit_code}'}")
+            if stdout_changed(sample.label):
+                return failed(warmups, 0, f"{sample.label}: stdout of a timed run differs from the frozen "
+                              "baseline output", "TIMED_OUTPUT_CHANGED")
 
     samples: list[ExecSample] = []
     base_samples: list[ExecSample] = []
@@ -1165,6 +1206,9 @@ def _run_abba_comparison_inner(
             samples.append(s)
             if s.exit_code != 0:
                 return failed(samples, r + 1, f"{lbl}: {s.error or f'exited with code {s.exit_code}'}")
+            if stdout_changed(lbl):
+                return failed(samples, r + 1, f"{lbl}: stdout of a timed run differs from the frozen baseline "
+                              "output", "TIMED_OUTPUT_CHANGED")
             bucket.append(s)
         r += 1
         if sequential is not None and r in schedule:

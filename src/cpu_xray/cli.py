@@ -863,6 +863,7 @@ def cmd_hunt(args: argparse.Namespace) -> int:
         timeout_seconds=args.timeout_seconds,
         stdin_path=args.stdin,
         batch=args.batch,
+        cases=args.case,
     )
     if args.json:
         print(json.dumps(res, indent=2))
@@ -906,6 +907,9 @@ def cmd_iterate(args: argparse.Namespace) -> int:
         evidence=args.evidence,
         max_rounds=args.max_rounds,
         simulate=args.simulate,
+        verify_cases=args.verify_cases,
+        file_access_check=not args.no_file_access_check,
+        allow_file_access=args.allow_file_access,
     )
     if args.json:
         print(json.dumps(res, indent=2))
@@ -940,6 +944,9 @@ def cmd_confirm(args: argparse.Namespace) -> int:
         tolerance=_load_json_option(args.tolerance, "--tolerance"),
         allow_build_change=args.allow_build_change,
         evidence=args.evidence,
+        recorded_cases=args.recorded_cases,
+        file_access_check=not args.no_file_access_check,
+        allow_file_access=args.allow_file_access,
     )
     if args.export_pr is not None:
         res["pr_dossier"] = export_pr_dossier(
@@ -1367,6 +1374,9 @@ def build_parser() -> argparse.ArgumentParser:
                        help="Regular file fed to the workload on standard input (copied read-only into the session)")
     phunt.add_argument("--batch", type=_positive_int, default=None,
                        help="Runs per timed sample (default: auto, ~300 ms per sample for workloads under 80 ms)")
+    phunt.add_argument("--case", action="append", default=None,
+                       help="Repeatable extra argument string for the same executable (e.g. `--case '-1 small.txt'`). "
+                            "Recorded on the baseline; iterate checks parity on each (not timed); confirm times some")
     phunt.add_argument("--json", action="store_true", help="Print full session JSON instead of Turn-1 markdown brief")
     phunt.add_argument("command", nargs=argparse.REMAINDER, help="Workload command after `--`, e.g. `-- ./zstd -19 x.txt -o x.txt.zstd`")
     phunt.set_defaults(func=cmd_hunt)
@@ -1393,6 +1403,13 @@ def build_parser() -> argparse.ArgumentParser:
     piter.add_argument("--allow-build-change", action="store_true", help="Allow --promote when the build command differs from the session baseline (records the confound)")
     piter.add_argument("--timeout-seconds", type=_positive_float, default=60.0, help="Per-run timeout in seconds")
     piter.add_argument("--evidence", choices=["hardware", "cpu-time"], default="hardware", help="Acceptance evidence: hardware counters (default) or, on hosts without a PMU, task-clock CPU time with A/A controls and a wall-time co-gate (reported as *_CPU_TIME, never ACCEPTED/SHIP_READY)")
+    piter.add_argument("--no-file-access-check", action="store_true",
+                     help="Skip the strace comparison of files touched by baseline and candidate (warm-cache guard)")
+    piter.add_argument("--allow-file-access", action="append", default=None, metavar="GLOB",
+                     help="Repeatable: a path the candidate may touch although the baseline does not")
+    piter.add_argument("--verify-cases", action="store_true",
+                       help="With --allow-different-output, also run --verify on each recorded case "
+                            "($CPU_XRAY_CASE_INDEX, $CPU_XRAY_CASE_ARGS, $CPU_XRAY_CANDIDATE_STDOUT)")
     piter.add_argument("--simulate", choices=["auto", "always", "never"], default="auto", help="Diagnostic Cachegrind instruction/branch/cache deltas vs the compared binary (never changes the verdict). auto: only without hardware counters and when one run takes <= 2 s")
     piter.add_argument("--max-rounds", type=_positive_int, default=None,
                        help="Sequential stopping between --rounds and this many rounds (Bonferroni-corrected looks)")
@@ -1424,6 +1441,12 @@ def build_parser() -> argparse.ArgumentParser:
     pconf.add_argument("--export-pr", default=None, help="Export a read-only PR patch + Markdown dossier to this new directory")
     pconf.add_argument("--target-relpath", default=None, help="Target file path recorded in the dossier (must be relative)")
     pconf.add_argument("--evidence", choices=["hardware", "cpu-time"], default="hardware", help="Acceptance evidence: hardware counters (default) or, on hosts without a PMU, task-clock CPU time with A/A controls and a wall-time co-gate (reported as *_CPU_TIME, never ACCEPTED/SHIP_READY)")
+    pconf.add_argument("--no-file-access-check", action="store_true",
+                     help="Skip the strace comparison of files touched by baseline and candidate (warm-cache guard)")
+    pconf.add_argument("--allow-file-access", action="append", default=None, metavar="GLOB",
+                     help="Repeatable: a path the candidate may touch although the baseline does not")
+    pconf.add_argument("--recorded-cases", type=_nonnegative_int, default=3,
+                       help="Time up to N recorded `hunt --case` workloads that exit 0 (default 3; 0 skips)")
     pconf.add_argument("--json", action="store_true", help="Print full confirm_report.json instead of markdown brief")
     pconf.set_defaults(func=cmd_confirm)
 

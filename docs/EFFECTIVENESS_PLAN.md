@@ -195,39 +195,57 @@ status. Items are ordered by priority.
   bugs at the iteration that introduces them; `confirm` times every recorded
   case as held-out by default. `--case-timing all` on `iterate` opts into the
   geometric-mean gate when the user can afford it.
+  *Done* (revised design below, after design review 2): `hunt --case`,
+  per-iteration case parity, timed recorded cases in `confirm`, session v3.
+  `--case-timing all` deferred.
   *Open question for review:* whether parity-only cases give a false sense of
   generality; the brief must say they were checked, not timed.
-  *Implementation design (for design review 2):*
-  - `hunt --case "<args>"` (repeatable, shlex-split, same executable, the
-    session's frozen stdin). Each case runs once on the frozen baseline and
-    must exit 0. Its stdout SHA-256 and the files it creates (detected as for
-    `--held-out`) are recorded in `session.cases`; pre-existing files it
-    deletes or mutates are an error, as for the primary command.
-  - `iterate` checks each case after the primary parity check and before
-    timing: same exit code, same stdout (or `--tolerance`, which re-runs the
-    frozen baseline for that case), same output files. A mismatch is
-    `PARITY_FAILED` naming the case. With `--allow-different-output` only the
-    exit code is checked (the `--verify` hook sees primary stdout only). The
-    brief says "N cases checked for parity, not timed".
-  - `confirm` adds every recorded case to `--held-out` (deduplicated), so they
-    are timed before shipping; `--no-recorded-cases` opts out.
-  - `--case-timing all` (geometric-mean gate in `iterate`) is deferred: it
-    multiplies iteration cost and `confirm` already times the cases.
-- **Untracked writes (open item from code review 1).** A candidate that
-  writes a cache file (or memoizes results to disk) runs warm in every timed
-  run after the parity run, which can fake a speedup. Design:
-  - Snapshot the working directory tree (path → size, mtime, inode; `.git`,
-    the session directory, `__pycache__` and `*.pyc` excluded; skipped with a
-    warning above 50,000 entries) before and after the baseline dry run in
-    `hunt`. Changes not explained by recorded output files are stored as
-    `volatile_paths`: the baseline writes them too, so both sides see them.
-  - In `iterate`, snapshot around the candidate parity run (and the case
-    runs). Any other created, modified or deleted path stops the iteration
-    with `UNTRACKED_WRITES` before timing. `--allow-untracked-writes` turns
-    this into a warning in the row and brief. Writes outside the working
-    directory (`~/.cache`, `/tmp`) are not detected; the brief says so.
-  - Sessions created before this change carry no snapshot record and skip
-    the check.
+  *Implementation design, revised after design review 2 (table in the review log):*
+  - `hunt --case "<args>"` (repeatable; shlex-split; same executable and frozen
+    stdin as the primary). Each case runs twice on the frozen baseline with
+    all session outputs cleaned first; differing stdout between the two runs
+    is an error unless `--tolerance` is set. Any exit code is recorded
+    (signals and timeouts are errors); non-zero cases also record a stderr
+    hash. Cases equal to the primary or to an earlier case (same argv) are
+    dropped; an output path shared with the primary is an error.
+  - `iterate` checks every case after the primary parity check and before
+    timing: exit code, stdout (or `--tolerance`, which re-runs the frozen
+    baseline for that case), stderr for non-zero exits, and output files.
+    With `--allow-different-output` only the exit code is checked unless
+    `--verify-cases` runs `--verify` per case (with `CPU_XRAY_CASE_INDEX`,
+    `CPU_XRAY_CASE_ARGS` and that case's stdout). The brief says which
+    checks ran and that cases are not timed.
+  - `confirm` times up to `--recorded-cases N` (default 3) recorded cases
+    that exit 0, reported separately from `--held-out` (they are visible to
+    the agent, so they are not held-out evidence), with a cost estimate
+    printed first. The "no held-out workloads" advisory stays unless the
+    user passed `--held-out`.
+  - Sessions become version 3; version 2 sessions load with no cases and
+    the brief says the file-access check below is unavailable for them.
+  - `--case-timing all` (geometric-mean gate in `iterate`) stays deferred.
+- **Warm caches and timed-run divergence (open item from code review 1).**
+  *Done* as revised: strace file-access comparison (`UNTRACKED_FILE_ACCESS`,
+  `--allow-file-access`, `--no-file-access-check`) in `iterate` and
+  `confirm`, and stdout hashing of timed candidate runs
+  (`TIMED_OUTPUT_CHANGED`).
+  A candidate that writes or reads a cache (memoizing results to disk) runs
+  warm in every timed run. The first design (working-directory snapshots)
+  missed caches that already exist, caches outside the working directory and
+  candidates that behave differently only when timed. Revised design:
+  - *File-access comparison (Linux with strace):* in `iterate`, and for the
+    primary and each held-out command in `confirm`, run the baseline and the
+    candidate once each under `strace -f` (open, creat, rename, unlink,
+    mkdir, truncate; successful calls only). Paths are normalized (each
+    side's executable directory becomes `<exe>`; `/proc`, `/dev`, `/sys` and
+    `*.pyc` are ignored). A path the candidate opens, reads or writes that the
+    baseline does not, or that the candidate writes where the baseline only
+    reads, stops the iteration with `UNTRACKED_FILE_ACCESS` before timing,
+    listing the paths. `--allow-file-access GLOB` (repeatable) accepts
+    intended new files (a lookup table). Without strace the check is reported
+    as unavailable.
+  - *Timed stdout:* after every timed candidate sample, the stdout of its last
+    run is hashed against the frozen baseline hash (when byte parity is
+    required). A mismatch ends timing with `TIMED_OUTPUT_CHANGED`.
 - **P3.2 Import existing benchmark results.** `cpu-xray import-bench` reads
   Criterion `estimates.json`, Google Benchmark JSON, pytest-benchmark JSON and
   `go test -bench` text into one table, and compares two runs. These are
@@ -354,3 +372,36 @@ against them.
 | Hot line inside inlined code points at the call site | nit | Partly fixed: inlined cost is charged to the last own-file line before it. For C++ template code the reported line can still be the call site, not the loop inside the template; documented in `AUTOPILOT.md`. |
 | Simulation cache key ignored argument files | nit | Fixed: the key includes SHA-256 of argument files up to 64 MiB. |
 | `.llvm.N` clone suffix not stripped; library-share warning used a fixed figure; SKILL.md implied Cachegrind deltas always appear | nit | Fixed: suffix stripped; the warning reports the actual attributed share; SKILL.md says deltas appear only without hardware counters and for runs ≤ 2 s. |
+
+Corpus after the code review 2 fixes (no-PMU VM, `--evidence cpu-time`, 6
+rounds, 2 A/A runs per case): hotspots 5/5, A/A false accepts 0/10, no
+errors; fixes accepted 4/5. `invariant_call` (a 30x fix) was rejected
+because hypervisor steal measured 2.11% against the hard 2% cap, and
+accepted on a rerun. A 2% steal share cannot explain a 30x gain, so the hard
+cap was replaced: up to 2% nothing changes; between 2% and 10% the required
+CPU-time bound (and the held-out non-regression floor) is multiplied by
+1 + 2 × (steal − 2%), the worst-case inflation of the baseline arm if all
+steal landed there; above 10% the host is rejected.
+
+### Design review 2 (independent reviewer, P3.1 cases and untracked writes, before implementation)
+
+| Finding | Severity | Disposition |
+|---|---|---|
+| A cache that already exists (from the agent's manual testing) is only read during parity, so a snapshot sees nothing; caches in `/tmp` or `~/.cache` are missed | blocker | Accepted: replaced snapshots with a strace file-access comparison of one baseline and one candidate run, which covers any location and caches that already exist. |
+| The candidate can detect timed runs (its stdout path differs) and behave differently; timed output is never checked | blocker | Accepted: stdout of each timed candidate sample is hashed against the frozen hash. |
+| `volatile_paths` from one hunt run: false positives (timestamped names, editors) and false negatives (cache in a volatile path) | should-fix | Resolved by the redesign: the comparison is per iteration against a baseline run, not against a hunt-time record. |
+| Directory mtimes, `--verify` scratch files inside the snapshot window | should-fix | Resolved by the redesign (no snapshots; only the workload is traced). |
+| 50k-entry cap silently disables the check | should-fix | Resolved by the redesign (no tree walk). |
+| `--allow-untracked-writes` still allowed acceptance with a warm cache | should-fix | Replaced by `--allow-file-access GLOB`, which accepts named paths only. |
+| `confirm` not covered | should-fix | Accepted: primary and held-out commands are checked in `confirm`. |
+| Case outputs vs the no-writes rule | should-fix | Resolved: cases are parity-checked only; the file-access check applies to timed commands. |
+| Cases forced to exit 0; stderr ignored | should-fix | Accepted: any exit code recorded, stderr hashed for non-zero exits, those cases are never timed. |
+| Run-to-run varying case output | should-fix | Accepted: each case runs twice at hunt. |
+| `--allow-different-output` reduces cases to exit codes | should-fix | Accepted: `--verify-cases` opt-in, and the brief states exit-code-only. |
+| Recorded cases are not held-out evidence | should-fix | Accepted: reported separately; held-out advisory kept. |
+| `confirm` cost and multiple per-case gates | should-fix | Partly: capped at `--recorded-cases N` (default 3) with a cost estimate; the per-case non-regression rule is unchanged (a pooled rule is future work). |
+| Session version | should-fix | Accepted: version 3. |
+| `.git` / `__pycache__` hiding places | nit | Resolved: only `*.pyc` is ignored in the file-access comparison. |
+| mtime spoofing | nit | Resolved by the redesign. |
+| Case isolation, output collisions | nit | Accepted: outputs cleaned before each case; collisions rejected. |
+| Per-case stdin, dedup, stored baseline stdout | nit | Dedup on argv accepted; per-case stdin deferred. |
