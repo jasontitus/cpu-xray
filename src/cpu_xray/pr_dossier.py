@@ -110,6 +110,18 @@ def _abba_table(abba: dict[str, Any]) -> list[str]:
     ]
 
 
+def _evidence_tier(confirm: dict | None, history: list) -> str:
+    """Hardware counters, or the weaker task-clock CPU-time tier (stated so reviewers can weigh it)."""
+    if confirm is not None:
+        tier = confirm.get("ship_ready_tier")
+        if tier == "cpu_time":
+            return "cpu_time (task-clock CPU time + A/A controls + wall co-gate; no hardware counters)"
+        return "hardware" if tier == "hardware" else "none (not ship-ready)"
+    if history and history[-1].get("accepted_tier") == "cpu_time":
+        return "cpu_time (task-clock CPU time + A/A controls + wall co-gate; no hardware counters)"
+    return "hardware" if history and history[-1].get("accepted") else "none"
+
+
 def export_pr_dossier(
     session_dir: str | Path,
     output_dir: str | Path,
@@ -181,7 +193,7 @@ def export_pr_dossier(
     verdict = "NEEDS_WORK"
     stale_confirmation = False
     if confirm is not None:
-        verdict = "SHIP_READY" if confirm.get("ship_ready") else "NEEDS_WORK"
+        verdict = confirm.get("verdict") or ("SHIP_READY" if confirm.get("ship_ready") else "NEEDS_WORK")
         confirmed_sha = confirm.get("candidate_sha256")
         current_sha = session.get("incumbent_sha256")
         source = str(confirm.get("candidate_source") or "")
@@ -191,11 +203,14 @@ def export_pr_dossier(
             verdict = "STALE_CONFIRMATION"
     elif history and history[-1].get("accepted"):
         verdict = "ACCEPTED (unconfirmed)"
+    elif history and history[-1].get("accepted_tier") == "cpu_time":
+        verdict = "ACCEPTED_CPU_TIME (unconfirmed)"
 
     lines: list[str] = [
         f"# CPU X-Ray Optimization Dossier: `{Path(str(session['original_argv'][0])).name}`",
         "",
         f"- **Verdict:** `{verdict}`",
+        f"- **Evidence tier:** `{_evidence_tier(confirm, history)}`",
         f"- **Workload:** `{' '.join(str(a) for a in session['original_argv'])}`",
         f"- **Frozen baseline:** `{session.get('frozen_baseline_sha256', 'unknown')[:12]}`",
     ]

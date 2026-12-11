@@ -23,6 +23,7 @@ import os
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import tempfile
 from typing import Any
@@ -127,8 +128,15 @@ def parse_cachegrind_output(text: str) -> tuple[list[str], dict[str, int], dict[
 
 
 def simulate_command(argv: list[str], *, cwd: str | Path | None = None, top_k: int = 15,
-                     timeout_s: float = 3600.0, cache_sim: bool = True, branch_sim: bool = True) -> SimulationReport:
-    """Run `argv` once under Cachegrind and rank functions/lines by simulated events."""
+                     timeout_s: float = 3600.0, cache_sim: bool = True, branch_sim: bool = True,
+                     stdin_path: str | Path | None = None,
+                     clean_outputs: list[Path] | None = None) -> SimulationReport:
+    """Run `argv` once under Cachegrind and rank functions/lines by simulated events.
+
+    `stdin_path` feeds the workload a regular file (no final symlink); otherwise
+    stdin is /dev/null, as for timed runs. `clean_outputs` are removed before the
+    run so an output-writing workload starts from the same state as timed runs.
+    """
     report = SimulationReport(available=False, command=list(argv))
     valgrind = find_valgrind()
     if valgrind is None:
@@ -138,15 +146,32 @@ def simulate_command(argv: list[str], *, cwd: str | Path | None = None, top_k: i
         output = Path(temporary) / "cachegrind.out"
         command = [valgrind, "--tool=cachegrind", f"--cache-sim={'yes' if cache_sim else 'no'}",
                    f"--branch-sim={'yes' if branch_sim else 'no'}", f"--cachegrind-out-file={output}", "--", *argv]
+        if clean_outputs:
+            from .profiler import safe_unlink_regular
+
+            for path in clean_outputs:
+                safe_unlink_regular(path)
+        stdin_handle = None
         try:
+            if stdin_path is not None:
+                fd = os.open(str(Path(stdin_path).absolute()), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                             | getattr(os, "O_NONBLOCK", 0))
+                stdin_handle = os.fdopen(fd, "rb")
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise OSError(f"stdin is not a regular file: {stdin_path}")
+                os.set_blocking(fd, True)
             result = subprocess.run(command, cwd=str(cwd) if cwd is not None else None, capture_output=True,
-                                    text=True, timeout=timeout_s)
+                                    text=True, timeout=timeout_s,
+                                    stdin=stdin_handle if stdin_handle is not None else subprocess.DEVNULL)
         except subprocess.TimeoutExpired:
             report.unavailable_reason = f"simulation exceeded {timeout_s:g}s"
             return report
         except OSError as error:
             report.unavailable_reason = f"valgrind failed to start: {error}"
             return report
+        finally:
+            if stdin_handle is not None:
+                stdin_handle.close()
         report.exit_code = result.returncode
         for message in result.stderr.splitlines():
             if "warning" in message.lower() or "unhandled instruction" in message.lower():

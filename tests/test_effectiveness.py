@@ -54,7 +54,7 @@ class CpuTimeTaxonomyTests(unittest.TestCase):
         self.assertIn("95% interval [", line)
         self.assertIn("A/A resolution ±1.6%", line)
         self.assertIn("CPU_TIME_SLOWER", line)
-        self.assertIn("slower, resolved", line)
+        self.assertIn("resolved slower", line)
         self.assertNotRegex(line, r"\d\.\d{6,}")
         self.assertIsNone(describe_cpu_time_evidence({"available": False}))
 
@@ -93,6 +93,223 @@ class RunnerStdinTests(unittest.TestCase):
             sample = profiler.exec_with_counters(["true"], stdin_path=bad)
             self.assertNotEqual(sample.exit_code, 0, bad)
             self.assertIn("invalid_stdin", sample.error or "")
+
+
+
+class CachegrindHotspotFallbackTests(unittest.TestCase):
+    def test_rows_without_source_are_dropped_and_amdahl_is_null(self):
+        from unittest.mock import patch
+        from cpu_xray import autopilot
+        from cpu_xray.cachegrind import SimulationReport, SimulationRow
+
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "hot.c"
+            src.write_text("int main(void){return 0;}\n")
+            report = SimulationReport(available=True, command=["x"], totals={"Ir": 1000})
+            report.functions = [
+                SimulationRow("main", str(src), None, {"Ir": 900}),
+                SimulationRow("do_lookup_x", "elf/dl-lookup.c", None, {"Ir": 100}),
+            ]
+            report.lines = {"by_instructions": [SimulationRow("main", str(src), 7, {"Ir": 800})]}
+            with patch("cpu_xray.cachegrind.find_valgrind", return_value="/usr/bin/valgrind"), \
+                    patch("cpu_xray.cachegrind.simulate_command", return_value=report):
+                entries, warnings = autopilot._cachegrind_hotspots(
+                    ["x"], cwd=Path(td), exe_path=Path(td) / "x", native_wall_ms=10.0, clean_outputs=[])
+        self.assertEqual([e.symbol for e in entries], ["main"])
+        self.assertEqual(entries[0].exclusive_pct, 90.0)
+        self.assertIsNone(entries[0].amdahl_speedup_if_2_0x)
+        self.assertTrue(entries[0].source_location.endswith("hot.c:7"))
+        self.assertTrue(any(w.startswith("HOTSPOTS_FROM_INSTRUCTION_COUNTS") for w in warnings))
+
+    def test_missing_valgrind_is_silent(self):
+        from unittest.mock import patch
+        from cpu_xray import autopilot
+
+        with patch("cpu_xray.cachegrind.find_valgrind", return_value=None):
+            self.assertEqual(autopilot._cachegrind_hotspots(
+                ["x"], cwd=Path("."), exe_path=Path("x"), native_wall_ms=1.0, clean_outputs=[]), ([], []))
+
+
+
+class StudentTTests(unittest.TestCase):
+    def test_quantiles_match_tables(self):
+        from cpu_xray.stats import t_ppf
+
+        for df, expected in ((1, 12.7062047), (4, 2.7764451), (9, 2.2621572), (30, 2.0422725)):
+            self.assertAlmostEqual(t_ppf(0.975, df), expected, places=6)
+
+    def test_t_interval_wider_than_bootstrap_at_five_rounds(self):
+        import math
+        from cpu_xray.stats import t_interval_on_logs
+
+        logs = [math.log(v) for v in (1.01, 1.03, 0.99, 1.04, 1.02)]
+        t = t_interval_on_logs(logs, 0.95)
+        base, cand = _pairs([1.01, 1.03, 0.99, 1.04, 1.02])
+        boot = _cpu_time_evidence(base, cand, fixed_work=True, min_meaningful_speedup=1.02)["speedup_95pct_interval"]
+        self.assertLess(t["lower"], boot["lower"])
+        self.assertGreater(t["upper"], boot["upper"])
+
+
+def _abba(round_ratios, *, wall_ratios=None, pmu=False, steal=0.0, controls=True, aa_res=0.01):
+    """Build an ABBAResult whose samples follow ABBA/BAAB order with given per-round base/cand ratios."""
+    samples = []
+    wall_ratios = wall_ratios or round_ratios
+    for r, (ratio, wall) in enumerate(zip(round_ratios, wall_ratios)):
+        b = dict(task=100.0, wall=100.0)
+        c = dict(task=100.0 / ratio, wall=100.0 / wall)
+        order = ("b", "c", "c", "b") if r % 2 == 0 else ("c", "b", "b", "c")
+        for kind in order:
+            v = b if kind == "b" else c
+            samples.append(ExecSample("base" if kind == "b" else "cand", 0, v["wall"], 1000 if pmu else 0,
+                                      1000 if pmu else 0, 1.0, None, None, 1.0, pmu_ok=pmu,
+                                      task_clock_ms=v["task"]))
+    result = profiler.ABBAResult(
+        ok=True, rounds=len(round_ratios), baseline_label="base", candidate_label="cand",
+        baseline_median_ms=100.0, candidate_median_ms=100.0, wall_speedup=1.0, cycle_reduction_ratio=0.0,
+        instruction_ratio_cand_over_base=0.0, baseline_ipc=0.0, candidate_ipc=0.0, min_pcore_share=None,
+        noise_cv_pct=1.0, verdict="HARDWARE_EVIDENCE_UNAVAILABLE", samples=samples, pmu_ok=pmu,
+        quiet_for_timing=True, fixed_work=True, host_steal_fraction=steal,
+    )
+    control = {"t_resolution": aa_res, "pmu_seen": False, "host_steal_fraction": steal}
+    result.cpu_time_evidence = {"available": True,
+                                "aa_controls": {"before": dict(control), "after": dict(control)} if controls else {}}
+    return result
+
+
+class CpuTimeTierGateTests(unittest.TestCase):
+    def test_clear_gain_passes(self):
+        gate = profiler.cpu_time_tier_gate(_abba([1.2, 1.21, 1.19, 1.2, 1.22, 1.2]), hunt_saw_pmu=False)
+        self.assertTrue(gate["passed"], gate["reasons"])
+
+    def test_wall_co_gate_blocks_cpu_only_gain(self):
+        # Sleeping instead of spinning: less CPU time, but slower in wall time.
+        gate = profiler.cpu_time_tier_gate(
+            _abba([1.5] * 6, wall_ratios=[0.8, 0.81, 0.79, 0.8, 0.8, 0.82]), hunt_saw_pmu=False)
+        self.assertFalse(gate["passed"])
+        self.assertTrue(any("wall-time co-gate" in r for r in gate["reasons"]))
+
+    def test_aa_resolution_raises_the_bar(self):
+        gate = profiler.cpu_time_tier_gate(_abba([1.04, 1.05, 1.045, 1.05, 1.04, 1.045], aa_res=0.08),
+                                           hunt_saw_pmu=False)
+        self.assertFalse(gate["passed"])
+        self.assertAlmostEqual(gate["required_lower_bound"], 1.08)
+
+    def test_ineligible_with_pmu_missing_controls_few_rounds_or_steal(self):
+        cases = {
+            "hardware counters": dict(round_ratios=[1.3] * 6, pmu=True),
+            "A/A controls": dict(round_ratios=[1.3] * 6, controls=False),
+            "rounds": dict(round_ratios=[1.3] * 5),
+            "steal": dict(round_ratios=[1.3] * 6, steal=0.05),
+        }
+        for needle, kwargs in cases.items():
+            gate = profiler.cpu_time_tier_gate(_abba(**kwargs), hunt_saw_pmu=False)
+            self.assertFalse(gate["passed"], needle)
+            self.assertTrue(any(needle in r for r in gate["reasons"]), (needle, gate["reasons"]))
+        self.assertFalse(profiler.cpu_time_tier_gate(_abba([1.3] * 6), hunt_saw_pmu=True)["passed"])
+
+    def test_sequential_requires_corrected_gain(self):
+        result = _abba([1.3] * 6)
+        result.sequential = {"enabled": True, "decision": "no_gain", "per_look_confidence": 0.99}
+        gate = profiler.cpu_time_tier_gate(result, hunt_saw_pmu=False)
+        self.assertFalse(gate["passed"])
+        self.assertEqual(gate["confidence"], 0.99)
+
+    def test_nonregression_gate(self):
+        ok = profiler.cpu_time_nonregression_gate(_abba([1.0, 1.01, 0.995, 1.0, 1.005, 1.0]),
+                                                  hunt_saw_pmu=False, min_ratio=0.98)
+        self.assertTrue(ok["passed"], ok["reasons"])
+        bad = profiler.cpu_time_nonregression_gate(_abba([0.96, 0.97, 0.965, 0.96, 0.97, 0.965]),
+                                                   hunt_saw_pmu=False, min_ratio=0.98)
+        self.assertFalse(bad["passed"])
+
+
+class SequentialTests(unittest.TestCase):
+    def test_schedule_uses_even_round_counts(self):
+        self.assertEqual(profiler.sequential_look_schedule(5, 40), [6, 10, 16, 24, 36, 40])
+        self.assertEqual(profiler.sequential_look_schedule(6, 7), [6])
+        for look in profiler.sequential_look_schedule(5, 41):
+            self.assertEqual(look % 2, 0)
+
+    def test_decision_uses_gate_metrics(self):
+        def run(ratios, wall=None):
+            result = _abba(ratios, wall_ratios=wall)
+            base = [s for s in result.samples if s.label == "base"]
+            cand = [s for s in result.samples if s.label == "cand"]
+            return profiler._sequential_decision(base, cand, result.samples, confidence=0.99, threshold=1.02)
+        self.assertEqual(run([1.3, 1.31, 1.29, 1.3, 1.3, 1.31])["decision"], "gain")
+        self.assertEqual(run([0.9, 0.91, 0.9, 0.89, 0.9, 0.9])["decision"], "no_gain")
+        # CPU time clearly better but wall time clearly worse: acceptance impossible.
+        self.assertEqual(run([1.3] * 6, wall=[0.8, 0.81, 0.8, 0.79, 0.8, 0.8])["decision"], "no_gain")
+        self.assertEqual(run([0.9, 1.2, 0.95, 1.15, 1.0, 1.1])["decision"], "continue")
+
+    def test_uncertainty_gate_refuses_without_sequential_gain(self):
+        result = _abba([1.3] * 6, pmu=True)
+        result.sequential = {"enabled": True, "decision": "undecided"}
+        self.assertFalse(profiler.uncertainty_supports_gain(result))
+
+
+class ExecBatchTests(unittest.TestCase):
+    def test_aggregation_rules(self):
+        from unittest.mock import patch
+
+        members = [
+            ExecSample("x", 0, 10.0, 100, 200, 2.0, 1.0, 1.0, 5.0, pmu_ok=True, residency_known=True,
+                       task_clock_ms=9.0, minor_faults=3),
+            ExecSample("x", 0, 20.0, 300, 300, 1.0, 0.5, 2.0, 7.0, pmu_ok=True, residency_known=True,
+                       task_clock_ms=19.0, minor_faults=4),
+        ]
+        with patch.object(profiler, "exec_with_counters", side_effect=members):
+            sample = profiler.exec_batch(["x"], 2, label="x")
+        self.assertEqual(sample.wall_ms, 30.0)
+        self.assertEqual(sample.cycles, 400)
+        self.assertEqual(sample.peak_rss_mb, 7.0)
+        self.assertAlmostEqual(sample.pcore_cycle_share, (1.0 * 100 + 0.5 * 300) / 400)
+        self.assertEqual(sample.task_clock_ms, 28.0)
+        self.assertEqual(sample.minor_faults, 7)
+        self.assertEqual(sample.batch, 2)
+
+    def test_failing_member_fails_sample(self):
+        from unittest.mock import patch
+
+        good = ExecSample("x", 0, 10.0, 0, 0, 0.0, None, None, 1.0)
+        bad = ExecSample("x", 3, 10.0, 0, 0, 0.0, None, None, 1.0)
+        with patch.object(profiler, "exec_with_counters", side_effect=[good, bad]):
+            sample = profiler.exec_batch(["x"], 3, label="x")
+        self.assertEqual(sample.exit_code, 3)
+        self.assertIn("batch member 2/3", sample.error)
+
+
+class SessionMigrationTests(unittest.TestCase):
+    def test_auto_batch(self):
+        from cpu_xray.autopilot import _auto_batch
+
+        self.assertEqual(_auto_batch(500.0), 1)
+        self.assertEqual(_auto_batch(10.0), 30)
+        self.assertEqual(_auto_batch(0.01), 1000)
+
+    def test_freeze_stdin_copies_read_only_and_detects_change(self):
+        from cpu_xray.autopilot import _freeze_stdin, _session_stdin
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "baseline").mkdir()
+            source = root / "input.txt"
+            source.write_text("hello\n")
+            record = _freeze_stdin(source, root / "baseline")
+            source.write_text("changed\n")
+            session = {"stdin": record}
+            self.assertEqual(Path(_session_stdin(session, root)).read_text(), "hello\n")
+            frozen = Path(record["path"])
+            self.assertEqual(frozen.stat().st_mode & 0o777, 0o444)
+            os.chmod(frozen, 0o644)
+            frozen.write_text("tampered\n")
+            with self.assertRaises(ValueError):
+                _session_stdin(session, root)
+            link = root / "link.txt"
+            os.symlink(source, link)
+            (root / "b2").mkdir()
+            with self.assertRaises(OSError):
+                _freeze_stdin(link, root / "b2")
 
 
 if __name__ == "__main__":

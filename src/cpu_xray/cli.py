@@ -477,13 +477,16 @@ def cmd_abba(args: argparse.Namespace) -> int:
         wait_quiet_s=args.wait_quiet_seconds,
         control=args.control,
         pin_cpu=args.pin_cpu,
+        stdin_path=args.stdin,
+        batch=args.batch,
+        max_rounds=args.max_rounds,
     )
     report = res.to_dict()
     if work is not None:
         report["normalized_work"] = normalize_comparison(report, work)
     print(json.dumps(report, indent=2))
-    summary = describe_cpu_time_evidence(res.cpu_time_evidence)
-    if summary and not res.pmu_ok:
+    summary = describe_cpu_time_evidence(report.get("cpu_time_evidence"))
+    if summary and not report.get("pmu_ok"):
         print(f"{res.verdict}: {summary}", file=sys.stderr)
     return 0 if res.ok else 2
 
@@ -501,15 +504,15 @@ def cmd_simulate(args: argparse.Namespace) -> int:
         print("Error: use either `-- <cmd>` or --base/--cand, not both.", file=sys.stderr)
         return 2
     if args.base:
-        base = simulate_command(shlex.split(args.base), cwd=args.cwd, top_k=args.top)
-        cand = simulate_command(shlex.split(args.cand), cwd=args.cwd, top_k=args.top)
+        base = simulate_command(shlex.split(args.base), cwd=args.cwd, top_k=args.top, stdin_path=args.stdin)
+        cand = simulate_command(shlex.split(args.cand), cwd=args.cwd, top_k=args.top, stdin_path=args.stdin)
         result = compare_simulations(base, cand, top_k=args.top)
         print(json.dumps(result, indent=2) if args.json else render_comparison(result))
         return 0 if result["available"] else 2
     if not cmd_argv:
         print("Error: provide `-- <fixed-work command>` or --base/--cand.", file=sys.stderr)
         return 2
-    report = simulate_command(cmd_argv, cwd=args.cwd, top_k=args.top)
+    report = simulate_command(cmd_argv, cwd=args.cwd, top_k=args.top, stdin_path=args.stdin)
     print(json.dumps(report.to_dict(), indent=2) if args.json else render_simulation(report, top_k=args.top))
     return 0 if report.available else 2
 
@@ -790,6 +793,8 @@ def cmd_hunt(args: argparse.Namespace) -> int:
         target_function=args.target_function,
         target_rank=args.rank,
         timeout_seconds=args.timeout_seconds,
+        stdin_path=args.stdin,
+        batch=args.batch,
     )
     if args.json:
         print(json.dumps(res, indent=2))
@@ -830,12 +835,15 @@ def cmd_iterate(args: argparse.Namespace) -> int:
         tolerance=_load_json_option(args.tolerance, "--tolerance"),
         allow_build_change=args.allow_build_change,
         timeout_seconds=args.timeout_seconds,
+        evidence=args.evidence,
+        max_rounds=args.max_rounds,
     )
     if args.json:
         print(json.dumps(res, indent=2))
     else:
         print(Path(res["brief_path"]).read_text(encoding="utf-8"))
-    return 0 if res.get("accepted") else 1
+    # accepted_tier == "cpu_time" is only possible when --evidence cpu-time was requested.
+    return 0 if res.get("accepted") or res.get("accepted_tier") == "cpu_time" else 1
 
 
 def cmd_status(args: argparse.Namespace) -> int:
@@ -862,6 +870,7 @@ def cmd_confirm(args: argparse.Namespace) -> int:
         use_current_binary=args.use_current_binary,
         tolerance=_load_json_option(args.tolerance, "--tolerance"),
         allow_build_change=args.allow_build_change,
+        evidence=args.evidence,
     )
     if args.export_pr is not None:
         res["pr_dossier"] = export_pr_dossier(
@@ -872,7 +881,7 @@ def cmd_confirm(args: argparse.Namespace) -> int:
         print(Path(res["brief_path"]).read_text(encoding="utf-8"))
         if args.export_pr is not None:
             print(f"PR dossier: {res['pr_dossier']['summary_path']}", file=sys.stderr)
-    return 0 if res.get("ship_ready") else 1
+    return 0 if res.get("ship_ready") or res.get("ship_ready_tier") == "cpu_time" else 1
 
 
 def cmd_report(args: argparse.Namespace) -> int:
@@ -1036,6 +1045,12 @@ def build_parser() -> argparse.ArgumentParser:
                      help="Attested input bytes per operation; requires --operations and --fixed-work")
     pab.add_argument("--operations", type=_positive_int, default=None,
                      help="Attested fixed operation count for whole-process normalization")
+    pab.add_argument("--stdin", default=None, help="Regular file fed to both commands on standard input")
+    pab.add_argument("--batch", type=_positive_int, default=1,
+                     help="Run each command N times per sample (for workloads too short to time alone)")
+    pab.add_argument("--max-rounds", type=_positive_int, default=None,
+                     help="Enable sequential stopping between --rounds and this many rounds "
+                          "(Bonferroni-corrected Student-t looks)")
     pab.set_defaults(func=cmd_abba)
 
     psim = sub.add_parser(
@@ -1049,6 +1064,7 @@ def build_parser() -> argparse.ArgumentParser:
     psim.add_argument("--cwd", default=None, help="Working directory")
     psim.add_argument("--top", type=_positive_int, default=15, help="Rows per ranking")
     psim.add_argument("--json", action="store_true", help="Emit JSON")
+    psim.add_argument("--stdin", default=None, help="Regular file fed to the command on standard input")
     psim.add_argument("command", nargs=argparse.REMAINDER, help="Fixed-work command after `--`")
     psim.set_defaults(func=cmd_simulate)
 
@@ -1230,6 +1246,10 @@ def build_parser() -> argparse.ArgumentParser:
     phunt.add_argument("--target-function", default=None, help="Pin a specific hotspot function instead of rank #1")
     phunt.add_argument("--rank", type=_positive_int, default=1, help="Hotspot rank to extract (default: 1)")
     phunt.add_argument("--timeout-seconds", type=_positive_float, default=60.0, help="Per-run timeout in seconds")
+    phunt.add_argument("--stdin", default=None,
+                       help="Regular file fed to the workload on standard input (copied read-only into the session)")
+    phunt.add_argument("--batch", type=_positive_int, default=None,
+                       help="Runs per timed sample (default: auto, ~300 ms per sample for workloads under 80 ms)")
     phunt.add_argument("--json", action="store_true", help="Print full session JSON instead of Turn-1 markdown brief")
     phunt.add_argument("command", nargs=argparse.REMAINDER, help="Workload command after `--`, e.g. `-- ./zstd -19 x.txt -o x.txt.zstd`")
     phunt.set_defaults(func=cmd_hunt)
@@ -1255,6 +1275,9 @@ def build_parser() -> argparse.ArgumentParser:
     piter.add_argument("--tolerance", default=None, help="Opt-in numeric stdout tolerance JSON or file: {\"stdout\": {\"atol\": 0, \"rtol\": 1e-5, \"max_ulp\": 1}}")
     piter.add_argument("--allow-build-change", action="store_true", help="Allow --promote when the build command differs from the session baseline (records the confound)")
     piter.add_argument("--timeout-seconds", type=_positive_float, default=60.0, help="Per-run timeout in seconds")
+    piter.add_argument("--evidence", choices=["hardware", "cpu-time"], default="hardware", help="Acceptance evidence: hardware counters (default) or, on hosts without a PMU, task-clock CPU time with A/A controls and a wall-time co-gate (reported as *_CPU_TIME, never ACCEPTED/SHIP_READY)")
+    piter.add_argument("--max-rounds", type=_positive_int, default=None,
+                       help="Sequential stopping between --rounds and this many rounds (Bonferroni-corrected looks)")
     piter.add_argument("--json", action="store_true", help="Print iteration JSON instead of Turn-2 markdown brief")
     piter.set_defaults(func=cmd_iterate)
 
@@ -1282,6 +1305,7 @@ def build_parser() -> argparse.ArgumentParser:
     pconf.add_argument("--allow-build-change", action="store_true", help="Allow a candidate whose build command differs from the session baseline (records the confound)")
     pconf.add_argument("--export-pr", default=None, help="Export a read-only PR patch + Markdown dossier to this new directory")
     pconf.add_argument("--target-relpath", default=None, help="Target file path recorded in the dossier (must be relative)")
+    pconf.add_argument("--evidence", choices=["hardware", "cpu-time"], default="hardware", help="Acceptance evidence: hardware counters (default) or, on hosts without a PMU, task-clock CPU time with A/A controls and a wall-time co-gate (reported as *_CPU_TIME, never ACCEPTED/SHIP_READY)")
     pconf.add_argument("--json", action="store_true", help="Print full confirm_report.json instead of markdown brief")
     pconf.set_defaults(func=cmd_confirm)
 

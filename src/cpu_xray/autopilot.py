@@ -52,6 +52,8 @@ from .profiler import (
     describe_cpu_time_evidence,
     _exec_runner,
     accepts_optimization,
+    cpu_time_nonregression_gate,
+    cpu_time_tier_gate,
     exec_with_counters,
     normalize_cpu_list,
     query_host_status,
@@ -61,7 +63,14 @@ from .profiler import (
 )
 from .tolerance import compare_stdout, normalize_tolerance
 
-SESSION_VERSION = 1
+SESSION_VERSION = 2
+# Version 1 sessions predate stdin, batching and evidence tiers; they load with
+# stdin=None, batch=1 and hardware-only acceptance.
+SUPPORTED_SESSION_VERSIONS = (1, 2)
+EVIDENCE_TIERS = ("hardware", "cpu-time")
+SHORT_WORKLOAD_MS = 80.0
+BATCH_TARGET_MS = 300.0
+FALLBACK_MAX_NATIVE_MS = 4000.0
 _IMPLICIT_OUT_SUFFIXES = (".zst", ".zstd", ".gz", ".lz4", ".bz2", ".xz")
 _SYSTEM_SOURCE_PREFIXES = ("/usr/", "/Library/", "/System/", "/Applications/")
 _SYSTEM_LIB_PREFIXES = ("/usr/lib/", "/System/Library/", "/lib/", "/lib64/")
@@ -790,7 +799,7 @@ def _fmt_factor(val: float | None, precision: int = 3) -> str:
 def _render_turn1_brief(session: dict[str, Any]) -> str:
     base = session["baseline"]
     target = session["target"]
-    est_iter_s = base["wall_ms"] * 67.0 / 1000.0
+    est_iter_s = base["wall_ms"] * session.get("batch", 1) * 67.0 / 1000.0
     lines: list[str] = [
         f"# CPU X-Ray Hunt Brief (`{session['session_name']}`)",
         "",
@@ -806,6 +815,11 @@ def _render_turn1_brief(session: dict[str, Any]) -> str:
         f"P-core `{base['pcore_cycle_share']}`, quiet `{session['host_quiet_at_hunt']}`",
         f"- **Estimated `iterate --rounds 5 --control` duration:** ~`{est_iter_s:.1f} s` (67 trials)",
     ]
+    if session.get("stdin"):
+        lines.append(f"- **Stdin:** frozen copy `{session['stdin']['path']}` "
+                     f"({session['stdin']['size']:,} bytes, from `{session['stdin']['source']}`)")
+    if session.get("batch", 1) > 1:
+        lines.append(f"- **Batch:** {session['batch']} runs per timed sample ({session.get('batch_source')})")
     if session["clean_outputs"]:
         lines.append(
             "- **Tracked created outputs (auto-cleaned before/after trials & SHA-256 checked):** "
@@ -814,7 +828,9 @@ def _render_turn1_brief(session: dict[str, Any]) -> str:
     if session.get("warnings"):
         lines.append("- **Warnings:** " + "; ".join(session["warnings"]))
 
-    lines.extend(["", "## Top Hotspots (Amdahl Leverage)"])
+    by_instructions = session.get("profile_mode") == "cachegrind_instructions"
+    lines.extend(["", "## Top Hotspots (Instruction Share; not time)" if by_instructions
+                  else "## Top Hotspots (Amdahl Leverage)"])
     if session["hotspots"]:
         lines.append("| Rank | Function | Binary | Exclusive % | 2x Speedup | Source |")
         lines.append("|---:|---|---|---:|---:|---|")
@@ -856,10 +872,18 @@ def _render_turn1_brief(session: dict[str, Any]) -> str:
         "2. Edit the target source file in the repo.",
         "3. Run:",
         "```bash",
-        f"cpu-xray iterate {quoted_dir} --hypothesis '<your hypothesis>' --rounds 5 --revert-on-reject --promote",
+        f"cpu-xray iterate {quoted_dir} --hypothesis '<your hypothesis>' --rounds "
+        + ("6 --evidence cpu-time" if not session.get("hunt_saw_pmu") else "5")
+        + " --revert-on-reject --promote",
         "```",
         "(A/A `--control` is enabled by default; pass `--no-control` only for fast unverified screening.)",
     ])
+    if not session.get("hunt_saw_pmu"):
+        lines.append(
+            "No hardware counters on this host: `--evidence cpu-time` accepts on task-clock CPU time judged "
+            "against A/A controls plus a wall-time co-gate. It is weaker than hardware evidence and is "
+            "reported as `ACCEPTED_CPU_TIME`, never `ACCEPTED`."
+        )
     return "\n".join(lines) + "\n"
 
 
@@ -979,6 +1003,134 @@ def _render_turn2_brief(session: dict[str, Any], row: dict[str, Any], history: l
     return "\n".join(lines) + "\n"
 
 
+def _auto_batch(wall_ms: float) -> int:
+    """Runs per timed sample so one sample lasts ~BATCH_TARGET_MS (1 for normal workloads)."""
+    if not math.isfinite(wall_ms) or wall_ms <= 0 or wall_ms >= SHORT_WORKLOAD_MS:
+        return 1
+    return max(1, min(1000, math.ceil(BATCH_TARGET_MS / wall_ms)))
+
+
+def _freeze_stdin(source: str | Path, base_dir: Path) -> dict[str, Any]:
+    """Copy the workload's stdin file into the session, read-only, hashing exactly what was copied.
+
+    Every later run reads this copy, so neither the user's file nor a candidate
+    build can change the input after `hunt` (the copy is re-hashed before and
+    after each measurement).
+    """
+    src = Path(source)
+    fd = os.open(str(src.absolute()), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as handle:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f"--stdin must be a regular file: {source}")
+        os.set_blocking(fd, True)
+        dest = base_dir / "stdin.bin"
+        digest = hashlib.sha256()
+        size = 0
+        with dest.open("xb") as out:
+            for chunk in iter(lambda: handle.read(1 << 20), b""):
+                digest.update(chunk)
+                out.write(chunk)
+                size += len(chunk)
+    os.chmod(dest, 0o444)
+    return {"path": str(dest), "sha256": digest.hexdigest(), "size": size, "source": str(src.absolute())}
+
+
+def _session_stdin(session: dict[str, Any], sdir: Path) -> str | None:
+    """Verified path of the session's frozen stdin copy, or None."""
+    record = session.get("stdin")
+    if not record:
+        return None
+    path = Path(record["path"])
+    _verify_contained_binary(path, sdir / "baseline", record["sha256"], "frozen stdin")
+    return str(path)
+
+
+def _cachegrind_hotspots(
+    argv: list[str],
+    *,
+    cwd: Path,
+    exe_path: Path,
+    native_wall_ms: float,
+    clean_outputs: list[Path],
+    stdin_path: str | None = None,
+    project_roots: list[Path] | None = None,
+) -> tuple[list[HotspotEntry], list[str]]:
+    """Rank functions by exact Cachegrind instruction counts when time sampling is unavailable.
+
+    Instruction share is not time share: memory-bound or mispredict-bound code is
+    under-ranked, so Amdahl fields stay null. Counts are exclusive, so time a
+    project function spends inside libc is not credited to it; the brief reports
+    the share outside the project instead. Only rows whose source file resolves
+    inside a project root (repo, else working directory) are kept.
+    """
+    from .cachegrind import find_valgrind, simulate_command
+
+    if find_valgrind() is None:
+        return [], []
+    if native_wall_ms > FALLBACK_MAX_NATIVE_MS:
+        return [], [f"INSTRUCTION_COUNT_FALLBACK_SKIPPED: one native run takes {native_wall_ms:.0f} ms; "
+                    "Cachegrind runs 20-100x slower. Use a smaller input or install perf."]
+    roots = [root.resolve() for root in (project_roots or [cwd])]
+    # Cachegrind typically runs 20-100x slower than native.
+    timeout = min(600.0, max(120.0, native_wall_ms / 1000.0 * 150.0))
+    report = simulate_command(argv, cwd=cwd, top_k=60, timeout_s=timeout, cache_sim=False,
+                              branch_sim=False, stdin_path=stdin_path, clean_outputs=clean_outputs)
+    _clean_files(clean_outputs)
+    if not report.available:
+        return [], [f"INSTRUCTION_COUNT_FALLBACK_UNAVAILABLE: {report.unavailable_reason}"]
+    total = report.totals.get("Ir", 0)
+    if not total:
+        return [], ["INSTRUCTION_COUNT_FALLBACK_UNAVAILABLE: no instructions were counted"]
+    top_lines: dict[tuple[str, str], int] = {}
+    for row in report.lines.get("by_instructions", []):
+        top_lines.setdefault((row.function, row.file), row.line or 0)
+    def project_file(raw: str) -> Path | None:
+        if not raw:
+            return None
+        candidates = [Path(raw)] if Path(raw).is_absolute() else [root / raw for root in roots] + [cwd / raw]
+        for candidate in candidates:
+            try:
+                resolved = candidate.resolve()
+            except OSError:
+                continue
+            if resolved.is_file() and any(resolved.is_relative_to(root) for root in roots):
+                return resolved
+        return None
+
+    entries: list[HotspotEntry] = []
+    project_ir = 0
+    for row in report.functions:
+        path = project_file(row.file)
+        if path is None:
+            continue
+        ir = int(row.events.get("Ir", 0))
+        project_ir += ir
+        share = 100.0 * ir / total
+        line = top_lines.get((row.function, row.file))
+        bare = re.split(r"[(<]", row.function, maxsplit=1)[0].split("::")[-1] or row.function
+        entries.append(HotspotEntry(
+            rank=len(entries) + 1, symbol=row.function, demangled=row.function, bare_name=bare,
+            binary=str(exe_path), exclusive_pct=round(share, 2), inclusive_pct=round(share, 2),
+            exclusive_weight=float(ir), inclusive_weight=float(ir), top_caller="",
+            source_location=f"{path}:{line}" if line else str(path),
+            amdahl_speedup_if_1_5x=None, amdahl_speedup_if_2_0x=None, amdahl_max_ceiling=None,
+        ))
+    warnings = [
+        "HOTSPOTS_FROM_INSTRUCTION_COUNTS: time sampling found no actionable hotspot, so functions are ranked "
+        "by exact Cachegrind instruction counts. Instruction share is not time share (memory- and "
+        "mispredict-bound code ranks low); Amdahl estimates are unavailable.",
+        f"INSTRUCTIONS_OUTSIDE_PROJECT({100.0 * (total - project_ir) / total:.1f}%): counts are exclusive; "
+        "instructions in libc/runtime libraries (memcpy, allocator, ...) are not credited to the project "
+        "function that called them.",
+        "VALGRIND_CPU_DISPATCH: Valgrind reports a different CPU, so runtime-dispatched code (glibc ifuncs, "
+        "hand-written SIMD dispatch) may take a different path than native runs.",
+    ]
+    if not entries:
+        warnings.append("INSTRUCTION_COUNT_FALLBACK_EMPTY: no counted function has a source file on disk "
+                        "(build with -g and keep sources in place).")
+    return entries, warnings
+
+
 def hunt_command(
     argv: list[str],
     *,
@@ -995,8 +1147,17 @@ def hunt_command(
     target_function: str | None = None,
     target_rank: int = 1,
     timeout_seconds: float = 60.0,
+    stdin_path: str | Path | None = None,
+    batch: int | None = None,
 ) -> dict[str, Any]:
-    """Initialize a closed-loop optimization session from a single workload command."""
+    """Initialize a closed-loop optimization session from a single workload command.
+
+    `stdin_path` is copied read-only into the session and fed to every run.
+    `batch` is the number of runs per timed sample; by default it is chosen so a
+    sample of a short (< 80 ms) workload lasts about 300 ms.
+    """
+    if batch is not None and (type(batch) is not int or batch < 1):
+        raise ValueError("batch must be a positive integer")
     if not argv or not argv[0].strip():
         raise ValueError(
             "hunt requires a workload command after `--` (e.g. `cpu-xray hunt -- ./zstd -19 x.txt -o out.zst`)"
@@ -1053,6 +1214,8 @@ def hunt_command(
         base_dir = session_dir / "baseline"
         base_dir.mkdir()
         (session_dir / "iterations").mkdir()
+        stdin_record = _freeze_stdin(stdin_path, base_dir) if stdin_path is not None else None
+        frozen_stdin = stdin_record["path"] if stdin_record else None
 
         # 1. Freeze unmodified baseline binary FIRST (+ adjacent .dSYM if present),
         #    preserving multicall argv[0] basename (e.g. unzstd -> zstd).
@@ -1077,7 +1240,7 @@ def hunt_command(
         stdout_file = base_dir / "baseline_stdout.bin"
         sample = exec_with_counters(
             baseline_argv, label="baseline_hunt", cwd=work_cwd,
-            stdout_path=stdout_file, timeout_s=timeout_seconds,
+            stdout_path=stdout_file, timeout_s=timeout_seconds, stdin_path=frozen_stdin,
         )
         if sample.timed_out or sample.exit_code != 0:
             raise ValueError(
@@ -1134,15 +1297,21 @@ def hunt_command(
         stdout_file.unlink(missing_ok=True)
 
         # 3. Profile live hotspots on the frozen baseline.
-        hotspot_report = discover_hotspots_live(
-            baseline_argv, cwd=work_cwd, sample_seconds=sample_seconds,
-            warmup_seconds=warmup_seconds, top_k=12,
-            clean_outputs=clean_outputs, timeout_s=timeout_seconds,
-        )
-        sample_hotspots = list(hotspot_report.hotspots)
+        if frozen_stdin is not None and platform.system() != "Linux":
+            sample_hotspots = []
+            profile_mode = "unavailable"
+            warnings.append("STDIN_SAMPLING_UNSUPPORTED: live sampling with --stdin is Linux-only; "
+                            "no hotspots were sampled.")
+        else:
+            hotspot_report = discover_hotspots_live(
+                baseline_argv, cwd=work_cwd, sample_seconds=sample_seconds,
+                warmup_seconds=warmup_seconds, top_k=12,
+                clean_outputs=clean_outputs, timeout_s=timeout_seconds, stdin_path=frozen_stdin,
+            )
+            sample_hotspots = list(hotspot_report.hotspots)
+            warnings.extend(hotspot_report.warnings)
+            profile_mode = hotspot_report.mode
         hotspots = list(sample_hotspots)
-        warnings.extend(hotspot_report.warnings)
-        profile_mode = hotspot_report.mode
         saved_profile: str | None = None
         site_locs: dict[str, tuple[str, int]] = {}
         site_paths: list[Path] = []
@@ -1156,7 +1325,10 @@ def hunt_command(
                     site_locs.setdefault(h.bare_name, (str(Path(sf).resolve()), ln or 0))
 
         actionable_sample = [h for h in hotspots if _is_actionable_hotspot(h)]
-        if use_instructions or not actionable_sample:
+        if frozen_stdin is not None and (use_instructions or not actionable_sample):
+            if use_instructions:
+                warnings.append("INSTRUCTIONS_UNAVAILABLE: exact-instruction capture does not support --stdin yet.")
+        elif use_instructions or not actionable_sample:
             try:
                 from .trace_instructions import discover_hot_instructions_live
 
@@ -1184,10 +1356,25 @@ def hunt_command(
         # Clean ephemeral scratch outputs after profiling so no truncated file lingers.
         _clean_files(clean_outputs)
 
-        if sample.wall_ms < 80.0:
+        # 3b. No time-sampled actionable hotspot (no perf, VM, too short): rank by
+        #     exact instruction counts instead of returning an empty brief.
+        if not any(_is_actionable_hotspot(h) for h in hotspots):
+            cg_hotspots, cg_warnings = _cachegrind_hotspots(
+                baseline_argv, cwd=work_cwd, exe_path=exe_path, native_wall_ms=sample.wall_ms,
+                clean_outputs=clean_outputs, stdin_path=frozen_stdin,
+                project_roots=[pre_repo] if pre_repo is not None else [work_cwd],
+            )
+            warnings.extend(cg_warnings)
+            if cg_hotspots:
+                hotspots = cg_hotspots
+                profile_mode = "cachegrind_instructions"
+
+        effective_batch = batch if batch is not None else _auto_batch(sample.wall_ms)
+        if sample.wall_ms < SHORT_WORKLOAD_MS:
             warnings.append(
-                f"SHORT_WORKLOAD({sample.wall_ms:.1f}ms): single-shot command is fast; "
-                "use a larger input or higher iteration flag (~300-2000ms) for clean hardware ABBA signal."
+                f"SHORT_WORKLOAD({sample.wall_ms:.1f}ms): each timed sample runs the command "
+                f"{effective_batch}x (--batch). Startup is part of every run; a larger input is still "
+                "better when the goal is the steady-state hot path."
             )
         elif sample.wall_ms > 3000.0:
             est_min = sample.wall_ms * 67.0 / 60000.0
@@ -1273,6 +1460,10 @@ def hunt_command(
             "profile_mode": profile_mode,
             "saved_profile": saved_profile,
             "host_quiet_at_hunt": host.get("quiet_for_timing") is True,
+            "stdin": stdin_record,
+            "batch": effective_batch,
+            "batch_source": "explicit" if batch is not None else "auto",
+            "hunt_saw_pmu": sample.pmu_ok,
             "warnings": warnings,
             "baseline": {
                 "exit_code": sample.exit_code,
@@ -1315,8 +1506,13 @@ def _load_validated_session(sdir: Path) -> tuple[dict[str, Any], list[dict[str, 
         history = json.loads(history_path.read_text(encoding="utf-8")) if history_path.is_file() else []
     except (OSError, json.JSONDecodeError) as exc:
         raise ValueError(f"corrupt hunt session JSON in {sdir}: {exc}") from exc
-    if not isinstance(session, dict) or session.get("version") != SESSION_VERSION:
+    if not isinstance(session, dict) or session.get("version") not in SUPPORTED_SESSION_VERSIONS:
         raise ValueError(f"unsupported or corrupt hunt session version in {session_path}")
+    session.setdefault("stdin", None)
+    session.setdefault("batch", 1)
+    session.setdefault("hunt_saw_pmu", (session.get("baseline") or {}).get("pmu_ok") is True)
+    if type(session["batch"]) is not int or session["batch"] < 1:
+        raise ValueError(f"session.json batch must be a positive integer: {session_path}")
     if not isinstance(history, list):
         raise ValueError(f"corrupt history.json in {sdir}")
     for req in ("cwd", "executable", "frozen_baseline", "frozen_baseline_sha256",
@@ -1399,8 +1595,19 @@ def iterate_session(
     tolerance: dict[str, Any] | None = None,
     allow_build_change: bool = False,
     timeout_seconds: float = 60.0,
+    evidence: str = "hardware",
+    max_rounds: int | None = None,
 ) -> dict[str, Any]:
-    """Build, verify parity, run hardware ABBA, record durable history, and emit Turn-2 brief."""
+    """Build, verify parity, run hardware ABBA, record durable history, and emit Turn-2 brief.
+
+    `evidence="cpu-time"` additionally allows acceptance on CPU time for hosts
+    without a hardware PMU (`cpu_time_tier_gate`); such rows are
+    `ACCEPTED_CPU_TIME` with `accepted_tier="cpu_time"`, never `accepted: true`.
+    """
+    if evidence not in EVIDENCE_TIERS:
+        raise ValueError(f"evidence must be one of {', '.join(EVIDENCE_TIERS)}")
+    if max_rounds is not None and max_rounds < rounds:
+        raise ValueError("--max-rounds must be >= --rounds")
     if against not in ("incumbent", "baseline"):
         raise ValueError("against must be 'incumbent' or 'baseline'")
     if promote and against != "incumbent":
@@ -1433,6 +1640,8 @@ def iterate_session(
                 tolerance=tolerance,
                 allow_build_change=allow_build_change,
                 timeout_seconds=timeout_seconds,
+                evidence=evidence,
+                max_rounds=max_rounds,
             )
         finally:
             fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
@@ -1456,10 +1665,14 @@ def _iterate_session_locked(
     tolerance: dict[str, Any] | None,
     allow_build_change: bool,
     timeout_seconds: float,
+    evidence: str = "hardware",
+    max_rounds: int | None = None,
 ) -> dict[str, Any]:
     session_path = sdir / "session.json"
     history_path = sdir / "history.json"
     session, history = _load_validated_session(sdir)
+    stdin_path = _session_stdin(session, sdir)
+    batch = session["batch"]
 
     frozen_exe = Path(session["frozen_baseline"])
     _verify_contained_binary(frozen_exe, sdir / "baseline", session["frozen_baseline_sha256"], "frozen baseline")
@@ -1536,7 +1749,11 @@ def _iterate_session_locked(
         error: str | None = None,
         abba: ABBAResult | None = None,
         cand_sha: str | None = None,
+        accepted_tier: str | None = None,
+        tier_gate: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        if ok and accepted_tier is None:
+            accepted_tier = "hardware"
         reverted = False
         revert_note = ""
         promoted = False
@@ -1555,10 +1772,19 @@ def _iterate_session_locked(
             session["incumbent_build_cmd"] = effective_build
             session["incumbent_build_cmd_sha256"] = effective_build_sha
             session["incumbent_correctness_mode"] = correctness_mode
+            session["incumbent_evidence_tier"] = accepted_tier
             _write_json_atomic(session_path, session)
             promoted = True
 
         coaching = _diagnose_iteration(abba, verdict)
+        if tier_gate and not tier_gate.get("passed"):
+            coaching.append("CPU-time gate not met: " + "; ".join(tier_gate.get("reasons") or []) + ".")
+        elif tier_gate and tier_gate.get("passed"):
+            coaching.append(
+                f"Accepted on CPU time (weaker than hardware evidence): CPU-time lower bound "
+                f"{tier_gate['cpu_time']['lower']:.4f} >= required {tier_gate['required_lower_bound']:.4f}; "
+                f"wall lower bound {tier_gate['wall']['lower']:.4f}. Run `confirm --evidence cpu-time` before shipping."
+            )
         if ok and build_recipe_changed:
             coaching.append(
                 "Build command differs from the session baseline; the win is confounded by the recipe change "
@@ -1590,7 +1816,13 @@ def _iterate_session_locked(
             "tolerance_evidence": tolerance_evidence,
             "parity_ok": parity_ok,
             "verdict": verdict,
-            "accepted": ok,
+            # `accepted` stays hardware-only for existing consumers; see accepted_tier.
+            "accepted": bool(ok and accepted_tier == "hardware"),
+            "accepted_tier": accepted_tier if ok else None,
+            "evidence": evidence,
+            "cpu_time_gate": tier_gate,
+            "batch": batch,
+            "stdin_sha256": (session.get("stdin") or {}).get("sha256"),
             "control_enabled": control,
             "rounds": rounds,
             "wall_speedup": abba.wall_speedup if (abba and abba.ok) else None,
@@ -1688,6 +1920,7 @@ def _iterate_session_locked(
             base_sample = exec_with_counters(
                 session["baseline_argv"], label="base_parity", cwd=work_cwd,
                 stdout_path=base_stdout_path, timeout_s=timeout_seconds, clean_outputs=clean_outputs,
+                stdin_path=stdin_path,
             )
             if base_sample.timed_out or base_sample.exit_code != session["baseline"]["exit_code"]:
                 return finish(
@@ -1707,6 +1940,7 @@ def _iterate_session_locked(
         cand_sample = exec_with_counters(
             session["candidate_argv"], label="cand_parity", cwd=work_cwd,
             stdout_path=cand_stdout, timeout_s=timeout_seconds, clean_outputs=clean_outputs,
+            stdin_path=stdin_path,
         )
         if cand_sample.timed_out or cand_sample.exit_code != session["baseline"]["exit_code"]:
             return finish(
@@ -1780,10 +2014,17 @@ def _iterate_session_locked(
             control=control, wait_quiet_s=wait_quiet_seconds, pin_cpu=pin_cpu,
             timeout_s=timeout_seconds, clean_outputs=clean_outputs,
             baseline_label=compared_label, candidate_label=f"iter_{iter_num:04d}",
+            stdin_path=stdin_path, batch=batch, max_rounds=max_rounds,
         )
     finally:
         _clean_files(clean_outputs)
+    try:
+        _session_stdin(session, sdir)
+    except ValueError as exc:
+        return finish(ok=False, verdict="INPUT_CHANGED", build_ok=True, build_ms=build_ms, parity_ok=True,
+                      error=f"frozen stdin changed during measurement: {exc}", abba=abba, cand_sha=cand_sha)
 
+    tier_gate: dict[str, Any] | None = None
     base_accept = accepts_optimization(abba, parity_passed=True)
     if base_accept:
         if control and rounds >= 5:
@@ -1795,6 +2036,15 @@ def _iterate_session_locked(
             accepted, verdict = False, "SCREENED_FASTER_UNCONFIRMED"
     elif not abba.ok:
         accepted, verdict = False, abba.verdict
+    elif evidence == "cpu-time" and not abba.pmu_ok:
+        tier_gate = cpu_time_tier_gate(abba, hunt_saw_pmu=bool(session.get("hunt_saw_pmu")))
+        if not control:
+            tier_gate["passed"] = False
+            tier_gate["reasons"].append("A/A controls are disabled (--no-control)")
+        if tier_gate["passed"]:
+            accepted, verdict = True, "ACCEPTED_CPU_TIME"
+        else:
+            accepted, verdict = False, "REJECTED_CPU_TIME_GATE"
     else:
         accepted, verdict = False, f"REJECTED_{abba.verdict}"
 
@@ -1802,6 +2052,8 @@ def _iterate_session_locked(
         ok=accepted, verdict=verdict, build_ok=True, build_ms=build_ms,
         parity_ok=True, error=None if abba.ok else "; ".join(abba.warnings) or abba.verdict,
         abba=abba, cand_sha=cand_sha,
+        accepted_tier=("cpu_time" if verdict == "ACCEPTED_CPU_TIME" else "hardware") if accepted else None,
+        tier_gate=tier_gate,
     )
 
 
@@ -1823,7 +2075,7 @@ def _abba_rss_energy(abba: ABBAResult) -> dict[str, float | None]:
 
 def _render_confirm_brief(report: dict[str, Any]) -> str:
     prim = report["primary"]
-    verdict = "SHIP_READY" if report["ship_ready"] else "NEEDS_WORK"
+    verdict = report.get("verdict") or ("SHIP_READY" if report["ship_ready"] else "NEEDS_WORK")
     lines: list[str] = [
         f"# CPU X-Ray Candidate Confirmation (`{verdict}`)",
         "",
@@ -1925,6 +2177,7 @@ def confirm_session(
     use_current_binary: bool = False,
     tolerance: dict[str, Any] | None = None,
     allow_build_change: bool = False,
+    evidence: str = "hardware",
 ) -> dict[str, Any]:
     """Independently vet a discovered candidate before shipping: fresh cumulative ABBA,
     held-out parity/non-regression checks, and differential/unit `--test-cmd` gates."""
@@ -1956,6 +2209,7 @@ def confirm_session(
                 use_current_binary=use_current_binary,
                 tolerance=tolerance,
                 allow_build_change=allow_build_change,
+                evidence=evidence,
             )
         finally:
             fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
@@ -1977,8 +2231,14 @@ def _confirm_session_locked(
     use_current_binary: bool,
     tolerance: dict[str, Any] | None,
     allow_build_change: bool,
+    evidence: str = "hardware",
 ) -> dict[str, Any]:
+    if evidence not in EVIDENCE_TIERS:
+        raise ValueError(f"evidence must be one of {', '.join(EVIDENCE_TIERS)}")
     session, _ = _load_validated_session(sdir)
+    stdin_path = _session_stdin(session, sdir)
+    batch = session["batch"]
+    hunt_saw_pmu = bool(session.get("hunt_saw_pmu"))
     frozen_exe = Path(session["frozen_baseline"])
     _verify_contained_binary(frozen_exe, sdir / "baseline", session["frozen_baseline_sha256"], "frozen baseline")
     if session["baseline_argv"][0] != str(frozen_exe):
@@ -2076,6 +2336,7 @@ def _confirm_session_locked(
             pbs = exec_with_counters(
                 session["baseline_argv"], label="confirm_primary_base", cwd=work_cwd,
                 stdout_path=prim_base_path, timeout_s=timeout_seconds, clean_outputs=clean_outputs,
+                stdin_path=stdin_path,
             )
             if pbs.timed_out or pbs.exit_code != session["baseline"]["exit_code"]:
                 prim_error = "frozen baseline re-run failed under typed tolerance"
@@ -2087,6 +2348,7 @@ def _confirm_session_locked(
         ps = exec_with_counters(
             prim_cand_argv, label="confirm_primary_parity", cwd=work_cwd,
             stdout_path=prim_stdout, timeout_s=timeout_seconds, clean_outputs=clean_outputs,
+            stdin_path=stdin_path,
         )
         if ps.timed_out or ps.exit_code != session["baseline"]["exit_code"]:
             prim_error = f"candidate exited with {ps.exit_code} (timed_out={ps.timed_out}): {ps.error or ''}"
@@ -2129,6 +2391,7 @@ def _confirm_session_locked(
 
     prim_abba: ABBAResult | None = None
     prim_passed = False
+    prim_cpu_gate: dict[str, Any] | None = None
     prim_res_stats: dict[str, float | None] = {}
     if prim_parity_ok:
         try:
@@ -2138,6 +2401,7 @@ def _confirm_session_locked(
                 control=control, wait_quiet_s=wait_quiet_seconds, pin_cpu=pin_cpu,
                 timeout_s=timeout_seconds, clean_outputs=clean_outputs,
                 baseline_label="baseline", candidate_label="candidate",
+                stdin_path=stdin_path, batch=batch,
             )
         finally:
             _clean_files(clean_outputs)
@@ -2147,17 +2411,24 @@ def _confirm_session_locked(
             and accepts_optimization(prim_abba, parity_passed=True)
             and uncertainty_supports_gain(prim_abba)
         )
+        if evidence == "cpu-time" and not prim_abba.pmu_ok:
+            prim_cpu_gate = cpu_time_tier_gate(prim_abba, hunt_saw_pmu=hunt_saw_pmu)
+            if not control:
+                prim_cpu_gate["passed"] = False
+                prim_cpu_gate["reasons"].append("A/A controls are disabled (--no-control)")
         if prim_abba.ok and 1.0 < prim_abba.cycle_reduction_ratio < 1.08:
             advisories.append(
                 f"Small gain ({prim_abba.cycle_reduction_ratio:.3f}x cycles): verify robustness to code layout "
                 "(e.g. `-falign-loops=64` or shifted link order) before attributing to microarchitecture."
             )
-        if not prim_passed and prim_error is None:
-            prim_error = "; ".join(prim_abba.warnings) or prim_abba.verdict
+        if not prim_passed and prim_error is None and not (prim_cpu_gate and prim_cpu_gate["passed"]):
+            prim_error = "; ".join((prim_cpu_gate or {}).get("reasons") or []) or "; ".join(prim_abba.warnings) \
+                or prim_abba.verdict
 
     primary_summary: dict[str, Any] = {
         "parity_ok": prim_parity_ok,
         "passed": prim_passed,
+        "cpu_time_gate": prim_cpu_gate,
         "error": prim_error,
         "resource_stats": prim_res_stats,
         "abba": prim_abba.to_dict() if prim_abba else None,
@@ -2182,9 +2453,12 @@ def _confirm_session_locked(
         ho_err: str | None = None
         ho_abba: ABBAResult | None = None
         ho_passed = False
+        ho_cpu_gate: dict[str, Any] | None = None
+        ho_batch = 1
         ho_verdict = "PARITY_FAILED"
         try:
-            bs = exec_with_counters(ho_base_argv, label=f"ho_{idx}_base", cwd=work_cwd, stdout_path=b_out_f, timeout_s=timeout_seconds)
+            bs = exec_with_counters(ho_base_argv, label=f"ho_{idx}_base", cwd=work_cwd, stdout_path=b_out_f,
+                                    timeout_s=timeout_seconds, stdin_path=stdin_path)
             ho_post = _snapshot_paths(ho_cands)
             for p in ho_cands:
                 ex0, sz0, mt0, ino0, _ = ho_pre[p]
@@ -2202,10 +2476,13 @@ def _confirm_session_locked(
             if bs.timed_out or bs.exit_code != 0:
                 ho_err = f"held-out baseline failed (exit={bs.exit_code}, timed_out={bs.timed_out})"
             else:
+                # Batch per case: one session-wide N could make a long held-out case time out.
+                ho_batch = _auto_batch(bs.wall_ms) if batch > 1 else 1
                 base_stdout_sha = _sha256(b_out_f)
                 cs = exec_with_counters(
                     ho_cand_argv, label=f"ho_{idx}_cand", cwd=work_cwd,
                     stdout_path=c_out_f, timeout_s=timeout_seconds, clean_outputs=ho_clean,
+                    stdin_path=stdin_path,
                 )
                 if cs.timed_out or cs.exit_code != bs.exit_code:
                     ho_err = f"held-out candidate failed (exit={cs.exit_code}, timed_out={cs.timed_out})"
@@ -2247,9 +2524,16 @@ def _confirm_session_locked(
                     control=control, wait_quiet_s=wait_quiet_seconds, pin_cpu=pin_cpu,
                     timeout_s=timeout_seconds, clean_outputs=ho_clean,
                     baseline_label=f"ho_{idx}_base", candidate_label=f"ho_{idx}_cand",
+                    stdin_path=stdin_path, batch=ho_batch,
                 )
             finally:
                 _clean_files(ho_clean)
+            if evidence == "cpu-time" and ho_abba is not None and not ho_abba.pmu_ok:
+                ho_cpu_gate = cpu_time_nonregression_gate(ho_abba, hunt_saw_pmu=hunt_saw_pmu,
+                                                          min_ratio=min_held_out_ratio)
+                if not control:
+                    ho_cpu_gate["passed"] = False
+                    ho_cpu_gate["reasons"].append("A/A controls are disabled (--no-control)")
             ho_passed = bool(
                 ho_abba.ok and ho_abba.pmu_ok and ho_abba.residency_known
                 and ho_abba.quiet_for_timing
@@ -2261,6 +2545,9 @@ def _confirm_session_locked(
             )
             if ho_passed:
                 ho_verdict = "HELD_OUT_FASTER" if ho_abba.verdict == "VERIFIED_FASTER" else "HELD_OUT_NONREGRESSION"
+            elif ho_cpu_gate is not None:
+                ho_verdict = ("HELD_OUT_NONREGRESSION_CPU_TIME" if ho_cpu_gate["passed"]
+                              else "HELD_OUT_CPU_TIME_GATE_FAILED")
             elif not ho_abba.ok:
                 ho_verdict = ho_abba.verdict
             elif ho_abba.wall_speedup < min_held_out_ratio or ho_abba.cycle_reduction_ratio < min_held_out_ratio:
@@ -2272,6 +2559,8 @@ def _confirm_session_locked(
             "args_str": raw_args,
             "parity_ok": ho_parity,
             "passed": ho_passed,
+            "cpu_time_gate": ho_cpu_gate,
+            "batch": ho_batch,
             "verdict": ho_verdict,
             "wall_speedup": ho_abba.wall_speedup if (ho_abba and ho_abba.ok) else None,
             "cycle_reduction_ratio": ho_abba.cycle_reduction_ratio if (ho_abba and ho_abba.ok and ho_abba.pmu_ok) else None,
@@ -2316,17 +2605,38 @@ def _confirm_session_locked(
 
     ho_pass_count = sum(1 for h in held_out_results if h["passed"])
     test_pass_count = sum(1 for t in test_results if t["passed"])
-    ship_ready = bool(
-        prim_passed
-        and ho_pass_count == len(held_out_results)
-        and test_pass_count == len(test_results)
+    gates_ok = bool(
+        test_pass_count == len(test_results)
         and not (build_recipe_changed and not allow_build_change)
     )
+    try:
+        _session_stdin(session, sdir)
+    except ValueError as exc:
+        gates_ok = False
+        advisories.append(f"Frozen stdin changed during confirmation: {exc}")
+    # SHIP_READY (and exit 0 without --evidence cpu-time) stays hardware-only.
+    ship_ready = bool(prim_passed and ho_pass_count == len(held_out_results) and gates_ok)
+    ship_ready_cpu_time = bool(
+        not ship_ready and evidence == "cpu-time" and gates_ok
+        and prim_cpu_gate is not None and prim_cpu_gate["passed"]
+        and all(h["passed"] or (h.get("cpu_time_gate") or {}).get("passed") for h in held_out_results)
+    )
+    ship_ready_tier = "hardware" if ship_ready else ("cpu_time" if ship_ready_cpu_time else None)
+    if ship_ready_cpu_time:
+        advisories.append("SHIP_READY_CPU_TIME: gates passed on task-clock CPU time with A/A controls and a "
+                          "wall-time co-gate, not on hardware counters. Re-run confirm on a host with a PMU "
+                          "for hardware-grade evidence.")
     advisories.append("Warm-cache execution measured; cold-disk/first-touch I/O regimes are not established unless explicitly tested.")
 
     report: dict[str, Any] = {
         "ok": True,
         "ship_ready": ship_ready,
+        "ship_ready_tier": ship_ready_tier,
+        "verdict": {"hardware": "SHIP_READY", "cpu_time": "SHIP_READY_CPU_TIME"}.get(ship_ready_tier or "",
+                                                                                     "NEEDS_WORK"),
+        "evidence": evidence,
+        "batch": batch,
+        "stdin": session.get("stdin"),
         "session_dir": str(sdir),
         "baseline_binary": str(frozen_exe),
         "baseline_sha256": session["frozen_baseline_sha256"],
@@ -2363,8 +2673,13 @@ def session_status(session_dir: str | Path) -> dict[str, Any]:
     """Return a concise overview of a ``hunt`` session and all recorded iterations."""
     sdir = Path(session_dir).resolve(strict=True)
     session, history = _load_validated_session(sdir)
-    accepted = [h for h in history if h.get("accepted")]
-    best = max(accepted, key=lambda h: h.get("cycle_reduction_ratio") or 0.0) if accepted else None
+    accepted = [h for h in history if h.get("accepted") or h.get("accepted_tier")]
+    # The promoted incumbent is the best by construction: each promotion beat the
+    # previous incumbent. Ranking by cycles would be arbitrary for CPU-time rows.
+    best_iter = session.get("incumbent_iteration") or session.get("best_iteration")
+    best = next((h for h in history if h.get("iter") == best_iter), None) if best_iter else None
+    if best is None and accepted:
+        best = accepted[-1]
     return {
         "ok": True,
         "session_dir": str(sdir),

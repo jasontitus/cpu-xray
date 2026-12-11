@@ -25,6 +25,7 @@ import functools
 import glob
 import math
 import os
+import stat
 from pathlib import Path
 import re
 import shutil
@@ -167,6 +168,17 @@ def is_perf_data(path: str | Path) -> bool:
 # Recording and parsing
 # ---------------------------------------------------------------------------
 
+def _open_regular_stdin(path: str | Path):
+    """Open a workload input like `cpu_runner --stdin`: regular file, no final symlink."""
+    fd = os.open(str(Path(path).absolute()), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | os.O_NONBLOCK)
+    handle = os.fdopen(fd, "rb")
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        handle.close()
+        raise OSError(f"stdin is not a regular file: {path}")
+    os.set_blocking(fd, True)
+    return handle
+
+
 def record_command(
     argv: list[str],
     output: Path,
@@ -178,6 +190,7 @@ def record_command(
     call_graph: str = "dwarf",
     env: dict[str, str] | None = None,
     clean_outputs: list[Path] | None = None,
+    stdin_path: str | Path | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
     """Launch `argv` under `perf record`; stop recording after warmup + seconds.
 
@@ -205,10 +218,15 @@ def record_command(
         for out_p in clean_outputs:
             safe_unlink_regular(out_p)
     started = time.monotonic()
-    proc = subprocess.Popen(command, cwd=str(cwd) if cwd is not None else None,
-                            stdin=subprocess.DEVNULL,
-                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
-                            start_new_session=True, env={**os.environ, **env} if env else None)
+    stdin_handle = _open_regular_stdin(stdin_path) if stdin_path is not None else None
+    try:
+        proc = subprocess.Popen(command, cwd=str(cwd) if cwd is not None else None,
+                                stdin=stdin_handle if stdin_handle is not None else subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+                                start_new_session=True, env={**os.environ, **env} if env else None)
+    finally:
+        if stdin_handle is not None:
+            stdin_handle.close()
     interrupted = False
     try:
         try:
@@ -825,6 +843,7 @@ def discover_hotspots_perf(
     env: dict[str, str] | None = None,
     clean_outputs: list[Path] | None = None,
     timeout_s: float | None = None,
+    stdin_path: str | Path | None = None,
 ) -> HotspotReport:
     """Linux equivalent of `/usr/bin/sample` discovery, using `perf record`.
 
@@ -838,7 +857,8 @@ def discover_hotspots_perf(
     warnings = ["COUNTER_SCOPE: counters cover a separate whole-process run, not the sampled interval."]
     probe_timeout = timeout_s if timeout_s is not None else max(30.0, warmup_seconds + sample_seconds * 10.0)
     counters = exec_with_counters(argv, label="profile_probe", cwd=cwd,
-                                  timeout_s=probe_timeout, env=env, clean_outputs=clean_outputs)
+                                  timeout_s=probe_timeout, env=env, clean_outputs=clean_outputs,
+                                  stdin_path=stdin_path)
     if counters.exit_code != 0:
         return HotspotReport(mode="perf", total_weight=0.0, weight_unit="samples", exec_counters=counters,
                              warnings=[f"Target command exited with code {counters.exit_code}"])
@@ -874,7 +894,7 @@ def discover_hotspots_perf(
         caps, record_warnings = record_command(
             resolved, data, cwd=cwd, sample_seconds=sample_seconds,
             warmup_seconds=warmup_seconds, call_graph=call_graph, env=perf_env,
-            clean_outputs=clean_outputs)
+            clean_outputs=clean_outputs, stdin_path=stdin_path)
         warnings.extend(record_warnings)
         script = None
         if data.exists():

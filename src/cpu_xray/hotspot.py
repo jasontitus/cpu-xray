@@ -580,10 +580,13 @@ def discover_hotspots_live(
     env: dict[str, str] | None = None,
     clean_outputs: list[Path] | None = None,
     timeout_s: float | None = None,
+    stdin_path: str | Path | None = None,
 ) -> HotspotReport:
     """Measure whole-process counters separately, then sample one PID after an explicit startup delay.
 
     On Linux the sampler is `perf record` (see `linux_perf.discover_hotspots_perf`).
+    `stdin_path` is supported on Linux only; elsewhere it is rejected rather than
+    profiling a workload that reads an empty input.
     """
     if platform.system() == "Linux":
         from .linux_perf import discover_hotspots_perf
@@ -591,7 +594,10 @@ def discover_hotspots_live(
         return discover_hotspots_perf(argv, cwd=cwd, sample_seconds=sample_seconds, top_k=top_k,
                                       include_system=include_system, warmup_seconds=warmup_seconds,
                                       call_graph=call_graph, trace_output=trace_output,
-                                      env=env, clean_outputs=clean_outputs, timeout_s=timeout_s)
+                                      env=env, clean_outputs=clean_outputs, timeout_s=timeout_s,
+                                      stdin_path=stdin_path)
+    if stdin_path is not None:
+        raise ValueError("live sampling with --stdin is supported on Linux only")
     sample_seconds = max(1, int(sample_seconds))
     if not math.isfinite(warmup_seconds) or warmup_seconds < 0:
         raise ValueError("warmup_seconds must be finite and nonnegative")

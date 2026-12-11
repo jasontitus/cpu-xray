@@ -38,7 +38,7 @@ status. Items are ordered by priority.
 
 - **P0.1 Flaky test.** Assert only on code text. *Done.*
 - **P0.2 CI.** GitHub Actions workflow running the unit suite on Ubuntu with
-  clang, llvm and valgrind installed. *Planned.*
+  clang, llvm and valgrind installed. *Done.*
 
 ### P1. Useful results on ordinary hosts
 
@@ -52,25 +52,35 @@ status. Items are ordered by priority.
   *Risk:* downstream code that string-matches verdicts. Audit all consumers.
 - **P1.2 Readable briefs.** Turn-2 briefs show the CPU-time ratio, interval,
   A/A resolution and verdict, rounded to 4 significant digits, and a one-line
-  interpretation ("slower, resolved", "inside A/A noise", ...).
+  interpretation ("slower, resolved", "inside A/A noise", ...). *Done.*
 - **P1.3 Evidence tiers for acceptance.** `iterate` and `confirm` take
-  `--evidence {auto,hardware,cpu-time}` (default `auto`).
-  - `hardware`: existing gate (`accepts_optimization` + paired uncertainty).
-  - `cpu-time`: allowed only when the measurement has **no** hardware counters
-    (a host with a PMU must use them). Requires fixed work, at least 5 rounds,
-    both A/A controls run and *passed* on CPU time, a quiet host at start and
-    end, a candidate paired interval with `lower ≥ max(1.02, 1 + A/A
-    resolution)`, and `CPU_TIME_FASTER` after the control check.
-  - `auto`: `hardware` when the measurement carried PMU counters, else `cpu-time`.
-  The iteration verdict names the tier (`ACCEPTED` stays hardware-only;
-  `ACCEPTED_CPU_TIME` for the weaker tier). Promotion records
-  `incumbent_evidence_tier`; `confirm` reports the weakest tier along the
-  promotion chain and reaches `SHIP_READY` only when every gate passes at a tier
-  allowed by its own `--evidence`. PR dossiers state the tier.
-  *Risks:* tier downgrade on a PMU host where counters vanish mid-run (handled:
-  the existing mixed-evidence `CONTROL_FAILED` rule); shared-VM bias that A/A
-  controls do not see (layout, P1.7); multiple-iteration selection bias
-  (mitigated by mandatory `confirm` against the original baseline).
+  `--evidence {hardware,cpu-time}` (default `hardware`; there is no `auto`,
+  per design review 1).
+  - `hardware`: existing gate (`accepts_optimization` + paired uncertainty),
+    unchanged.
+  - `cpu-time` (opt-in, weaker): allowed only when no hardware counters were
+    seen in `hunt`, in any sample, or in either A/A control. Requires fixed
+    work, at least 6 rounds, both A/A controls with a Student-t resolution
+    ≤ 25%, hypervisor steal ≤ 2% in the run and both controls, a quiet host,
+    a paired-round Student-t interval on CPU time with
+    `lower ≥ max(threshold, 1 + A/A resolution)`, and a wall-time co-gate
+    (`lower > 1`, point ratio ≥ 1.01) so that trading CPU for waiting cannot
+    pass. With adaptive rounds the intervals use the corrected per-look level
+    and the sequential decision must be `gain`.
+  - The 25% A/A cap is a sanity check only. Drift between identical runs is
+    already charged to the candidate by raising the required lower bound;
+    using A/A "interval excludes 1.0" as a veto rejected a real 12× win in the
+    dogfood (2.6% drift on a shared VM).
+  The iteration verdict names the tier: `accepted`/`ACCEPTED` stay
+  hardware-only; the weaker tier reports `ACCEPTED_CPU_TIME` (or
+  `REJECTED_CPU_TIME_GATE` with reasons) plus `accepted_tier`. Promotion records
+  `incumbent_evidence_tier`. `confirm --evidence cpu-time` requires CPU-time
+  non-regression gates on the primary and held-out cases and reports
+  `SHIP_READY_CPU_TIME` (`ship_ready` stays false). PR dossiers state the tier.
+  CLI exit status is 0 for either tier's success.
+  *Risks:* shared-VM bias that A/A controls do not see (layout, P1.7);
+  multiple-iteration selection bias (mitigated by `confirm` against the
+  original baseline). *Done.*
 - **P1.4 Instruction-count fallback for discovery.** When live sampling yields
   no actionable hotspot on Linux and Valgrind exists, `hunt` ranks functions by
   Cachegrind instruction counts (`profile_mode: cachegrind_instructions`).
@@ -78,14 +88,14 @@ status. Items are ordered by priority.
   brief says so. Hotspot rows are kept only when their source file exists
   (system libraries built without paths are excluded).
   *Risks:* memory-bound code ranks low by instruction share; AVX-512 binaries
-  cannot run (reported).
+  cannot run (reported). *Done* (rows are kept only inside the project roots).
 - **P1.5 Instruction/branch deltas in iteration feedback.** When the
   measurement has no PMU and Valgrind exists, `iterate --simulate auto` runs
   Cachegrind on the candidate and on the compared binary (cached per binary
   SHA-256 in the session) and adds Ir/branch/mispredict/D1-miss ratios plus the
   top function deltas to the result and brief. `auto` skips workloads whose
   native run exceeds 2 s (Cachegrind is 20–100× slower); `always`/`never`
-  override. Diagnostic only.
+  override. Diagnostic only. *Next.*
 - **P1.6 Adaptive rounds.** `--max-rounds N` (>= `--rounds`) on `abba`,
   `iterate`, `confirm`. After `--rounds` complete rounds, interim looks happen on
   a fixed schedule (each look roughly 1.5× the previous round count, capped at
@@ -97,7 +107,9 @@ status. Items are ordered by priority.
   interval and gates are then computed as today. The primary metric is cycles
   with a PMU, else task-clock. A/A controls run at `--rounds`.
   *Risks:* optional stopping bias (bounded by the correction), bootstrap
-  instability at small n (min 5 rounds kept), runtime cap.
+  instability at small n (Student-t intervals replace the bootstrap for
+  stopping decisions), runtime cap. *Done:* looks use even round counts; the
+  decision combines the gate metric with the wall-time co-gate.
 - **P1.7 Layout and environment noise controls.** `abba --layout-control`:
   the A/A control runs the baseline under different environment sizes
   (padding variable of 0–4 KiB) to expose stack-alignment sensitivity, and on
@@ -109,24 +121,28 @@ status. Items are ordered by priority.
   is under 80 ms (target ≈300 ms per sample) and stores it in the session for
   `iterate`/`confirm`. Startup cost is measured, not hidden: it is part of each
   run. *Risks:* output files are cleaned between batch members; stdout parity
-  still uses a single run.
+  still uses a single run. *Done:* any failing member fails the sample;
+  `confirm` re-derives the batch per held-out case.
 - **P1.9 `cpu-xray doctor`.** Reports available tools (perf and its paranoid
   level, hardware PMU, Valgrind, clang, llvm-mca, llvm-symbolizer, xctrace),
   which evidence tier `iterate` can reach on this host, and what to install.
+  *Done.*
 
 ### P2. Measure more than CPU time
 
-- **P2.1 Piped input.** `cpu_runner exec --stdin FILE`; `--stdin` on `hunt`,
+- **P2.1 Stdin from a file.** `cpu_runner exec --stdin FILE`; `--stdin` on `hunt`,
   `abba`, `simulate`, recorded in the session. *Risks:* the file must be
   regular, opened without following symlinks, and hashed at `hunt` so a changed
-  input is detected.
+  input is detected. *Done:* `hunt` freezes a read-only copy in the session,
+  verified before and after each measurement (`INPUT_CHANGED`). Without stdin,
+  commands now read an empty stdin instead of inheriting the caller's.
 - **P2.2 Memory and allocations.** `cpu-xray memory -- cmd`: Valgrind DHAT
   summary (allocation count, bytes allocated, peak heap, top allocation sites)
   plus page faults from the runner. Peak RSS becomes a reported non-regression
   check in `iterate` (warning when the candidate's median peak RSS grows > 10%).
 - **P2.3 System calls, I/O and threads.** Runner reports voluntary/involuntary
   context switches and page faults from `wait4`; `iterate` flags I/O-bound runs
-  (CPU time / wall < 0.7 for single-threaded runs). `strace -c` summary when
+  (CPU time / wall < 0.7 for single-threaded runs). Runner counters: *done*. `strace -c` summary when
   available. Thread-count sweeps are documented as `confirm --held-out` cases.
 - **P2.4 Startup analysis.** Python `-X importtime` aggregation for Python CLIs
   (`cpu-xray startup -- python3 tool.py`), and dynamic-linker statistics
@@ -162,3 +178,32 @@ status. Items are ordered by priority.
 ## Review log
 
 Adversarial reviews of designs and diffs are recorded here with dispositions.
+
+### Design review 1 (independent reviewer, before implementation of P1.3–P2.1)
+
+| Finding | Severity | Disposition |
+|---|---|---|
+| SLOWER/SMALL_GAIN wording claims a magnitude the interval does not show | should-fix | Fixed: "resolved slower/faster; not shown to exceed the threshold". |
+| Brief mixes median ratio with a paired-mean interval | nit | Fixed: CPU-time evidence reports `paired_ratio`; briefs show it. |
+| CPU-time tier has no wall-time co-gate (sleeping/fewer threads/IPC lowers CPU time but is slower) | blocker | Adopted: tier also requires paired wall interval lower bound > 1 and wall speedup ≥ 1.01. |
+| `auto` silently reuses `ACCEPTED`/`SHIP_READY`/exit 0 | blocker | Adopted: `accepted`, `ACCEPTED`, `SHIP_READY` stay hardware-only. The weaker tier is opt-in with `--evidence cpu-time` and reports `ACCEPTED_CPU_TIME` / `SHIP_READY_CPU_TIME` plus `accepted_tier`. No `auto`. |
+| Percentile bootstrap under-covers at n=5 (≈0.63× a t-interval) | blocker | Adopted: the CPU-time tier uses a Student-t interval on per-round log ratios and needs ≥ 6 rounds. Existing bootstrap fields are kept for compatibility. |
+| PMU presence decided per measurement; counters can vanish | should-fix | Adopted: tier is ineligible if any sample (including controls) has PMU counters, or if `hunt` saw counters; both A/A phases must be present and pass. |
+| Held-out cases have no CPU-time gate | should-fix | Adopted: CPU-time tier requires held-out CPU-time interval lower bound ≥ `--min-held-out-ratio`. |
+| Quiet host judged by loadavg only; steal invisible | should-fix | Adopted: ABBA records `/proc/stat` steal share over the run; tier fails above 2%. |
+| `session_status` picks best by cycles (0 for CPU-time rows) | should-fix | Adopted: best = promoted incumbent. |
+| Cachegrind fallback: "file exists" admits system headers and rejects relative paths | should-fix | Adopted: resolve relative paths against repo and cwd; require the file inside the repo (or cwd when no repo). |
+| Cachegrind counts are exclusive; libc time disappears | should-fix | Partly: brief reports the instruction share outside the project. Callgrind inclusive ranking deferred. |
+| ISA dispatch differs under Valgrind | should-fix | Adopted: warning in the brief. |
+| Fallback has no time cap | should-fix | Adopted: skipped when one native run exceeds 4 s; timeout ≤ 600 s. |
+| Simulation cache key too narrow | should-fix | Adopted: key = binary hash, argv, cwd, stdin hash, Valgrind version. |
+| Adaptive rounds: final uncorrected look breaks the 5% claim; bootstrap bounded by sample extremes | blocker ×2 | Adopted: all looks, including the last, use t-intervals at the Bonferroni level `1 − 0.05/K`; adaptive acceptance uses those corrected intervals. |
+| Stopping metric differs from the gate | should-fix | Adopted: stop only when every gate metric is decisive (all lower bounds above the threshold, or any upper bound below it). |
+| Looks at odd round counts unbalance ABBA/BAAB | nit | Adopted: looks only at even round counts. |
+| Timed runs send stdout to /dev/null while parity writes a file (grep behaves like -q) | should-fix (pre-existing) | Adopted: timed samples write stdout to a scratch regular file. |
+| Batching: RSS must be max, residency cycle-weighted, any failing member fails, timeout scales; per-case N | should-fix | Adopted. |
+| stdin input can be modified by a candidate; check-then-use | blocker | Adopted: `hunt` copies the input read-only into the session, hashes it, and every run uses that copy; iterate/confirm re-hash before measuring. |
+| A regular file is not a pipe | should-fix | Adopted in wording: the item is "stdin from a file". Pipe mode deferred. |
+| `SESSION_VERSION` not bumped → older tools ignore new fields | should-fix | Adopted: version bump; older sessions load with stdin=None, batch=1, tier=hardware. |
+| Layout padding only in A/A is lopsided | should-fix | Adopted for P1.7: padding varies per round in both control and candidate ABBA, same value within a round. |
+| ≥0.98 per-case gate on point estimates; false-accept rate needs many A/A trials | nit | Noted for P3.1/P4.1. |

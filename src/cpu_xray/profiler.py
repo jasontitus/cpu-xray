@@ -14,8 +14,11 @@ import stat
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any
+
+from .stats import t_interval_on_logs
 
 HERE = Path(__file__).resolve().parent
 RUNNER_SRC = HERE / "native" / "cpu_runner.c"
@@ -142,6 +145,7 @@ class ExecSample:
     voluntary_ctx_switches: int | None = None
     involuntary_ctx_switches: int | None = None
     stdin_redirected: bool = False
+    batch: int = 1
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -176,6 +180,14 @@ class ABBAResult:
     # `verdict` or the acceptance gate, which require hardware cycles.
     cpu_time_evidence: dict[str, Any] = field(default_factory=dict)
     pinned_cpus: str | None = None
+    # Share of all host CPU time stolen by the hypervisor during the timed rounds
+    # (/proc/stat), invisible to loadavg. None where unavailable.
+    host_steal_fraction: float | None = None
+    batch: int = 1
+    stdin_path: str | None = None
+    # Sequential-stopping record when max_rounds is set; acceptance then also
+    # requires its Bonferroni-corrected decision to be "gain".
+    sequential: dict[str, Any] | None = None
 
     def compute_uncertainty(self) -> dict[str, Any]:
         """Refresh paired-round diagnostics without changing the existing acceptance gates.
@@ -209,6 +221,108 @@ class ABBAResult:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+CPU_TIME_TIER_MIN_ROUNDS = 6
+CPU_TIME_TIER_MAX_STEAL = 0.02
+# Sanity cap only: the candidate must already clear 1 + A/A resolution, so a
+# noisy A/A raises the bar instead of vetoing. Above this the host is unusable.
+CPU_TIME_TIER_MAX_AA_RESOLUTION = 0.25
+
+
+def _cpu_tier_common(result: ABBAResult | None, *, hunt_saw_pmu: bool) -> tuple[list[str], dict[str, Any]]:
+    """Checks shared by the CPU-time acceptance and non-regression gates."""
+    reasons: list[str] = []
+    info: dict[str, Any] = {}
+    if result is None or not result.ok:
+        return ["measurement did not complete"], info
+    if not result.fixed_work:
+        reasons.append("equal fixed work was not attested")
+    if hunt_saw_pmu or result.pmu_ok or any(sample.pmu_ok for sample in result.samples):
+        reasons.append("hardware counters are available on this host; the hardware gate applies")
+    evidence = result.cpu_time_evidence or {}
+    controls = evidence.get("aa_controls") or {}
+    if set(controls) != {"before", "after"}:
+        reasons.append("both before and after A/A controls are required")
+    for phase, control in controls.items():
+        if control.get("pmu_seen"):
+            reasons.append(f"hardware counters appeared in the {phase} A/A control")
+        # A/A drift is absorbed into the bar the candidate must clear (resolution
+        # below); it only vetoes when the host is too unstable to be useful.
+        # "Interval contains 1.0" is not used as a veto: with many rounds any tiny
+        # drift fails it, and two such tests reject ~10% of clean hosts.
+        resolution = control.get("t_resolution")
+        if resolution is None:
+            reasons.append(f"{phase} A/A control has no Student-t interval")
+        elif resolution > CPU_TIME_TIER_MAX_AA_RESOLUTION:
+            reasons.append(f"{phase} A/A drift ±{100 * resolution:.1f}% exceeds "
+                           f"±{100 * CPU_TIME_TIER_MAX_AA_RESOLUTION:.0f}%: host too unstable")
+        steal = control.get("host_steal_fraction")
+        if steal is None or steal > CPU_TIME_TIER_MAX_STEAL:
+            reasons.append(f"{phase} A/A control steal share unavailable or above "
+                           f"{100 * CPU_TIME_TIER_MAX_STEAL:.0f}%")
+    if not result.quiet_for_timing:
+        reasons.append("host was not quiet at the start and end of timing")
+    if result.host_steal_fraction is None:
+        reasons.append("hypervisor steal share is unavailable (/proc/stat)")
+    elif result.host_steal_fraction > CPU_TIME_TIER_MAX_STEAL:
+        reasons.append(f"hypervisor steal {100 * result.host_steal_fraction:.2f}% exceeds "
+                       f"{100 * CPU_TIME_TIER_MAX_STEAL:.0f}%")
+    if result.rounds < CPU_TIME_TIER_MIN_ROUNDS:
+        reasons.append(f"at least {CPU_TIME_TIER_MIN_ROUNDS} complete rounds are required")
+    base = [s for i, s in enumerate(result.samples) if (i % 4 in (0, 3)) == (i // 4 % 2 == 0)]
+    cand = [s for i, s in enumerate(result.samples) if (i % 4 in (0, 3)) != (i // 4 % 2 == 0)]
+    level = 0.95
+    if result.sequential and result.sequential.get("enabled"):
+        level = float(result.sequential.get("per_look_confidence") or 0.95)
+    for metric, attribute in (("cpu_time", "task_clock_ms"), ("wall", "wall_ms")):
+        logs = round_log_ratios(base, cand, attribute)
+        info[metric] = t_interval_on_logs(logs, level) if len(logs) == result.rounds else None
+        if info[metric] is None:
+            reasons.append(f"{metric}: no complete paired Student-t interval")
+    resolutions = [c.get("t_resolution") for c in controls.values()]
+    info["aa_resolution"] = max(resolutions) if resolutions and all(r is not None for r in resolutions) else None
+    info["confidence"] = level
+    return reasons, info
+
+
+def cpu_time_tier_gate(result: ABBAResult | None, *, hunt_saw_pmu: bool,
+                       threshold: float = 1.02) -> dict[str, Any]:
+    """Acceptance on CPU time for hosts without a hardware PMU (opt-in; weaker than hardware).
+
+    Requires: no hardware counters anywhere (hunt, samples, controls); both A/A
+    controls with Student-t resolution <= 25% (it raises the bar); quiet host and hypervisor steal
+    <= 2%; >= 6 rounds; CPU-time interval lower bound >= max(threshold, 1 + A/A
+    resolution); and a wall-time co-gate (interval lower bound > 1, paired
+    estimate >= 1.01), so a candidate that sleeps, blocks or uses fewer threads
+    cannot pass on CPU time alone. After sequential stopping, the intervals use
+    the Bonferroni-corrected level and the sequential decision must be "gain".
+    """
+    reasons, info = _cpu_tier_common(result, hunt_saw_pmu=hunt_saw_pmu)
+    cpu, wall, resolution = info.get("cpu_time"), info.get("wall"), info.get("aa_resolution")
+    required = max(threshold, 1.0 + (resolution or 0.0))
+    if resolution is None and "both before and after A/A controls are required" not in reasons:
+        reasons.append("A/A resolution is unavailable")
+    if cpu and cpu["lower"] < required:
+        reasons.append(f"CPU-time lower bound {cpu['lower']:.4f} < required {required:.4f}")
+    if wall and (wall["lower"] <= 1.0 or wall["ratio"] < 1.01):
+        reasons.append(f"wall-time co-gate failed (paired {wall['ratio']:.4f}, lower bound {wall['lower']:.4f})")
+    if result is not None and result.sequential and result.sequential.get("enabled") \
+            and result.sequential.get("decision") != "gain":
+        reasons.append("sequential stopping did not reach a corrected gain decision")
+    return {"tier": "cpu_time", "passed": not reasons, "required_lower_bound": required,
+            "reasons": reasons, **info}
+
+
+def cpu_time_nonregression_gate(result: ABBAResult | None, *, hunt_saw_pmu: bool,
+                                min_ratio: float) -> dict[str, Any]:
+    """Held-out non-regression on CPU time: CPU and wall interval lower bounds >= min_ratio."""
+    reasons, info = _cpu_tier_common(result, hunt_saw_pmu=hunt_saw_pmu)
+    for metric in ("cpu_time", "wall"):
+        interval = info.get(metric)
+        if interval and interval["lower"] < min_ratio:
+            reasons.append(f"{metric} lower bound {interval['lower']:.4f} < {min_ratio:.4f}")
+    return {"tier": "cpu_time", "passed": not reasons, "min_ratio": min_ratio, "reasons": reasons, **info}
 
 
 def accepts_optimization(result: ABBAResult | None, *, parity_passed: bool) -> bool:
@@ -340,7 +454,13 @@ def _paired_round_uncertainty(result: ABBAResult) -> dict[str, Any]:
 
 
 def uncertainty_supports_gain(result: ABBAResult) -> bool:
-    """Additional evidence gate, never a substitute for accepts_optimization or confirmation."""
+    """Additional evidence gate, never a substitute for accepts_optimization or confirmation.
+
+    After sequential stopping the uncorrected 95% interval was looked at
+    repeatedly, so the corrected sequential decision must also be a gain.
+    """
+    if result.sequential and result.sequential.get("enabled") and result.sequential.get("decision") != "gain":
+        return False
     diagnostic = result.uncertainty
     if (result.ok is not True or result.pmu_ok is not True or not isinstance(diagnostic, dict)
             or diagnostic.get("available") is not True
@@ -519,6 +639,72 @@ def _rusage_int(raw: dict[str, Any], key: str) -> int | None:
     return value
 
 
+def _interpolated(sorted_values: list[float], fraction: float) -> float:
+    position = fraction * (len(sorted_values) - 1)
+    low = int(position)
+    high = min(low + 1, len(sorted_values) - 1)
+    return sorted_values[low] + (sorted_values[high] - sorted_values[low]) * (position - low)
+
+
+def round_log_ratios(base: list[ExecSample], cand: list[ExecSample], attribute: str) -> list[float]:
+    """Per-round log(gmean(baseline) / gmean(candidate)); each ABBA round holds two of each.
+
+    Rounds with a missing or non-positive value are skipped, so callers must check
+    the count against the rounds they expect.
+    """
+    logs: list[float] = []
+    for index in range(0, min(len(base), len(cand)) - 1, 2):
+        pair_b, pair_c = base[index:index + 2], cand[index:index + 2]
+        values = [getattr(sample, attribute, None) for sample in (*pair_b, *pair_c)]
+        if len(values) != 4 or not all(_positive_finite(v) for v in values):
+            continue
+        logs.append((_log_ratio(values[0], values[2]) + _log_ratio(values[1], values[3])) / 2.0)
+    return logs
+
+
+def exec_batch(argv: list[str], batch: int, *, label: str, **kwargs: Any) -> ExecSample:
+    """Run `argv` `batch` times back to back and aggregate them into one sample.
+
+    Times, cycles, instructions, CPU time, energy and fault/switch counts are
+    summed; peak RSS is the maximum; P-core share is cycle-weighted. Any member
+    that fails or times out fails the whole sample. Each member gets the full
+    `timeout_s`, so the batch's total time limit scales with `batch`.
+    """
+    if batch == 1:
+        return exec_with_counters(argv, label=label, **kwargs)
+    members: list[ExecSample] = []
+    for index in range(batch):
+        member = exec_with_counters(argv, label=label, **kwargs)
+        if member.exit_code != 0 or member.timed_out or member.error:
+            member.error = f"batch member {index + 1}/{batch}: {member.error or f'exit {member.exit_code}'}"
+            return member
+        members.append(member)
+
+    def total(attribute: str) -> Any:
+        values = [getattr(m, attribute) for m in members]
+        return None if any(v is None for v in values) else sum(values)
+
+    cycles = sum(m.cycles for m in members)
+    instructions = sum(m.instructions for m in members)
+    residency_known = all(m.residency_known and m.pcore_cycle_share is not None for m in members)
+    share = (sum(m.pcore_cycle_share * m.cycles for m in members) / cycles
+             if residency_known and cycles > 0 else None)
+    first = members[0]
+    return ExecSample(
+        label=label, exit_code=0, wall_ms=sum(m.wall_ms for m in members), cycles=cycles,
+        instructions=instructions, ipc=round(instructions / cycles, 3) if cycles > 0 else 0.0,
+        pcore_cycle_share=share, energy_mj=total("energy_mj"),
+        peak_rss_mb=max(m.peak_rss_mb for m in members),
+        pmu_ok=all(m.pmu_ok for m in members), residency_known=residency_known and share is not None,
+        task_clock_ms=total("task_clock_ms"), user_ms=total("user_ms"), sys_ms=total("sys_ms"),
+        counter_source=first.counter_source, pinned_cpus=first.pinned_cpus,
+        minor_faults=total("minor_faults"), major_faults=total("major_faults"),
+        voluntary_ctx_switches=total("voluntary_ctx_switches"),
+        involuntary_ctx_switches=total("involuntary_ctx_switches"),
+        stdin_redirected=first.stdin_redirected, batch=batch,
+    )
+
+
 def _cpu_time_evidence(base: list[ExecSample], cand: list[ExecSample], *, fixed_work: bool,
                        min_meaningful_speedup: float) -> dict[str, Any]:
     """Summarize task-clock CPU time when every sample carries it.
@@ -542,24 +728,16 @@ def _cpu_time_evidence(base: list[ExecSample], cand: list[ExecSample], *, fixed_
     c = statistics.median(s.task_clock_ms for s in cand)
     speedup = b / c if c > 0 else 0.0
     noise = max(cv([s.task_clock_ms for s in base]), cv([s.task_clock_ms for s in cand]))
-    log_ratios = []
-    # Same block pairing as the hardware uncertainty: each round has two of each.
-    for index in range(0, min(len(base), len(cand)) - 1, 2):
-        pair_b = base[index:index + 2]
-        pair_c = cand[index:index + 2]
-        if len(pair_b) == 2 and len(pair_c) == 2:
-            gb = math.sqrt(pair_b[0].task_clock_ms * pair_b[1].task_clock_ms)
-            gc = math.sqrt(pair_c[0].task_clock_ms * pair_c[1].task_clock_ms)
-            log_ratios.append(math.log(gb / gc))
+    log_ratios = round_log_ratios(base, cand, "task_clock_ms")
     interval = None
     if len(log_ratios) >= 5:
         rng = random.Random(0)
         draws = sorted(
             statistics.mean(rng.choice(log_ratios) for _ in log_ratios) for _ in range(10_000)
         )
-        lo = draws[int(0.025 * (len(draws) - 1))]
-        hi = draws[int(0.975 * (len(draws) - 1))]
-        interval = {"lower": math.exp(lo), "upper": math.exp(hi), "method": "paired_round_percentile_bootstrap"}
+        interval = {"lower": math.exp(_interpolated(draws, 0.025)), "upper": math.exp(_interpolated(draws, 0.975)),
+                    "method": "paired_round_percentile_bootstrap"}
+    paired_ratio = math.exp(math.fsum(log_ratios) / len(log_ratios)) if log_ratios else None
     # The paired interval already absorbs drift shared by a round, so when it is
     # available it decides: a high pooled CV must not hide an effect whose whole
     # interval clears the threshold (or a regression whose interval is far below
@@ -600,8 +778,15 @@ def _cpu_time_evidence(base: list[ExecSample], cand: list[ExecSample], *, fixed_
         "baseline_median_ms": round(b, 3),
         "candidate_median_ms": round(c, 3),
         "cpu_time_speedup": speedup,
+        # Geometric mean of per-round paired ratios: the estimate both intervals
+        # are centred on (cpu_time_speedup is a ratio of medians).
+        "paired_ratio": paired_ratio,
         "noise_cv_pct": noise,
         "speedup_95pct_interval": interval,
+        # Student-t interval on the same per-round log ratios. Unlike the
+        # percentile bootstrap it widens properly with few rounds; the CPU-time
+        # evidence tier gates on it.
+        "speedup_95pct_t_interval": t_interval_on_logs(log_ratios, 0.95) if len(log_ratios) >= 2 else None,
         "verdict": verdict,
         "verdict_basis": basis,
         "advisory_only": True,
@@ -614,13 +799,13 @@ def _cpu_time_evidence(base: list[ExecSample], cand: list[ExecSample], *, fixed_
 
 _CPU_TIME_MEANING = {
     "CPU_TIME_FASTER": "faster; the interval clears the meaningful threshold",
-    "CPU_TIME_SMALL_GAIN": "faster, but by less than the meaningful threshold",
+    "CPU_TIME_SMALL_GAIN": "resolved faster, but not shown to exceed the meaningful threshold",
     "CPU_TIME_NEAR_PARITY": "no meaningful difference (interval inside the parity band)",
-    "CPU_TIME_SLOWER": "slower, resolved; magnitude below the regression threshold",
+    "CPU_TIME_SLOWER": "resolved slower, but not shown to exceed the regression threshold",
     "CPU_TIME_REGRESSION": "slower by more than the regression threshold",
     "CPU_TIME_NOISY": "unresolved: the interval spans parity and the threshold",
     "CPU_TIME_WITHIN_CONTROL_NOISE": "the effect is smaller than the drift seen between identical runs (A/A)",
-    "CPU_TIME_CONTROL_FAILED": "identical runs (A/A) differed; this host cannot resolve the effect",
+    "CPU_TIME_CONTROL_FAILED": "identical runs (A/A) differed significantly; effects within that drift are unresolved",
     "CPU_TIME_CONTROL_INCONCLUSIVE": "A/A control had too few rounds for an interval",
     "FIXED_WORK_UNCONFIRMED": "equal fixed work was not attested",
 }
@@ -634,7 +819,8 @@ def describe_cpu_time_evidence(evidence: dict[str, Any] | None) -> str | None:
     """One readable line for briefs: ratio, interval, A/A resolution, verdict and meaning."""
     if not isinstance(evidence, dict) or not evidence.get("available"):
         return None
-    parts = [f"CPU-time speedup {_sig(evidence.get('cpu_time_speedup'))}x"]
+    point = evidence.get("paired_ratio", evidence.get("cpu_time_speedup"))
+    parts = [f"CPU-time speedup {_sig(point)}x"]
     interval = evidence.get("speedup_95pct_interval")
     if isinstance(interval, dict):
         parts.append(f"95% interval [{_sig(interval.get('lower'))}, {_sig(interval.get('upper'))}]")
@@ -646,6 +832,71 @@ def describe_cpu_time_evidence(evidence: dict[str, Any] | None) -> str | None:
     meaning = _CPU_TIME_MEANING.get(verdict)
     parts.append(f"verdict `{verdict}`" + (f" ({meaning})" if meaning else ""))
     return ", ".join(parts)
+
+
+def read_proc_stat_steal() -> tuple[int, int] | None:
+    """(steal, total) jiffies summed over all CPUs from /proc/stat; None off Linux."""
+    try:
+        with open("/proc/stat", encoding="ascii") as handle:
+            fields = handle.readline().split()
+    except OSError:
+        return None
+    if len(fields) < 9 or fields[0] != "cpu":
+        return None
+    try:
+        values = [int(v) for v in fields[1:9]]  # user nice system idle iowait irq softirq steal
+    except ValueError:
+        return None
+    return values[7], sum(values)
+
+
+def sequential_look_schedule(min_rounds: int, max_rounds: int) -> list[int]:
+    """Planned interim looks: even round counts growing ~1.5x from min_rounds, ending at max_rounds.
+
+    Even counts keep ABBA/BAAB position effects balanced. The schedule is fixed
+    before measuring so the Bonferroni level can use its length.
+    """
+    first = min_rounds + (min_rounds % 2)
+    max_rounds -= max_rounds % 2
+    if max_rounds <= first:
+        return [first]
+    looks: list[int] = []
+    current = first
+    while current < max_rounds:
+        looks.append(current)
+        nxt = int(math.ceil(current * 1.5))
+        current = max(current + 2, nxt + (nxt % 2))
+    looks.append(max_rounds)
+    return sorted(set(looks))
+
+
+def _sequential_decision(base: list[ExecSample], cand: list[ExecSample], samples: list[ExecSample], *,
+                         confidence: float, threshold: float) -> dict[str, Any]:
+    """Decide at one planned look using the same metrics the acceptance gates use.
+
+    With hardware counters: cycles (needs >= threshold) and wall time (needs > 1).
+    Without: task-clock CPU time (>= threshold) and wall time (> 1). "gain" needs
+    every lower bound past its threshold; "no_gain" stops as soon as any upper
+    bound is below its threshold, because acceptance is then impossible.
+    """
+    pmu = all(sample.pmu_ok and sample.cycles > 0 for sample in samples)
+    primary = "cycles" if pmu else "task_clock_ms"
+    metrics = {primary: threshold, "wall_ms": 1.0}
+    intervals: dict[str, Any] = {}
+    for attribute in metrics:
+        logs = round_log_ratios(base, cand, attribute)
+        intervals[attribute] = t_interval_on_logs(logs, confidence) if len(logs) * 2 == len(base) else None
+    if any(interval is None for interval in intervals.values()):
+        decision = "continue"
+    elif all(intervals[m]["lower"] > t if m == "wall_ms" else intervals[m]["lower"] >= t
+             for m, t in metrics.items()):
+        decision = "gain"
+    elif any(intervals[m]["upper"] <= t if m == "wall_ms" else intervals[m]["upper"] < t
+             for m, t in metrics.items()):
+        decision = "no_gain"
+    else:
+        decision = "continue"
+    return {"primary_metric": primary, "intervals": intervals, "decision": decision}
 
 
 def run_abba_comparison(
@@ -665,16 +916,72 @@ def run_abba_comparison(
     pin_cpu: int | str | list[int] | None = None,
     env: dict[str, str] | None = None,
     clean_outputs: list[Path] | None = None,
+    stdin_path: str | Path | None = None,
+    batch: int = 1,
+    max_rounds: int | None = None,
 ) -> ABBAResult:
-    """Compare directly executed binaries; fixed_work attests equal iteration/input work, not equal time."""
+    """Compare directly executed binaries; fixed_work attests equal iteration/input work, not equal time.
+
+    `batch` runs each command that many times per sample and aggregates them
+    (`exec_batch`), for workloads too short to time individually. `stdin_path`
+    feeds every run the same regular file. Timed runs write stdout to a scratch
+    regular file, as parity runs do, so tools that behave differently on
+    /dev/null (GNU grep acts like -q) perform the parity-checked work.
+    `max_rounds` enables sequential stopping (see `_sequential_decision`).
+    """
     if not math.isfinite(wait_quiet_s) or wait_quiet_s < 0:
         raise ValueError("wait_quiet_s must be finite and nonnegative")
     if control and not fixed_work:
         raise ValueError("A/A controls require --fixed-work")
     pin_cpu = normalize_cpu_list(pin_cpu)
     rounds = max(1, int(rounds))
+    if type(batch) is not int or batch < 1:
+        raise ValueError("batch must be a positive integer")
+    if max_rounds is not None and (type(max_rounds) is not int or max_rounds < rounds):
+        raise ValueError("max_rounds must be an integer >= rounds")
     warnings: list[str] = []
     controls: list[ABBAResult] = []
+    scratch = Path(tempfile.mkdtemp(prefix="cpu-xray-abba-"))
+    try:
+        return _run_abba_comparison_inner(
+            baseline_argv, candidate_argv, rounds=rounds, warmup=warmup, cwd=cwd,
+            baseline_label=baseline_label, candidate_label=candidate_label,
+            min_meaningful_speedup=min_meaningful_speedup, timeout_s=timeout_s, fixed_work=fixed_work,
+            wait_quiet_s=wait_quiet_s, control=control, pin_cpu=pin_cpu, env=env,
+            clean_outputs=clean_outputs, stdin_path=stdin_path, batch=batch, max_rounds=max_rounds,
+            warnings=warnings, controls=controls, stdout_path=scratch / "stdout.bin",
+        )
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def _run_abba_comparison_inner(
+    baseline_argv: list[str],
+    candidate_argv: list[str],
+    *,
+    rounds: int,
+    warmup: bool,
+    cwd: str | Path | None,
+    baseline_label: str,
+    candidate_label: str,
+    min_meaningful_speedup: float,
+    timeout_s: float,
+    fixed_work: bool,
+    wait_quiet_s: float,
+    control: bool,
+    pin_cpu: str | None,
+    env: dict[str, str] | None,
+    clean_outputs: list[Path] | None,
+    stdin_path: str | Path | None,
+    batch: int,
+    max_rounds: int | None,
+    warnings: list[str],
+    controls: list[ABBAResult],
+    stdout_path: Path,
+) -> ABBAResult:
+    def measure(argv: list[str], label: str) -> ExecSample:
+        return exec_batch(argv, batch, label=label, cwd=cwd, timeout_s=timeout_s, pin_cpu=pin_cpu, env=env,
+                          clean_outputs=clean_outputs, stdin_path=stdin_path, stdout_path=stdout_path)
 
     def failed(samples: list[ExecSample], completed_rounds: int, warning: str,
                verdict: str = "EXEC_FAILED") -> ABBAResult:
@@ -721,7 +1028,7 @@ def run_abba_comparison(
             baseline_argv, baseline_argv, rounds=rounds, warmup=warmup, cwd=cwd,
             baseline_label=f"{phase}_baseline_A", candidate_label=f"{phase}_baseline_B",
             fixed_work=True, timeout_s=timeout_s, pin_cpu=pin_cpu, env=env,
-            clean_outputs=clean_outputs,
+            clean_outputs=clean_outputs, stdin_path=stdin_path, batch=batch,
         )
         controls.append(result)
         passed = (
@@ -743,10 +1050,18 @@ def run_abba_comparison(
             evidence = result.cpu_time_evidence or {}
             interval = evidence.get("speedup_95pct_interval") if evidence.get("available") else None
             cpu_passed = None if not interval else interval["lower"] <= 1.0 <= interval["upper"]
+            t_interval = evidence.get("speedup_95pct_t_interval")
             cpu_controls[phase] = {
                 "passed": cpu_passed, "cpu_time_speedup": evidence.get("cpu_time_speedup"),
                 "speedup_95pct_interval": interval,
                 "resolution": max(interval["upper"] - 1.0, 1.0 - interval["lower"]) if interval else None,
+                # Student-t versions, used by the CPU-time evidence tier.
+                "t_interval": t_interval,
+                "t_passed": None if not t_interval else t_interval["lower"] <= 1.0 <= t_interval["upper"],
+                "t_resolution": (max(t_interval["upper"] - 1.0, 1.0 - t_interval["lower"])
+                                 if t_interval else None),
+                "pmu_seen": any(sample.pmu_ok for sample in result.samples),
+                "host_steal_fraction": result.host_steal_fraction,
             }
             outcome = ("inconclusive: a paired interval needs at least 5 rounds" if cpu_passed is None
                        else "passed" if cpu_passed else "failed")
@@ -765,8 +1080,7 @@ def run_abba_comparison(
     if warmup:
         warmups: list[ExecSample] = []
         for label, argv in ((baseline_label, baseline_argv), (candidate_label, candidate_argv)):
-            sample = exec_with_counters(argv, label=f"{label}_warmup", cwd=cwd, timeout_s=timeout_s,
-                                        pin_cpu=pin_cpu, env=env, clean_outputs=clean_outputs)
+            sample = measure(argv, f"{label}_warmup")
             warmups.append(sample)
             if sample.exit_code != 0:
                 return failed(warmups, 0, f"{sample.label}: {sample.error or f'exited with code {sample.exit_code}'}")
@@ -775,7 +1089,23 @@ def run_abba_comparison(
     base_samples: list[ExecSample] = []
     cand_samples: list[ExecSample] = []
 
-    for r in range(rounds):
+    schedule = sequential_look_schedule(rounds, max_rounds) if max_rounds is not None else []
+    sequential: dict[str, Any] | None = None
+    if schedule:
+        sequential = {
+            "enabled": True,
+            "looks_planned": len(schedule),
+            "schedule": schedule,
+            "per_look_confidence": 1.0 - 0.05 / len(schedule),
+            "method": "bonferroni_student_t_on_paired_round_logs",
+            "looks": [],
+            "decision": None,
+        }
+    total_rounds = schedule[-1] if schedule else rounds
+    steal_start = read_proc_stat_steal()
+
+    r = 0
+    while r < total_rounds:
         order = (
             [(baseline_label, baseline_argv, base_samples),
              (candidate_label, candidate_argv, cand_samples),
@@ -789,12 +1119,27 @@ def run_abba_comparison(
              (candidate_label, candidate_argv, cand_samples)]
         )
         for lbl, argv, bucket in order:
-            s = exec_with_counters(argv, label=lbl, cwd=cwd, timeout_s=timeout_s,
-                                   pin_cpu=pin_cpu, env=env, clean_outputs=clean_outputs)
+            s = measure(argv, lbl)
             samples.append(s)
             if s.exit_code != 0:
                 return failed(samples, r + 1, f"{lbl}: {s.error or f'exited with code {s.exit_code}'}")
             bucket.append(s)
+        r += 1
+        if sequential is not None and r in schedule:
+            look = _sequential_decision(base_samples, cand_samples, samples,
+                                        confidence=sequential["per_look_confidence"],
+                                        threshold=min_meaningful_speedup)
+            look["rounds"] = r
+            sequential["looks"].append(look)
+            if look["decision"] != "continue" or r == schedule[-1]:
+                sequential["decision"] = "gain" if look["decision"] == "gain" else (
+                    "no_gain" if look["decision"] == "no_gain" else "undecided")
+                break
+    rounds = r
+    steal_end = read_proc_stat_steal()
+    steal_fraction = None
+    if steal_start and steal_end and steal_end[1] > steal_start[1]:
+        steal_fraction = (steal_end[0] - steal_start[0]) / (steal_end[1] - steal_start[1])
 
     b_ms = statistics.median(s.wall_ms for s in base_samples)
     c_ms = statistics.median(s.wall_ms for s in cand_samples)
@@ -879,7 +1224,13 @@ def run_abba_comparison(
         cpu_time_evidence=_cpu_time_evidence(base_samples, cand_samples, fixed_work=fixed_work,
                                              min_meaningful_speedup=min_meaningful_speedup),
         pinned_cpus=normalize_cpu_list(pin_cpu),
+        host_steal_fraction=steal_fraction,
+        batch=batch,
+        stdin_path=str(Path(stdin_path).absolute()) if stdin_path is not None else None,
+        sequential=sequential,
     )
+    if steal_fraction is not None and steal_fraction > 0.02:
+        result.warnings.append(f"HYPERVISOR_STEAL(steal={100 * steal_fraction:.2f}% of CPU time during timing)")
     if control and not run_control("after"):
         result.ok = False
         result.verdict = "CONTROL_FAILED"
