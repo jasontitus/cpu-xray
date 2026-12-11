@@ -617,10 +617,38 @@ def _resolve_hotspot_file(
             cand = repo / sf
             if cand.is_file():
                 return cand.resolve(), line
-            matches = [m for m in repo.rglob(p.name) if m.is_file() and ".git" not in m.parts]
+            # Skip hidden trees: VCS data and patch backups (quilt's `.pc/`) hold stale copies.
+            matches = [m for m in repo.rglob(p.name)
+                       if m.is_file() and not any(part.startswith(".") for part in m.relative_to(repo).parts[:-1])]
             if len(matches) == 1:
                 return matches[0].resolve(), line
+            if len(matches) > 1:
+                built = _dwarf_source_path(hotspot)
+                if built is not None and built in {m.resolve() for m in matches}:
+                    return built, line
     return None, line
+
+
+def _dwarf_source_path(hotspot: HotspotEntry) -> Path | None:
+    """The source file the binary's debug info names for the hotspot's function, if it exists here."""
+    binary, symbol = hotspot.binary, hotspot.symbol or hotspot.bare_name
+    nm, symbolizer = shutil.which("nm"), shutil.which("llvm-symbolizer")
+    if not (binary and symbol and nm and symbolizer and Path(binary).is_file()):
+        return None
+    try:
+        listing = subprocess.run([nm, "--defined-only", binary], capture_output=True, text=True, timeout=30).stdout
+        address = next((fields[0] for fields in (line.split() for line in listing.splitlines())
+                        if len(fields) == 3 and fields[2] == symbol), None)
+        if address is None:
+            return None
+        out = subprocess.run([symbolizer, f"--obj={binary}", f"0x{address}"], capture_output=True, text=True,
+                             timeout=30).stdout.splitlines()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if len(out) < 2:
+        return None
+    path = Path(out[1].rsplit(":", 2)[0])
+    return path.resolve() if path.is_absolute() and path.is_file() else None
 
 
 def _find_compile_commands(repo: Path | None, exe_path: Path) -> Path | None:
@@ -703,6 +731,8 @@ def _extract_target_brief(
         "amdahl_speedup_if_2_0x": chosen.amdahl_speedup_if_2_0x,
         "amdahl_max_ceiling": chosen.amdahl_max_ceiling,
         "source_location": chosen.source_location,
+        # Library code charged to this function (called libc/kernel code, or inlined toolchain helpers).
+        "library_helpers": list(chosen.inlined_library_helpers or []),
         "source_file": str(src_path) if src_path else _parse_source_location(chosen.source_location)[0],
         "source_line": src_line,
         "chunk_extracted": False,
@@ -745,6 +775,11 @@ def _extract_target_brief(
             chunk = extract_optimization_chunk(chunk_root, selector, cpu="local", **cc_kwargs)
         except Exception as exc:
             target["notes"].append(f"Automatic AST chunk extraction fell back to line snippet: {exc}")
+            if cc_db is None and lang in ("c", "cpp") and "file not found" in str(exc):
+                target["notes"].append(
+                    "No `compile_commands.json` was found, so the project's include paths and defines are unknown. "
+                    "Record one from a real build (`bear -- make`, or `cmake -DCMAKE_EXPORT_COMPILE_COMMANDS=ON`) "
+                    "in the repo root, then re-run `hunt`.")
             target["snippet"] = _read_source_snippet(src_path, src_line or 1)
 
     if chunk is not None:
@@ -872,6 +907,10 @@ def _render_turn1_brief(session: dict[str, Any]) -> str:
             f"ceiling {_fmt_factor(target.get('amdahl_max_ceiling'), 2)})"
         )
         lines.append(f"- **Location:** `{target.get('source_file') or '?'}:{target.get('source_line') or '?'}`")
+        if target.get("library_helpers"):
+            shown = ", ".join(f"`{h['function']}` {h['exclusive_pct']:.1f}%" for h in target["library_helpers"])
+            lines.append(f"- **Includes library code it calls or inlines:** {shown} (of all samples). "
+                         "Calling it less, or with less work per call, is the lever; the library code itself is not.")
         if target.get("regime"):
             lines.append(f"- **Modeled regime:** `{target['regime']}`")
         for note in target.get("notes") or []:
@@ -1756,6 +1795,8 @@ def hunt_command(
                 baseline_argv, cwd=work_cwd, sample_seconds=sample_seconds,
                 warmup_seconds=warmup_seconds, top_k=12,
                 clean_outputs=clean_outputs, timeout_s=timeout_seconds, stdin_path=frozen_stdin,
+                # Charge libc/kernel time (`memcmp`, `read`) to the project function that called it.
+                attribute_library=True,
             )
             sample_hotspots = list(hotspot_report.hotspots)
             warnings.extend(hotspot_report.warnings)

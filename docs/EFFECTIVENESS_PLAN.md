@@ -455,3 +455,34 @@ Open: `simulate` and `discover` give no hint when most cost sits in stripped
 code (`???`); a note pointing at debug symbols (`debuginfod`, `-dbgsym`
 packages) would help. Startup gains of about 5% need about 30 `abba` rounds on
 this VM.
+
+### Field trial 2: GNU sort with perf
+
+The host now has perf 6.8 (software `cpu-clock` sampling; the VM exposes no
+hardware counters), Ubuntu debug symbols for libc/coreutils/grep, and `bear`.
+Workload: coreutils 9.4 `sort` (Ubuntu source, `-O2 -g`) on a 158 MB, 1.5M-line
+synthetic access log.
+
+| Step | Result |
+|---|---|
+| `hunt` before fixes | Top target `compare` at 9.2%; 79% of samples hidden as libc/kernel; "source file not found"; no extracted source |
+| `hunt` after fixes | `compare` 62% (65% with `--parallel=1`), listing `__memcmp_evex_movbe` 54.6% as the library code it calls; source extracted from `compile_commands.json` |
+| `iterate`, default (4 threads) | Inline 8-byte big-endian word compare before `memcmp`: CPU time 1.085x [1.05, 1.121] against a required 1.106 (A/A drift ±11%), wall 1.02x: `REJECTED_CPU_TIME_GATE`. Cachegrind: memcmp's D1 misses moved into `compare` (cache misses on line text, not call overhead, dominate). |
+| `iterate`, `--parallel=1` | Same change: `ACCEPTED_CPU_TIME`, CPU 1.117x [1.092, 1.142] (A/A ±6.3%), wall 1.089x, byte-exact, instructions 0.86x. A re-hunt shows `memcmp` down from 54.6% to 12.6% of samples. |
+
+Tool gaps found and fixed:
+
+| Gap | Fix |
+|---|---|
+| perf-based `hunt` ranked raw leaf frames: time in `memcmp`, `read` and page faults was hidden as system time, so the function calling them looked minor | `hunt` charges libc/loader/kernel leaf time (and PLT stubs) to the innermost project frame and lists the library function per row (`LIBRARY_TIME_ATTRIBUTED`), as the Callgrind fallback already did. `discover` keeps raw frames. |
+| Source lookup gave up when a basename matched twice (quilt's `.pc/` backup of `sort.c`) | Hidden directories are skipped; remaining ties are broken by the source path in the binary's DWARF. |
+| The brief did not say what share of the target was library code it calls | "Includes library code it calls or inlines" line under the primary target. |
+| Autotools projects have no compile database, so extraction failed on `config.h` with no guidance | The brief suggests `bear -- make` / `CMAKE_EXPORT_COMPILE_COMMANDS`. With a database the chunk extracts. |
+| A GCC compile database made IR/MCA analysis fail ("IR target unknown") | IR is emitted with clang using the same flags, recorded as `compiler_substituted_for`. When GCC-configured headers do not compile with clang (gnulib does not), the error says to reconfigure with `CC=clang`. |
+
+Corpus with perf sampling (all five hunts `perf:cpu-clock`, library
+attribution on): hotspots 5/5, fixes accepted 5/5 (1.08x to 42.4x), A/A false
+accepts 0/10.
+
+Open: multi-threaded workloads have about twice the A/A drift on this VM, so
+gains under about 10% need single-threaded runs or more rounds to resolve.

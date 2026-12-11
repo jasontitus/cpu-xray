@@ -272,6 +272,16 @@ def compile_source_to_ir_and_asm(
                              capture_output=True, text=True, timeout=10)
     if version.returncode:
         raise RuntimeError(f"Compiler version unavailable: {version.stderr[-600:]}")
+    substituted_from = None
+    if not is_rust and "clang" not in version.stdout.lower():
+        # LLVM IR needs clang: a GCC build (from compile_commands.json) keeps its flags, swaps the driver.
+        clang = _find_llvm_tool("clang++" if c_context.language == "cpp" else "clang")
+        if not clang:
+            raise RuntimeError(f"{Path(tool).name} cannot emit LLVM IR and clang is unavailable")
+        substituted_from, tool = tool, str(Path(clang).absolute())
+        version = subprocess.run([tool, "--version"], capture_output=True, text=True, timeout=10)
+        if version.returncode:
+            raise RuntimeError(f"Compiler version unavailable: {version.stderr[-600:]}")
     if is_rust:
         host_match = re.search(r"^host:\s*(\S+)", version.stdout, re.MULTILINE)
         if not host_match:
@@ -323,6 +333,9 @@ def compile_source_to_ir_and_asm(
         context.update(c_context.provenance())
         context.pop("effective_mcpu")
         context.pop("effective_isa")
+        if substituted_from:
+            context["compiler"] = tool
+            context["compiler_substituted_for"] = substituted_from
     if provenance is not None:
         provenance.update(context)
     h = hashlib.sha256(b"cpu_xray_ir_v6\0")
@@ -401,7 +414,10 @@ def compile_source_to_ir_and_asm(
                 cwd=c_context.cwd, capture_output=True, text=True, timeout=30,
             )
             if p_ir.returncode or _unsupported_cpu_diagnostic(p_ir.stderr):
-                raise RuntimeError(f"clang IR compile failed for {prof.cpu_id}: {p_ir.stderr[-600:]}")
+                hint = (f" The project was built with {Path(substituted_from).name}, and its configured headers may "
+                        "not compile with clang; reconfigure the build with CC=clang (and regenerate "
+                        "compile_commands.json) for IR forensics." if substituted_from else "")
+                raise RuntimeError(f"clang IR compile failed for {prof.cpu_id}:{hint} {p_ir.stderr[-600:]}")
             p_asm = subprocess.run(
                 [tool, *flags, *input_flags, "-S", str(compile_input), "-o", str(s_out)],
                 cwd=c_context.cwd, capture_output=True, text=True, timeout=30,

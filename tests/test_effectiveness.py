@@ -717,3 +717,56 @@ class FieldTrialFixTests(unittest.TestCase):
             target = _extract_target_brief([hot], Path(td), exe, None, 1)
         self.assertNotIn("source_function", target)
         self.assertFalse(any("inlined into" in note for note in target["notes"]), target["notes"])
+
+    def test_source_lookup_skips_patch_backups(self):
+        from cpu_xray.autopilot import _resolve_hotspot_file
+        from cpu_xray.hotspot import HotspotEntry
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "src").mkdir()
+            (repo / ".pc" / "fix.patch" / "src").mkdir(parents=True)
+            (repo / "src" / "sort.c").write_text("int compare(void) { return 0; }\n")
+            (repo / ".pc" / "fix.patch" / "src" / "sort.c").write_text("int compare(void) { return 1; }\n")
+            hot = HotspotEntry(1, "compare", "compare", "compare", "sort", 60.0, 60.0, 6, 6, "mergelines",
+                               source_location="sort.c:1")
+            path, line = _resolve_hotspot_file(hot, repo)
+        self.assertEqual(path, (repo / "src" / "sort.c").resolve())
+        self.assertEqual(line, 1)
+
+    def test_brief_lists_library_code_charged_to_the_target(self):
+        from cpu_xray.autopilot import _extract_target_brief
+        from cpu_xray.hotspot import HotspotEntry
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "sort.c"
+            src.write_text('#include "missing_config.h"\nint compare(const char *a, const char *b) {\n'
+                           "  return a[0] - b[0];\n}\n")
+            exe = Path(td) / "sort"
+            exe.write_bytes(b"")
+            hot = HotspotEntry(1, "compare", "compare", "compare", str(exe), 62.0, 62.0, 6, 6, "mergelines",
+                               source_location=f"{src}:3",
+                               inlined_library_helpers=[{"function": "__memcmp_evex_movbe", "exclusive_pct": 52.0}])
+            target = _extract_target_brief([hot], Path(td), exe, None, 1)
+        self.assertEqual(target["library_helpers"][0]["function"], "__memcmp_evex_movbe")
+        if shutil.which("clang"):  # the extractor preprocesses with clang; without it the error differs
+            self.assertTrue(any("bear -- make" in note for note in target["notes"]), target["notes"])
+
+    @unittest.skipUnless(shutil.which("gcc") and shutil.which("clang"), "needs gcc and clang")
+    def test_gcc_compile_database_uses_clang_for_ir(self):
+        import json
+        from cpu_xray.ir_asm_analyzer import compile_source_to_ir_and_asm
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "inc").mkdir()
+            (root / "inc" / "cfg.h").write_text("#define SCALE 3\n")
+            src = root / "work.c"
+            src.write_text('#include "cfg.h"\nint work(const int *a, int n) {\n  int s = 0;\n'
+                           "  for (int i = 0; i < n; i++) s += a[i] * SCALE;\n  return s;\n}\n")
+            (root / "compile_commands.json").write_text(json.dumps([{
+                "directory": str(root), "file": str(src),
+                "arguments": [shutil.which("gcc"), "-O2", "-Iinc", "-c", str(src), "-o", "work.o"]}]))
+            provenance: dict = {}
+            ir, _, _, _ = compile_source_to_ir_and_asm(src, cpu="local", retain_symbol="work", provenance=provenance,
+                                                       compile_commands=root / "compile_commands.json")
+        self.assertIn("define", ir)
+        self.assertIn("clang", Path(provenance["compiler"]).name)
+        self.assertTrue(provenance["compiler_substituted_for"].endswith("gcc"))

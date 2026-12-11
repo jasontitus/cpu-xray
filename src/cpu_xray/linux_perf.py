@@ -593,12 +593,18 @@ def hotspots_from_samples(
     top_k: int = 12,
     include_system: bool = False,
     recorded_ids: dict[str, str] | None = None,
+    attribute_library: bool = False,
 ) -> tuple[list[HotspotEntry], float, list[str]]:
     """Rank innermost (inline-expanded) source functions by exclusive on-CPU time.
 
     Samples are weighted by their recorded period: with frequency sampling
     (`-F`) a new thread's first samples carry small periods, so equal counting
     would over-weight short-lived threads.
+
+    With `attribute_library`, a sample whose innermost frames are in libc, the
+    loader or the kernel (`memcmp`, `read`, page faults) is charged to the
+    innermost non-system frame that called them, and the library function it
+    called is kept as that row's detail: the optimizable code is the caller.
     """
     warnings: list[str] = []
     weight_of = {id(sample): float(sample.period) if sample.period > 0 else 1.0 for sample in samples}
@@ -676,6 +682,7 @@ def hotspots_from_samples(
     binaries: dict[str, str] = {}
     threads = set()
     python_weight = 0.0
+    attributed_weight = 0.0
     for sample in samples:
         threads.add((sample.pid, sample.tid))
         stack: list[tuple[str, str, str | None, str | None]] = []  # (function, dso, location, offset)
@@ -733,8 +740,16 @@ def hotspots_from_samples(
             library_leaf = (_INTERPRETER_LOOP.get(stack[0][0], stack[0][0]) if first > 0 else None)
             caller = stack[python_frames[1]][0] if len(python_frames) > 1 else "(root)"
         else:
-            leaf, leaf_bin, leaf_loc, _ = stack[0]
-            caller = stack[1][0] if len(stack) > 1 else "(root)"
+            first = 0
+            if attribute_library and _is_system_frame(stack[0]):
+                project = next((index for index, item in enumerate(stack) if not _is_system_frame(item)), None)
+                if project is not None:
+                    first = project
+                    called = stack[project - 1][0]
+                    library_leaf = "(PLT call stub)" if called == "_init" else called
+                    attributed_weight += weight
+            leaf, leaf_bin, leaf_loc, _ = stack[first]
+            caller = stack[first + 1][0] if len(stack) > first + 1 else "(root)"
         exclusive[leaf] += weight
         binaries.setdefault(leaf, leaf_bin)
         if leaf_loc:
@@ -760,6 +775,10 @@ def hotspots_from_samples(
     demangled = demangle_symbols([name for name in set(exclusive) | set(inclusive) if not name.startswith("py::")])
     demangled.update({name: _python_function(name) for name in set(exclusive) | set(inclusive) | set(
         caller for counter in callers.values() for caller in counter) if name.startswith("py::")})
+    if attributed_weight and total:
+        warnings.append(f"LIBRARY_TIME_ATTRIBUTED: {100 * attributed_weight / total:.1f}% of samples were in "
+                        "libc/loader/kernel code; each is charged to the project function that called it "
+                        "(the library function is listed per row).")
     if python_weight and total:
         warnings.append(f"PYTHON_ATTRIBUTION: {100 * python_weight / total:.1f}% of samples were inside Python "
                         "functions; their exclusive share includes the native code they called (listed per row).")
@@ -791,6 +810,13 @@ def hotspots_from_samples(
         warnings.append(f"SYSTEM_FRAMES_HIDDEN: {100 * hidden / total:.1f}% of samples are in kernel/libc/loader "
                         "frames (kept in the denominator; use --include-system to list them).")
     return entries, total, warnings
+
+
+def _is_system_frame(item: tuple[str, str, str | None, str | None]) -> bool:
+    """A frame in libc, the loader or the kernel, or a PLT stub on the way there."""
+    name, dso = item[0], item[1] or ""
+    return (bool(_SYSTEM_DSO_RE.match(dso)) or dso.startswith("[") or name.endswith("@plt")
+            or name in ("_init", "[unknown]"))
 
 
 _PYTHON_RE = re.compile(r"python(?:\d+(?:\.\d+)*)?t?(?:-dbg)?$")
@@ -844,6 +870,7 @@ def discover_hotspots_perf(
     clean_outputs: list[Path] | None = None,
     timeout_s: float | None = None,
     stdin_path: str | Path | None = None,
+    attribute_library: bool = False,
 ) -> HotspotReport:
     """Linux equivalent of `/usr/bin/sample` discovery, using `perf record`.
 
@@ -916,7 +943,7 @@ def discover_hotspots_perf(
                 warnings.append("PYTHON_PERF_MAPS_KEPT: the saved capture resolves Python functions through "
                                 "/tmp/perf-<pid>.map; keep those files to re-import it.")
     report = _report_from_samples(samples, mappings, caps["event"], top_k=top_k, include_system=include_system,
-                                  recorded_ids=recorded_ids)
+                                  recorded_ids=recorded_ids, attribute_library=attribute_library)
     report.exec_counters = counters
     report.warnings = warnings + report.warnings
     if call_graph == "fp" and env is None:
@@ -926,9 +953,10 @@ def discover_hotspots_perf(
 
 
 def _report_from_samples(samples, mappings, event: str, *, top_k: int, include_system: bool,
-                         recorded_ids: dict[str, str] | None = None) -> HotspotReport:
+                         recorded_ids: dict[str, str] | None = None,
+                         attribute_library: bool = False) -> HotspotReport:
     entries, total, warnings = hotspots_from_samples(samples, mappings, top_k=top_k, include_system=include_system,
-                                                     recorded_ids=recorded_ids)
+                                                     recorded_ids=recorded_ids, attribute_library=attribute_library)
     if len(samples) < 200:
         warnings.append(f"INSUFFICIENT_SAMPLES: {len(samples)} samples; use a longer-lived workload or more seconds.")
     unit = "ns" if event.startswith(("cpu-clock", "task-clock")) else "events"

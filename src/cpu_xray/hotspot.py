@@ -581,6 +581,7 @@ def discover_hotspots_live(
     clean_outputs: list[Path] | None = None,
     timeout_s: float | None = None,
     stdin_path: str | Path | None = None,
+    attribute_library: bool = False,
 ) -> HotspotReport:
     """Measure whole-process counters separately, then sample one PID after an explicit startup delay.
 
@@ -595,7 +596,7 @@ def discover_hotspots_live(
                                       include_system=include_system, warmup_seconds=warmup_seconds,
                                       call_graph=call_graph, trace_output=trace_output,
                                       env=env, clean_outputs=clean_outputs, timeout_s=timeout_s,
-                                      stdin_path=stdin_path)
+                                      stdin_path=stdin_path, attribute_library=attribute_library)
     if stdin_path is not None:
         raise ValueError("live sampling with --stdin is supported on Linux only")
     sample_seconds = max(1, int(sample_seconds))

@@ -417,3 +417,50 @@ class CachegrindDisplayTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LibraryTimeAttributionTests(unittest.TestCase):
+    """Field trial on GNU sort: 52% of samples were in libc `memcmp`, all called from `compare`."""
+
+    LIBC = "/usr/lib/x86_64-linux-gnu/libc.so.6"
+    SORT = "/opt/coreutils/src/sort"
+
+    def _hotspots(self, stacks, **options):
+        text = ""
+        for index, frames in enumerate(stacks):
+            text += f"   1/1      {index + 1}.000000:     100 cpu-clock: \n"
+            text += "".join(f"\t    {0x7000 + depth:x} {symbol} ({dso})\n"
+                            for depth, (symbol, dso) in enumerate(frames)) + "\n"
+        samples, mappings = linux_perf.parse_perf_script(text)
+        with patch.object(linux_perf, "demangle_symbols", side_effect=_identity):
+            return linux_perf.hotspots_from_samples(samples, mappings, **options)
+
+    def stacks(self):
+        memcmp = [("__memcmp_evex_movbe", self.LIBC), ("compare", self.SORT), ("mergelines", self.SORT)]
+        plt = [("_init", self.SORT), ("compare", self.SORT), ("mergelines", self.SORT)]
+        kernel = [("clear_page_erms", "[kernel.kallsyms]"), ("asm_exc_page_fault", "[kernel.kallsyms]"),
+                  ("fillbuf", self.SORT), ("sort", self.SORT)]
+        own = [("compare", self.SORT), ("mergelines", self.SORT)]
+        orphan = [("_dl_relocate_object", "/usr/lib64/ld-linux-x86-64.so.2")]
+        return [memcmp, memcmp, memcmp, plt, kernel, own, orphan]
+
+    def test_library_and_kernel_time_is_charged_to_the_project_caller(self):
+        entries, _, warnings = self._hotspots(self.stacks(), attribute_library=True)
+        rows = {entry.symbol: entry for entry in entries}
+        self.assertEqual(entries[0].symbol, "compare")
+        self.assertAlmostEqual(rows["compare"].exclusive_pct, 100 * 5 / 7, places=1)
+        self.assertEqual(rows["compare"].top_caller, "mergelines")
+        helpers = {item["function"] for item in rows["compare"].inlined_library_helpers}
+        self.assertEqual(helpers, {"__memcmp_evex_movbe", "(PLT call stub)"})
+        self.assertEqual(rows["fillbuf"].inlined_library_helpers[0]["function"], "asm_exc_page_fault")
+        self.assertNotIn("__memcmp_evex_movbe", rows)
+        self.assertNotIn("_init", rows)
+        self.assertTrue(any(w.startswith("LIBRARY_TIME_ATTRIBUTED: 71.4%") for w in warnings), warnings)
+        # A sample with no project frame cannot be attributed and stays hidden as system time.
+        self.assertNotIn("_dl_relocate_object", rows)
+        self.assertTrue(any(w.startswith("SYSTEM_FRAMES_HIDDEN: 14.3%") for w in warnings), warnings)
+
+    def test_default_keeps_raw_leaf_frames(self):
+        entries, _, warnings = self._hotspots(self.stacks(), include_system=True)
+        self.assertEqual(entries[0].symbol, "__memcmp_evex_movbe")
+        self.assertFalse(any(w.startswith("LIBRARY_TIME_ATTRIBUTED") for w in warnings))
