@@ -25,6 +25,7 @@ accepted.
 | `quadratic_distinct` | `count_distinct` | Algorithmic fix; the fix calls `qsort`, which calls back into the project |
 | `column_major` | `sum_matrix` | Cache-hostile traversal: the time win is larger than the instruction win |
 | `invariant_call` | `checksum` | Redundant recomputation the compiler cannot remove |
+| `small_redundant_pass` | `fnv_hash` | A ~8% win: the gate's power near the threshold |
 
 The empty `asm volatile` statements keep the compiler from hoisting the
 repeated calls itself, which would erase the bottleneck before cpu-xray sees it.

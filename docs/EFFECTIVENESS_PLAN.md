@@ -188,9 +188,9 @@ status. Items are ordered by priority.
   accepts. Building the corpus also caught two broken case designs (GCC
   hoisting a pure function out of the loop; an init loop that really was the
   hotspot), which is why cases are now timed with both GCC and Clang.
-  *Gap:* every fix is large. A case with a ~5-10% win is needed to measure
-  the gate's power near the threshold, and 8 A/A runs say little about a 5%
-  false-accept target.
+  `small_redundant_pass` adds a ~8% win: accepted at 1.07x CPU time with 6
+  rounds, 0/3 A/A accepts. *Gap:* a handful of A/A runs says little about a
+  5% false-accept target; quote one only after `--aa-runs 20` or more.
 
 ### P5. Agent ergonomics
 
