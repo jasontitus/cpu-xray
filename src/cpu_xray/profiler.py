@@ -254,6 +254,8 @@ def _cpu_tier_common(result: ABBAResult | None, *, hunt_saw_pmu: bool) -> tuple[
         resolution = control.get("t_resolution")
         if resolution is None:
             reasons.append(f"{phase} A/A control has no Student-t interval")
+        elif ((control.get("t_interval") or {}).get("rounds") or 0) < CPU_TIME_TIER_MIN_ROUNDS:
+            reasons.append(f"{phase} A/A control needs at least {CPU_TIME_TIER_MIN_ROUNDS} rounds")
         elif resolution > CPU_TIME_TIER_MAX_AA_RESOLUTION:
             reasons.append(f"{phase} A/A drift ±{100 * resolution:.1f}% exceeds "
                            f"±{100 * CPU_TIME_TIER_MAX_AA_RESOLUTION:.0f}%: host too unstable")
@@ -834,8 +836,34 @@ def describe_cpu_time_evidence(evidence: dict[str, Any] | None) -> str | None:
     return ", ".join(parts)
 
 
+def describe_cpu_time_gate(gate: dict[str, Any] | None) -> str | None:
+    """One line with the Student-t evidence the CPU-time gate actually judged."""
+    if not isinstance(gate, dict):
+        return None
+    cpu, wall = gate.get("cpu_time"), gate.get("wall")
+    level = gate.get("confidence")
+    parts = [f"{'PASSED' if gate.get('passed') else 'FAILED'}"
+             + (f" (Student-t, {100 * level:.3g}% intervals)" if level else "")]
+    if isinstance(cpu, dict):
+        parts.append(f"CPU time {_sig(cpu.get('ratio'))}x [{_sig(cpu.get('lower'))}, {_sig(cpu.get('upper'))}]")
+    if gate.get("required_lower_bound") is not None:
+        parts.append(f"required lower bound {_sig(gate['required_lower_bound'])}")
+    elif gate.get("min_ratio") is not None:
+        parts.append(f"non-regression floor {_sig(gate['min_ratio'])}")
+    if gate.get("aa_resolution") is not None:
+        parts.append(f"A/A drift ±{100 * gate['aa_resolution']:.2g}%")
+    if isinstance(wall, dict):
+        parts.append(f"wall {_sig(wall.get('ratio'))}x [{_sig(wall.get('lower'))}, {_sig(wall.get('upper'))}]")
+    return ", ".join(parts)
+
+
 def read_proc_stat_steal() -> tuple[int, int] | None:
-    """(steal, total) jiffies summed over all CPUs from /proc/stat; None off Linux."""
+    """(steal, busy) jiffies summed over all CPUs from /proc/stat; None off Linux.
+
+    `busy` excludes idle and iowait: idle vCPUs accrue no steal, so dividing by
+    all jiffies would dilute a single-threaded workload's steal by the vCPU
+    count (8% on one of four vCPUs would read as 2%).
+    """
     try:
         with open("/proc/stat", encoding="ascii") as handle:
             fields = handle.readline().split()
@@ -847,7 +875,7 @@ def read_proc_stat_steal() -> tuple[int, int] | None:
         values = [int(v) for v in fields[1:9]]  # user nice system idle iowait irq softirq steal
     except ValueError:
         return None
-    return values[7], sum(values)
+    return values[7], sum(values) - values[3] - values[4]
 
 
 def sequential_look_schedule(min_rounds: int, max_rounds: int) -> list[int]:
@@ -857,6 +885,8 @@ def sequential_look_schedule(min_rounds: int, max_rounds: int) -> list[int]:
     before measuring so the Bonferroni level can use its length.
     """
     first = min_rounds + (min_rounds % 2)
+    if first > max_rounds:
+        return [max_rounds]  # never run more rounds than the user's cap
     max_rounds -= max_rounds % 2
     if max_rounds <= first:
         return [first]
@@ -871,32 +901,44 @@ def sequential_look_schedule(min_rounds: int, max_rounds: int) -> list[int]:
 
 
 def _sequential_decision(base: list[ExecSample], cand: list[ExecSample], samples: list[ExecSample], *,
-                         confidence: float, threshold: float) -> dict[str, Any]:
-    """Decide at one planned look using the same metrics the acceptance gates use.
+                         confidence: float, threshold: float, aa_resolution: float | None = None,
+                         min_wall_point: float = 1.01) -> dict[str, Any]:
+    """Decide at one planned look using the same bars the acceptance gates use.
 
-    With hardware counters: cycles (needs >= threshold) and wall time (needs > 1).
-    Without: task-clock CPU time (>= threshold) and wall time (> 1). "gain" needs
-    every lower bound past its threshold; "no_gain" stops as soon as any upper
-    bound is below its threshold, because acceptance is then impossible.
+    With hardware counters: cycles (lower bound >= threshold) and wall time
+    (lower bound > 1). Without: task-clock CPU time, whose bar is raised to
+    1 + `aa_resolution` (the before-control drift, as in the CPU-time gate), and
+    wall time. "gain" also needs the wall point estimates (paired ratio and
+    ratio of medians) >= `min_wall_point`, as `accepts_optimization` and the
+    CPU-time co-gate do; otherwise a look could stop on a "gain" the gate then
+    rejects. "no_gain" stops as soon as any upper bound is below its bar,
+    because acceptance is then impossible.
     """
     pmu = all(sample.pmu_ok and sample.cycles > 0 for sample in samples)
     primary = "cycles" if pmu else "task_clock_ms"
-    metrics = {primary: threshold, "wall_ms": 1.0}
+    bar = threshold if pmu else max(threshold, 1.0 + (aa_resolution or 0.0))
+    metrics = {primary: bar, "wall_ms": 1.0}
     intervals: dict[str, Any] = {}
     for attribute in metrics:
         logs = round_log_ratios(base, cand, attribute)
         intervals[attribute] = t_interval_on_logs(logs, confidence) if len(logs) * 2 == len(base) else None
+    wall_points = []
+    if intervals.get("wall_ms"):
+        wall_points.append(intervals["wall_ms"]["ratio"])
+    cand_wall = statistics.median(s.wall_ms for s in cand) if cand else 0.0
+    if cand_wall > 0:
+        wall_points.append(statistics.median(s.wall_ms for s in base) / cand_wall)
     if any(interval is None for interval in intervals.values()):
         decision = "continue"
     elif all(intervals[m]["lower"] > t if m == "wall_ms" else intervals[m]["lower"] >= t
-             for m, t in metrics.items()):
+             for m, t in metrics.items()) and all(point >= min_wall_point for point in wall_points):
         decision = "gain"
     elif any(intervals[m]["upper"] <= t if m == "wall_ms" else intervals[m]["upper"] < t
              for m, t in metrics.items()):
         decision = "no_gain"
     else:
         decision = "continue"
-    return {"primary_metric": primary, "intervals": intervals, "decision": decision}
+    return {"primary_metric": primary, "primary_bar": bar, "intervals": intervals, "decision": decision}
 
 
 def run_abba_comparison(
@@ -1128,7 +1170,8 @@ def _run_abba_comparison_inner(
         if sequential is not None and r in schedule:
             look = _sequential_decision(base_samples, cand_samples, samples,
                                         confidence=sequential["per_look_confidence"],
-                                        threshold=min_meaningful_speedup)
+                                        threshold=min_meaningful_speedup,
+                                        aa_resolution=(cpu_controls.get("before") or {}).get("t_resolution"))
             look["rounds"] = r
             sequential["looks"].append(look)
             if look["decision"] != "continue" or r == schedule[-1]:

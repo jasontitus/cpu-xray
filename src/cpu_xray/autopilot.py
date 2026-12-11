@@ -51,6 +51,7 @@ from .ir_asm_analyzer import analyze_source_function
 from .profiler import (
     ABBAResult,
     describe_cpu_time_evidence,
+    describe_cpu_time_gate,
     _exec_runner,
     accepts_optimization,
     cpu_time_nonregression_gate,
@@ -73,6 +74,8 @@ SHORT_WORKLOAD_MS = 80.0
 BATCH_TARGET_MS = 300.0
 FALLBACK_MAX_NATIVE_MS = 4000.0
 _GCC_CLONE_SUFFIX = re.compile(r"(\.(?:constprop|isra|part|cold|lto_priv|localalias)(?:\.\d+)?)+$")
+FROZEN_STDIN_NAME = "stdin.bin"
+RUNNER_LAUNCH_MS = 2.0
 SIMULATE_MODES = ("auto", "always", "never")
 SIMULATE_AUTO_MAX_NATIVE_MS = 2000.0
 SIMULATION_TOP_DELTAS = 8
@@ -804,7 +807,8 @@ def _fmt_factor(val: float | None, precision: int = 3) -> str:
 def _render_turn1_brief(session: dict[str, Any]) -> str:
     base = session["baseline"]
     target = session["target"]
-    est_iter_s = base["wall_ms"] * session.get("batch", 1) * 67.0 / 1000.0
+    # Each batch member is a separate runner launch (~2 ms here), which dominates tiny workloads.
+    est_iter_s = (base["wall_ms"] + RUNNER_LAUNCH_MS) * session.get("batch", 1) * 67.0 / 1000.0
     lines: list[str] = [
         f"# CPU X-Ray Hunt Brief (`{session['session_name']}`)",
         "",
@@ -1150,9 +1154,13 @@ def _render_turn2_brief(session: dict[str, Any], row: dict[str, Any], history: l
             )
         else:
             lines.append(f"- **Hardware ABBA status:** ok=`{a.get('ok')}`, pmu_ok=`{a.get('pmu_ok')}`, verdict=`{a.get('verdict')}`")
+        gate_line = describe_cpu_time_gate(row.get("cpu_time_gate"))
+        if gate_line:
+            lines.append(f"- **CPU-time gate vs `{row['compared_against']}`:** {gate_line}")
         cpu_line = describe_cpu_time_evidence(a.get("cpu_time_evidence"))
         if cpu_line:
-            lines.append(f"- **CPU time vs `{row['compared_against']}`:** {cpu_line}")
+            label = "CPU time (bootstrap summary, advisory; not the gate)" if gate_line else "CPU time"
+            lines.append(f"- **{label} vs `{row['compared_against']}`:** {cpu_line}")
     if row.get("reverted"):
         lines.append("- **Working tree:** reverted rejected tracked edits back to last clean/promoted state.")
     if row.get("promoted"):
@@ -1172,7 +1180,10 @@ def _render_turn2_brief(session: dict[str, Any], row: dict[str, Any], history: l
         vs = h.get("compared_against") or "baseline"
         hyp = (h.get("hypothesis") or "").replace("|", "/")[:72]
         ct = "-"
-        if h.get("cpu_time_speedup"):
+        gated = (h.get("cpu_time_gate") or {}).get("cpu_time")
+        if gated:  # show what the gate judged (Student-t), not the bootstrap summary
+            ct = f"{gated['ratio']:.4f}x [{gated['lower']:.3f}, {gated['upper']:.3f}] t"
+        elif h.get("cpu_time_speedup"):
             ci = h.get("cpu_time_interval") or {}
             ct = f"{h['cpu_time_speedup']:.4f}x"
             if ci.get("lower") and ci.get("upper"):
@@ -1201,7 +1212,7 @@ def _freeze_stdin(source: str | Path, base_dir: Path) -> dict[str, Any]:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise ValueError(f"--stdin must be a regular file: {source}")
         os.set_blocking(fd, True)
-        dest = base_dir / "stdin.bin"
+        dest = base_dir / FROZEN_STDIN_NAME
         digest = hashlib.sha256()
         size = 0
         with dest.open("xb") as out:
@@ -1401,6 +1412,9 @@ def hunt_command(
         base_dir = session_dir / "baseline"
         base_dir.mkdir()
         (session_dir / "iterations").mkdir()
+        if stdin_path is not None and FROZEN_STDIN_NAME in {exe_path.name, invoked_name, Path(argv[0]).name}:
+            raise ValueError(f"the workload executable may not be named {FROZEN_STDIN_NAME} "
+                             "(reserved for the frozen stdin copy)")
         stdin_record = _freeze_stdin(stdin_path, base_dir) if stdin_path is not None else None
         frozen_stdin = stdin_record["path"] if stdin_record else None
 
@@ -1970,6 +1984,9 @@ def _iterate_session_locked(
             promoted = True
 
         coaching = _diagnose_iteration(abba, verdict)
+        if tier_gate:
+            coaching = [("Advisory bootstrap summary (the gate result follows): " + note)
+                        if note.startswith("CPU-time speedup") else note for note in coaching]
         resource_checks = _resource_checks(abba)
         if resource_checks:
             coaching.extend(resource_checks["notes"])
@@ -2342,6 +2359,12 @@ def _render_confirm_brief(report: dict[str, Any]) -> str:
                 f"energy `{re_stats.get('baseline_energy_mj')} -> {re_stats.get('candidate_energy_mj')} mJ`"
             )
 
+    prim_gate = describe_cpu_time_gate(prim.get("cpu_time_gate"))
+    if prim_gate:
+        lines.append(f"- **CPU-time gate (cumulative):** {prim_gate}")
+        if prim["cpu_time_gate"].get("reasons"):
+            lines.append("  - Reasons: " + "; ".join(prim["cpu_time_gate"]["reasons"]))
+
     lines.extend(["", "## 2. Held-Out Workloads (Anti-Overfitting & Non-Regression)"])
     if report["held_out"]:
         lines.append("| # | Args | Parity | Wall | Cycles | Verdict |")
@@ -2351,6 +2374,10 @@ def _render_confirm_brief(report: dict[str, Any]) -> str:
             c = f"{ho['cycle_reduction_ratio']:.3f}x" if ho.get("cycle_reduction_ratio") else "-"
             args_s = ho["args_str"].replace("|", "/")[:64]
             lines.append(f"| {idx} | `{args_s}` | {'PASS' if ho['parity_ok'] else 'FAIL'} | {w} | {c} | `{ho['verdict']}` |")
+        for idx, ho in enumerate(report["held_out"], start=1):
+            gate_line = describe_cpu_time_gate(ho.get("cpu_time_gate"))
+            if gate_line:
+                lines.append(f"- **CPU-time gate, held-out #{idx}:** {gate_line}")
     else:
         lines.append("_None supplied. Pass `--held-out \"<args...>\"` to verify gains generalize beyond the single tuning input._")
 

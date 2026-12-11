@@ -229,7 +229,7 @@ class StudentTTests(unittest.TestCase):
         self.assertGreater(t["upper"], boot["upper"])
 
 
-def _abba(round_ratios, *, wall_ratios=None, pmu=False, steal=0.0, controls=True, aa_res=0.01):
+def _abba(round_ratios, *, wall_ratios=None, pmu=False, steal=0.0, controls=True, aa_res=0.01, control_rounds=6):
     """Build an ABBAResult whose samples follow ABBA/BAAB order with given per-round base/cand ratios."""
     samples = []
     wall_ratios = wall_ratios or round_ratios
@@ -249,7 +249,8 @@ def _abba(round_ratios, *, wall_ratios=None, pmu=False, steal=0.0, controls=True
         noise_cv_pct=1.0, verdict="HARDWARE_EVIDENCE_UNAVAILABLE", samples=samples, pmu_ok=pmu,
         quiet_for_timing=True, fixed_work=True, host_steal_fraction=steal,
     )
-    control = {"t_resolution": aa_res, "pmu_seen": False, "host_steal_fraction": steal}
+    control = {"t_resolution": aa_res, "pmu_seen": False, "host_steal_fraction": steal,
+               "t_interval": {"rounds": control_rounds}}
     result.cpu_time_evidence = {"available": True,
                                 "aa_controls": {"before": dict(control), "after": dict(control)} if controls else {}}
     return result
@@ -279,6 +280,7 @@ class CpuTimeTierGateTests(unittest.TestCase):
             "A/A controls": dict(round_ratios=[1.3] * 6, controls=False),
             "rounds": dict(round_ratios=[1.3] * 5),
             "steal": dict(round_ratios=[1.3] * 6, steal=0.05),
+            "needs at least 6 rounds": dict(round_ratios=[1.3] * 6, control_rounds=3),
         }
         for needle, kwargs in cases.items():
             gate = profiler.cpu_time_tier_gate(_abba(**kwargs), hunt_saw_pmu=False)
@@ -320,6 +322,35 @@ class SequentialTests(unittest.TestCase):
         # CPU time clearly better but wall time clearly worse: acceptance impossible.
         self.assertEqual(run([1.3] * 6, wall=[0.8, 0.81, 0.8, 0.79, 0.8, 0.8])["decision"], "no_gain")
         self.assertEqual(run([0.9, 1.2, 0.95, 1.15, 1.0, 1.1])["decision"], "continue")
+
+    def test_decision_matches_the_gate_bar(self):
+        result = _abba([1.04, 1.045, 1.05, 1.04, 1.045, 1.05], wall_ratios=[1.005] * 6)
+        base = [x for x in result.samples if x.label == "base"]
+        cand = [x for x in result.samples if x.label == "cand"]
+        decide = profiler._sequential_decision
+        # Wall barely faster: the co-gate's 1.01 point estimate is not met, so no early "gain".
+        self.assertNotEqual(decide(base, cand, result.samples, confidence=0.99, threshold=1.02)["decision"], "gain")
+        result = _abba([1.04, 1.045, 1.05, 1.04, 1.045, 1.05])
+        base = [x for x in result.samples if x.label == "base"]
+        cand = [x for x in result.samples if x.label == "cand"]
+        self.assertEqual(decide(base, cand, result.samples, confidence=0.99, threshold=1.02)["decision"], "gain")
+        raised = decide(base, cand, result.samples, confidence=0.99, threshold=1.02, aa_resolution=0.08)
+        self.assertEqual(raised["primary_bar"], 1.08)
+        self.assertEqual(raised["decision"], "no_gain")
+
+    def test_schedule_never_exceeds_the_cap(self):
+        self.assertEqual(profiler.sequential_look_schedule(5, 5), [5])
+        self.assertEqual(profiler.sequential_look_schedule(7, 7), [7])
+        for lo in range(2, 12):
+            for hi in range(lo, 30):
+                self.assertLessEqual(max(profiler.sequential_look_schedule(lo, hi)), hi)
+
+    def test_steal_ignores_idle_time(self):
+        from unittest.mock import mock_open, patch
+
+        line = "cpu  100 0 50 10000 20 0 0 30 0 0\n"
+        with patch("builtins.open", mock_open(read_data=line)):
+            self.assertEqual(profiler.read_proc_stat_steal(), (30, 180))
 
     def test_uncertainty_gate_refuses_without_sequential_gain(self):
         result = _abba([1.3] * 6, pmu=True)
@@ -473,6 +504,28 @@ class ResourceCheckTests(unittest.TestCase):
         self.assertEqual(checks["rss_ratio"], 1.5)
         self.assertEqual(len(checks["notes"]), 2)
         self.assertIsNone(_resource_checks(None))
+
+
+
+class GateReportingTests(unittest.TestCase):
+    def test_dossier_and_brief_show_the_gated_interval(self):
+        from cpu_xray.autopilot import _render_turn2_brief
+        from cpu_xray.pr_dossier import _cpu_time_gate_lines
+
+        result = _abba([1.2, 1.21, 1.19, 1.2, 1.22, 1.2])
+        gate = profiler.cpu_time_tier_gate(result, hunt_saw_pmu=False)
+        lines = _cpu_time_gate_lines("primary", gate)
+        self.assertIn("PASSED (Student-t, 95% intervals)", lines[0])
+        self.assertIn("required lower bound 1.02", lines[0])
+        self.assertEqual(_cpu_time_gate_lines("primary", None), [])
+        row = {"iter": 1, "verdict": "ACCEPTED_CPU_TIME", "hypothesis": "h", "compared_against": "baseline",
+               "incumbent_iteration_before": 0, "changed_files": [], "build_ok": True, "build_ms": 1.0,
+               "parity_ok": True, "abba": {"ok": True, "pmu_ok": False, "verdict": "HARDWARE_EVIDENCE_UNAVAILABLE",
+                                           "cpu_time_evidence": result.cpu_time_evidence},
+               "cpu_time_gate": gate}
+        brief = _render_turn2_brief({}, row, [dict(row, cpu_time_speedup=1.2)])
+        self.assertIn("CPU-time gate vs `baseline`", brief)
+        self.assertIn("1.2033x [1.193, 1.214] t", brief)
 
 
 if __name__ == "__main__":

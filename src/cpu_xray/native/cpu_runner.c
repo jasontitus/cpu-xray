@@ -741,7 +741,7 @@ static int cmd_exec(const char *cwd, char **child_argv, const char *stdout_path,
     /* Open the input before forking so a missing, non-regular or symlinked file
        fails before any measurement, and every run reads it from offset 0. */
     int in_fd = -1;
-    if (stdin_path && stdin_path[0] != '\0') {
+    if (stdin_path) { /* an empty path fails open() and is reported, not ignored */
         in_fd = open(stdin_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
         struct stat in_st;
         if (in_fd < 0 || fstat(in_fd, &in_st) != 0 || !S_ISREG(in_st.st_mode)) {
@@ -816,11 +816,13 @@ static int cmd_exec(const char *cwd, char **child_argv, const char *stdout_path,
             _exit(126);
         }
         if (out_fd != STDOUT_FILENO) close(out_fd);
+        else if (fcntl(out_fd, F_SETFD, 0) != 0) _exit(126); /* dup2(fd, fd) keeps FD_CLOEXEC */
         if (in_fd >= 0) {
             if (dup2(in_fd, STDIN_FILENO) < 0) {
                 _exit(126);
             }
             if (in_fd != STDIN_FILENO) close(in_fd);
+            else if (fcntl(in_fd, F_SETFD, 0) != 0) _exit(126);
         }
         int devnull_err = open("/dev/null", O_WRONLY);
         if (devnull_err < 0 || dup2(devnull_err, STDERR_FILENO) < 0) {

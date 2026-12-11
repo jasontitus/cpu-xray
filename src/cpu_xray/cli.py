@@ -501,6 +501,9 @@ def cmd_abba(args: argparse.Namespace) -> int:
     print(json.dumps(report, indent=2))
     summary = describe_cpu_time_evidence(report.get("cpu_time_evidence"))
     if summary and not report.get("pmu_ok"):
+        if (report.get("sequential") or {}).get("enabled"):
+            summary += (" [after sequential stopping this interval is not a valid 95% interval; "
+                        "use the sequential decision]")
         print(f"{res.verdict}: {summary}", file=sys.stderr)
     return 0 if res.ok else 2
 

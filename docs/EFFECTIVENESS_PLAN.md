@@ -221,7 +221,7 @@ Adversarial reviews of designs and diffs are recorded here with dispositions.
 | Quiet host judged by loadavg only; steal invisible | should-fix | Adopted: ABBA records `/proc/stat` steal share over the run; tier fails above 2%. |
 | `session_status` picks best by cycles (0 for CPU-time rows) | should-fix | Adopted: best = promoted incumbent. |
 | Cachegrind fallback: "file exists" admits system headers and rejects relative paths | should-fix | Adopted: resolve relative paths against repo and cwd; require the file inside the repo (or cwd when no repo). |
-| Cachegrind counts are exclusive; libc time disappears | should-fix | Partly: brief reports the instruction share outside the project. Callgrind inclusive ranking deferred. |
+| Cachegrind counts are exclusive; libc time disappears | should-fix | Fixed later (P1.4 revision): Callgrind, with library calls charged to the project caller. |
 | ISA dispatch differs under Valgrind | should-fix | Adopted: warning in the brief. |
 | Fallback has no time cap | should-fix | Adopted: skipped when one native run exceeds 4 s; timeout ≤ 600 s. |
 | Simulation cache key too narrow | should-fix | Adopted: key = binary hash, argv, cwd, stdin hash, Valgrind version. |
@@ -235,3 +235,26 @@ Adversarial reviews of designs and diffs are recorded here with dispositions.
 | `SESSION_VERSION` not bumped → older tools ignore new fields | should-fix | Adopted: version bump; older sessions load with stdin=None, batch=1, tier=hardware. |
 | Layout padding only in A/A is lopsided | should-fix | Adopted for P1.7: padding varies per round in both control and candidate ABBA, same value within a round. |
 | ≥0.98 per-case gate on point estimates; false-accept rate needs many A/A trials | nit | Noted for P3.1/P4.1. |
+
+### Code review 1 (independent reviewer, diff `9cb00ea..0d6bb16`)
+
+The reviewer ran Monte Carlo trials through the real `run_abba_comparison` and
+gate with stubbed measurements: A/A at 6 rounds 0/300 accepted, A/A with
+sequential looks to 40 rounds 0/200, true 1.019x (below threshold) 1.7%,
+CPU 1.10x with wall 0.97x 0/15, real 10% gain 15/15. No path to a false
+`ACCEPTED_CPU_TIME`/`SHIP_READY_CPU_TIME` or exit 0 was found; hardware
+`ACCEPTED`/`SHIP_READY` semantics are unchanged.
+
+| Finding | Severity | Disposition |
+|---|---|---|
+| Sequential "gain" used a lower bar than the gate (no A/A resolution, no 1.01 wall point estimate), so a look could stop on a gain the gate then rejected | should-fix | Fixed: looks use `max(threshold, 1 + before-control resolution)` without a PMU and require wall point estimates (paired ratio and ratio of medians) ≥ 1.01. |
+| Steal divided by all jiffies, so idle vCPUs dilute it (8% on 1 of 4 vCPUs reads 2%) | should-fix | Fixed: steal / busy jiffies (idle and iowait excluded). |
+| PR dossier shows no CPU-time evidence for the CPU-time tier | should-fix | Fixed: dossier and confirm brief render each CPU-time gate (intervals, level, required bound, A/A drift, wall, reasons). |
+| Briefs show the bootstrap interval and an A/A bootstrap verdict next to a Student-t gate result | should-fix | Fixed: the gate line comes first; the bootstrap line is labelled advisory; the history column shows the gated interval (marked `t`); `abba` warns that a post-stopping interval is not a 95% interval. |
+| Look schedule can exceed `--max-rounds` (5,5 → 6) | nit | Fixed: never exceeds the cap. |
+| A/A controls not held to 6 rounds | nit | Fixed: each control needs ≥ 6 rounds for the CPU-time tier. |
+| Executable named `stdin.bin` collides with the frozen input | nit | Fixed: `hunt` refuses that name when `--stdin` is used. |
+| Runner: stdin opened as fd 0 kept `FD_CLOEXEC`; `--stdin ""` ignored | nit | Fixed (also for stdout); empty path is reported as `invalid_stdin`. |
+| Duration estimate ignores ~2 ms per runner launch | nit | Fixed: estimate adds it per batch member. |
+| New untracked caches/outputs created by a candidate are not cleaned between timed runs (warm timed runs vs cold parity) | pre-existing | Open. Candidate: snapshot the working directory before/after the parity run and refuse or clean new files. |
+

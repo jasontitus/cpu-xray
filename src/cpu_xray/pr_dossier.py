@@ -110,6 +110,18 @@ def _abba_table(abba: dict[str, Any]) -> list[str]:
     ]
 
 
+def _cpu_time_gate_lines(label: str, gate: dict[str, Any] | None) -> list[str]:
+    from .profiler import describe_cpu_time_gate
+
+    line = describe_cpu_time_gate(gate)
+    if not line:
+        return []
+    out = [f"- **CPU-time gate ({label}):** {line}"]
+    if gate.get("reasons"):
+        out.append("  - Reasons: " + "; ".join(gate["reasons"]))
+    return out
+
+
 def _evidence_tier(confirm: dict | None, history: list) -> str:
     """Hardware counters, or the weaker task-clock CPU-time tier (stated so reviewers can weigh it)."""
     if confirm is not None:
@@ -246,6 +258,7 @@ def export_pr_dossier(
             lines.extend(_abba_table(prim["abba"]))
         else:
             lines.append(f"- **Status:** parity=`{prim.get('parity_ok')}`, error=`{prim.get('error')}`")
+        lines.extend(_cpu_time_gate_lines("primary", prim.get("cpu_time_gate")))
 
         held = confirm.get("held_out") or []
         lines.extend(["", "## Held-Out Workloads"])
@@ -259,6 +272,8 @@ def export_pr_dossier(
                     f"{_num(ho.get('wall_speedup'))}x | {_num(ho.get('cycle_reduction_ratio'))}x | "
                     f"`{ho.get('verdict')}` |"
                 )
+            for idx, ho in enumerate(held, start=1):
+                lines.extend(_cpu_time_gate_lines(f"held-out #{idx}", ho.get("cpu_time_gate")))
         else:
             lines.append("_None supplied._")
 
