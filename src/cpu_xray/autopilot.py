@@ -2102,6 +2102,13 @@ def _next_iteration_number(sdir: Path, history: list[dict[str, Any]]) -> int:
 
 
 DEFAULT_ABBA_ROUNDS = 5
+HELD_OUT_HINT = (
+    "Choose `--held-out` inputs that take the slow path: inputs the shortcut cannot decide, small or "
+    "cache-resident inputs, other options or locales. In field trials a 1.10x sort change was 0.93x on lines "
+    "sharing an 8-byte prefix, and a 1.12x jq allocator change was 0.93x on a numeric loop."
+)
+HELD_OUT_ADVICE = ("This gain is measured on the tuning input only, and a fast path costs something where it "
+                   "misses: run `confirm` before shipping. " + HELD_OUT_HINT)
 
 
 def _resolve_rounds(rounds: int | None, evidence: str) -> int:
@@ -2348,6 +2355,8 @@ def _iterate_session_locked(
                 f"{tier_gate['cpu_time']['lower']:.4f} >= required {tier_gate['required_lower_bound']:.4f}; "
                 f"wall lower bound {tier_gate['wall']['lower']:.4f}. Run `confirm --evidence cpu-time` before shipping."
             )
+        if ok:
+            coaching.append(HELD_OUT_ADVICE)
         if ok and build_recipe_changed:
             coaching.append(
                 "Build command differs from the session baseline; the win is confounded by the recipe change "
@@ -2976,7 +2985,8 @@ def _confirm_session_locked(
             "and output-file digests remain byte-exact."
         )
     if not held_out:
-        advisories.append("No --held-out workloads supplied: generalization beyond the tuning input was not checked.")
+        advisories.append("No --held-out workloads supplied: generalization beyond the tuning input was not checked. "
+                          + HELD_OUT_HINT)
     if not test_cmds:
         advisories.append("No --test-cmd unit/adversarial edge-case suite supplied: edge cases beyond the tuning input were not checked.")
     if not control or rounds < 5:

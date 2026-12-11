@@ -510,3 +510,57 @@ so grep timings taken that way measure the first-match shortcut.
 
 Corpus after these fixes (perf sampling, scratch stdout): hotspots 5/5, fixes
 accepted 5/5 (1.06x to 42.2x), A/A false accepts 0/10.
+
+### Field trial 4: zstd with perf
+
+zstd 1.5.5 (Ubuntu source, `-O3 -g`, compile database from `bear`).
+
+| Workload | perf hunt | Change | Verdict |
+|---|---|---|---|
+| `zstd -q -c` (level 3) on the 158 MB log (0.84 s) | doubleFast match finder 37–40%, `ZSTD_count` 15.4%; forensics: serial dependency latency | 16-byte SSE2 loop in `ZSTD_count` | `REJECTED_CPU_TIME_GATE`: 1.031x [1.005, 1.057], required 1.034 (instructions 0.999x) |
+| `zstd -q -19 -c` on an 8 MB text corpus (3.1 s) | `ZSTD_insertBtAndGetAllMatches` 47.3%, `MEM_readST` 21.1% (binary-tree walk, cache misses) | Prefetch both children's tree nodes and window bytes while the current match is counted | `ACCEPTED_CPU_TIME`: 1.119x [1.055, 1.186]; output byte-identical at levels 3, 16, 17, 19, `--ultra -22`, `--long` |
+
+Tool gaps found and fixed:
+
+| Gap | Fix |
+|---|---|
+| A GCC compile database was preprocessed with GCC and the result compiled with clang; GCC's `xmmintrin.h` does not compile under clang, so the brief had no IR forensics | When clang is substituted, it preprocesses too. |
+| The brief listed library helpers at 0.1% (a timer interrupt, a stray PLT hit) | Helpers under 0.5% are hidden. |
+| `iterate` and `confirm` defaulted to 5 rounds while CPU-time evidence needs 6, so `confirm --evidence cpu-time` could never pass on defaults | Default is 6 under `--evidence cpu-time` (5 otherwise); an explicit count below 6 is refused with the reason. |
+| The confirm header counted only hardware held-out passes (`held-out=0/3` when all three passed their CPU-time gates) | CPU-time passes are counted, as the ship decision already did. |
+
+## Adversarial review of the field-trial results
+
+The four accepted C changes (grep 5.8x, jq 1.114x, sort 1.117x, zstd 1.119x)
+were re-examined: an independent reviewer read the statistics and the patches,
+and every claim was re-timed with a separate harness (not cpu-xray code: ABBA
+order, CPU from `wait4` rusage, stdout to a file, binaries copied to paths of
+equal length) and on held-out inputs chosen to make each change lose.
+
+Harness noise floor first: the same binary against itself, a byte-identical
+copy, and a clean rebuild with identical `.text` gave 0.986x, 1.003x, 1.004x
+and (an earlier run) 1.031x. Differences under about 3% are noise on this VM,
+and the harness's bootstrap interval is too narrow (the same-file run excluded
+1.0). cpu-xray's gate uses a Student-t interval scaled by A/A drift instead.
+
+| Claim | Re-timed on the trial workload | Held-out and controls | Verdict |
+|---|---|---|---|
+| zstd -19 prefetch 1.119x | 1.115x; with slots swapped 0.898x (= 1.114x) | Placebo (same prefetch count, already-cached addresses) 1.039x and 1.028x, inside noise; real tarballs of `/usr/include` 1.09x and `/usr/bin` 1.07x; `--ultra -22` 1.06x; 300 KB cache-resident input 1.04x (noise); level 3 (code untouched) 1.04x, CI includes 1. `confirm` held-outs 1.11x, 1.157x, 1.099x passed; its primary gate failed (1.11x [1.053, 1.17] against 1.082) because other work raised A/A drift to ±7.6% during the run. | Real, about 7–11% on text and 4–9% on binaries/headers, at levels 16+ only. The mechanism holds: the gain disappears when the data fits in cache and a placebo shows none. |
+| grep 5.8x | 5.82x with `LC_ALL=C.UTF-8`, 5.81x with `LANG=C.UTF-8` | `LC_CTYPE=C.UTF-8` alone (this container's default) 0.99x: the patch checks that LC_COLLATE is C.UTF-8, and it is `C` there. `LC_ALL=C` 1.01x. Patched grep in C.UTF-8 against unpatched grep in C: 0.99x. | Real but narrow: C.UTF-8 now runs as fast as the C locale; `LC_ALL=C` already gave that. No change for en_US.UTF-8 (not installed here, so not tested). The earlier "3 locales" correctness sweep reached the new branch in only one (C.utf8). |
+| sort 1.117x | 1.10x (`--parallel=1`); default parallelism 1.076x CPU, 1.015x wall | Lines sharing a 9-byte timestamp prefix **0.939x**; file paths (shared `/usr/…`) 0.962x; `LC_ALL=C.UTF-8` 0.98x (hard locale; the patched code is not reached). `confirm` with these held-outs: `NEEDS_WORK`, both held-outs failed (0.933x, 0.952x). | **Not a general improvement.** The 8-byte shortcut pays when lines differ early (the IP-prefixed log) and costs about 5% when they do not. The bswap compare is also wrong on big-endian hosts. |
+| jq 1.114x | 1.122x; `GLIBC_TUNABLES=glibc.malloc.mxfast=0` on the *unpatched* binary 1.123x (no layout effect) | `jq .` 0.975x, `.[]` 0.971x, `.name` over 200k small objects 0.979x, `reduce range(3e6)` **0.938x**, startup 1.00x. `confirm` with two of these: `NEEDS_WORK`, held-outs 0.927x and 0.955x. | **Not a general improvement.** A trade-off that wins on large `group_by` and loses 2–6% elsewhere. |
+
+What this says about the tool:
+
+- The gate did what it claims: every accepted speedup reproduced within a few
+  percent under a separate harness, and none was an artifact of build flags
+  (identical producer strings; a clean rebuild had identical `.text`).
+- `confirm` with adversarial held-outs caught both regressions. The failure
+  was procedural: sort and jq were accepted by `iterate` on one workload and
+  never confirmed. `iterate` now ends every accept with advice to run
+  `confirm` with held-outs that take the slow path, and `confirm` without
+  held-outs says the same.
+- Same-binary A/A controls cannot see code-layout effects. Here a placebo
+  build and a clean rebuild both stayed within the 3% noise floor, but a
+  layout control (placebo build or one binary with a runtime switch) is the
+  check to add when a claimed gain is near that floor.
