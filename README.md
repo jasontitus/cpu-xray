@@ -114,6 +114,8 @@ cpu-xray startup -- ./my-python-cli --help
 cpu-xray memory -- ./tool input.txt
 # System calls (strace): waiting, unbuffered I/O, path probing
 cpu-xray syscalls -- ./tool input.txt
+# Rank functions in a pprof profile (Go -cpuprofile, pprof-rs), runtime/stdlib time charged to project callers:
+cpu-xray pprof cpu.pprof --project .
 # Read existing results (hyperfine, Google Benchmark, Criterion, pytest-benchmark, go test -bench); compare two captures:
 cpu-xray import-bench before.json --compare after.json
 # Feed a frozen input on stdin, and batch short runs (hunt picks a batch automatically under ~80 ms):

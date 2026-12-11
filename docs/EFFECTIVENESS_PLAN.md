@@ -197,6 +197,37 @@ status. Items are ordered by priority.
   geometric-mean gate when the user can afford it.
   *Open question for review:* whether parity-only cases give a false sense of
   generality; the brief must say they were checked, not timed.
+  *Implementation design (for design review 2):*
+  - `hunt --case "<args>"` (repeatable, shlex-split, same executable, the
+    session's frozen stdin). Each case runs once on the frozen baseline and
+    must exit 0. Its stdout SHA-256 and the files it creates (detected as for
+    `--held-out`) are recorded in `session.cases`; pre-existing files it
+    deletes or mutates are an error, as for the primary command.
+  - `iterate` checks each case after the primary parity check and before
+    timing: same exit code, same stdout (or `--tolerance`, which re-runs the
+    frozen baseline for that case), same output files. A mismatch is
+    `PARITY_FAILED` naming the case. With `--allow-different-output` only the
+    exit code is checked (the `--verify` hook sees primary stdout only). The
+    brief says "N cases checked for parity, not timed".
+  - `confirm` adds every recorded case to `--held-out` (deduplicated), so they
+    are timed before shipping; `--no-recorded-cases` opts out.
+  - `--case-timing all` (geometric-mean gate in `iterate`) is deferred: it
+    multiplies iteration cost and `confirm` already times the cases.
+- **Untracked writes (open item from code review 1).** A candidate that
+  writes a cache file (or memoizes results to disk) runs warm in every timed
+  run after the parity run, which can fake a speedup. Design:
+  - Snapshot the working directory tree (path → size, mtime, inode; `.git`,
+    the session directory, `__pycache__` and `*.pyc` excluded; skipped with a
+    warning above 50,000 entries) before and after the baseline dry run in
+    `hunt`. Changes not explained by recorded output files are stored as
+    `volatile_paths`: the baseline writes them too, so both sides see them.
+  - In `iterate`, snapshot around the candidate parity run (and the case
+    runs). Any other created, modified or deleted path stops the iteration
+    with `UNTRACKED_WRITES` before timing. `--allow-untracked-writes` turns
+    this into a warning in the row and brief. Writes outside the working
+    directory (`~/.cache`, `/tmp`) are not detected; the brief says so.
+  - Sessions created before this change carry no snapshot record and skip
+    the check.
 - **P3.2 Import existing benchmark results.** `cpu-xray import-bench` reads
   Criterion `estimates.json`, Google Benchmark JSON, pytest-benchmark JSON and
   `go test -bench` text into one table, and compares two runs. These are
@@ -205,7 +236,15 @@ status. Items are ordered by priority.
   JSON. Comparisons use unpaired Welch t-intervals on log times where both sides
   have samples, report `NO_INTERVAL` otherwise, and always print the caveat that
   separate captures cannot separate drift from change.
-- **P3.3 Go support.** pprof import for discovery. *Not started.*
+- **P3.3 Go support.** pprof import for discovery. *Done:* `cpu-xray pprof
+  PROFILE` reads gzip or raw pprof protobuf (Go `-cpuprofile`, pprof-rs,
+  `pprof -proto` output) with a built-in decoder and ranks functions by flat,
+  cumulative and *attributed* share. The attributed column charges runtime,
+  standard-library and dependency-module leaf time to the nearest project
+  frame, as the Callgrind fallback does. Project code is the module named by the
+  nearest `go.mod` (plus `main`), else files under `--project`. Checked on a
+  real Go profile: the `strings.Index` loop's function gets 100% attributed
+  with 0% flat. Timing still goes through `hunt`/`iterate` on the binary.
 
 ### P4. Measure the tool itself
 

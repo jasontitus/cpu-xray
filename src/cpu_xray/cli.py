@@ -119,6 +119,17 @@ def cmd_import_bench(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_pprof(args: argparse.Namespace) -> int:
+    from .pprof import analyze_profile, load_profile, render_pprof
+
+    root = Path(args.project) if args.project else Path.cwd()
+    report = analyze_profile(load_profile(args.profile), sample_type=args.sample_type,
+                             project_root=None if args.no_project else root, top_k=args.top)
+    print(json.dumps(report, indent=2) if args.json else render_pprof(report, args.profile),
+          end="" if not args.json else "\n")
+    return 0
+
+
 def cmd_syscalls(args: argparse.Namespace) -> int:
     from .syscalls import render_syscalls, trace_syscalls
 
@@ -1044,6 +1055,18 @@ def build_parser() -> argparse.ArgumentParser:
     pib.add_argument("--threshold", type=_positive_float, default=1.02, help="Meaningful speedup (default 1.02)")
     pib.add_argument("--json", action="store_true", help="Emit JSON")
     pib.set_defaults(func=cmd_import_bench)
+
+    ppp = sub.add_parser("pprof", help="Rank functions in a pprof profile (Go -cpuprofile, pprof-rs, "
+                                       "`pprof -proto`), charging library time to project callers")
+    ppp.add_argument("profile", help="pprof profile (.pb.gz or raw protobuf)")
+    ppp.add_argument("--sample-type", help="Sample type to rank by (default: the profile's default, else cpu)")
+    ppp.add_argument("--project", help="Project root (default: current directory; a go.mod above it names "
+                                       "the module)")
+    ppp.add_argument("--no-project", action="store_true",
+                     help="Treat every non-standard-library function as project code")
+    ppp.add_argument("--top", type=_positive_int, default=25, help="Rows to show")
+    ppp.add_argument("--json", action="store_true", help="Emit JSON")
+    ppp.set_defaults(func=cmd_pprof)
 
     ph = sub.add_parser("host-status", help="Inspect host CPU/cache topology, loadavg, PMU counters, and optional memory latency ladder")
     ph.add_argument("--mem-probe", action="store_true", help="Run live Sattolo L1D/L2/SLC/DRAM pointer-chase & MLP=8 probe")

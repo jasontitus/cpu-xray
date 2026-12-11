@@ -21,6 +21,7 @@ Use this when the user names a command to speed up (`zstd -19 x.txt -o x.txt.zst
    - Never use input-deleting or in-place flags (`gzip` without `-k`, `zstd --rm`); `hunt` refuses them.
    - Aim for 0.3–2 s per run. Shorter runs are batched automatically (`--batch`); `--stdin` freezes a read-only copy of the input.
    - Without `perf`, hotspots come from Callgrind instruction counts (instruction share, not time share).
+   - Go programs: profile with `go test -bench <name> -cpuprofile cpu.pprof` (or `pprof.StartCPUProfile`), then `./scripts/cpu-xray pprof cpu.pprof` ranks project functions; use `hunt` on the built binary for timing.
 3. **Edit and measure, one hypothesis at a time.** Read the brief, make one falsifiable change in the hot code (see [REGIME_PLAYBOOK.md](references/REGIME_PLAYBOOK.md)), then:
    ```bash
    ./scripts/cpu-xray iterate <session> --hypothesis "<one line>" --rounds 5 --revert-on-reject --promote
