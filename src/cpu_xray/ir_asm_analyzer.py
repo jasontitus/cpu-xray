@@ -18,7 +18,7 @@ Computes:
 from __future__ import annotations
 
 import collections
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 import hashlib
 import json
 import os
@@ -279,6 +279,8 @@ def compile_source_to_ir_and_asm(
         if not clang:
             raise RuntimeError(f"{Path(tool).name} cannot emit LLVM IR and clang is unavailable")
         substituted_from, tool = tool, str(Path(clang).absolute())
+        # Preprocess with clang too: GCC's own intrinsic headers (xmmintrin.h, ...) do not compile with clang.
+        c_context = replace(c_context, compiler=tool)
         version = subprocess.run([tool, "--version"], capture_output=True, text=True, timeout=10)
         if version.returncode:
             raise RuntimeError(f"Compiler version unavailable: {version.stderr[-600:]}")

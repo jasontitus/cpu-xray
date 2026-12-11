@@ -760,8 +760,10 @@ class FieldTrialFixTests(unittest.TestCase):
             (root / "inc").mkdir()
             (root / "inc" / "cfg.h").write_text("#define SCALE 3\n")
             src = root / "work.c"
-            src.write_text('#include "cfg.h"\nint work(const int *a, int n) {\n  int s = 0;\n'
-                           "  for (int i = 0; i < n; i++) s += a[i] * SCALE;\n  return s;\n}\n")
+            # GCC's own intrinsic headers do not compile with clang: preprocessing must use clang too.
+            src.write_text('#include "cfg.h"\n#include <emmintrin.h>\nint work(const int *a, int n) {\n'
+                           "  int s = 0;\n  for (int i = 0; i < n; i++) s += a[i] * SCALE;\n"
+                           "  __m128i v = _mm_set1_epi32(s);\n  return _mm_cvtsi128_si32(v);\n}\n")
             (root / "compile_commands.json").write_text(json.dumps([{
                 "directory": str(root), "file": str(src),
                 "arguments": [shutil.which("gcc"), "-O2", "-Iinc", "-c", str(src), "-o", "work.o"]}]))
@@ -834,3 +836,22 @@ class WorkloadEnvTests(unittest.TestCase):
                 "directory": str(root), "file": "a.c", "arguments": ["cc", "-c", "a.c"]}]))
             with self.assertRaisesRegex(ValueError, r"no entry for b\.c"):
                 resolve_c_context(root / "b.c", cpu="local", compile_commands=root / "compile_commands.json")
+
+    def test_cpu_time_evidence_defaults_to_enough_rounds(self):
+        # Field trial 4 (zstd): `confirm --evidence cpu-time` used the 5-round default and
+        # failed the 6-round minimum on every gate although each interval cleared its bar.
+        from cpu_xray import autopilot
+        from cpu_xray.cli import build_parser
+        self.assertEqual(autopilot._resolve_rounds(None, "hardware"), 5)
+        self.assertEqual(autopilot._resolve_rounds(None, "cpu-time"), profiler.CPU_TIME_TIER_MIN_ROUNDS)
+        self.assertEqual(autopilot._resolve_rounds(3, "hardware"), 3)
+        self.assertEqual(autopilot._resolve_rounds(9, "cpu-time"), 9)
+        with self.assertRaisesRegex(ValueError, r"--rounds >= 6"):
+            autopilot._resolve_rounds(5, "cpu-time")
+        for fn in (autopilot.iterate_session, autopilot.confirm_session):
+            with self.assertRaisesRegex(ValueError, r"--rounds >= 6"):
+                fn("/nonexistent-session", rounds=5, evidence="cpu-time")
+        with self.assertRaisesRegex(ValueError, r"--max-rounds must be >= --rounds"):
+            autopilot.iterate_session("/nonexistent-session", evidence="cpu-time", max_rounds=5)
+        for cmd in ("iterate", "confirm"):
+            self.assertIsNone(build_parser().parse_args([cmd, "s"]).rounds)

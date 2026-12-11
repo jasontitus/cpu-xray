@@ -1389,7 +1389,8 @@ def build_parser() -> argparse.ArgumentParser:
     piter.add_argument("--hypothesis", default="", help="One-line falsifiable optimization hypothesis recorded in history")
     piter.add_argument("--build", default=None, help="Override build command for this iteration")
     piter.add_argument("--verify", default=None, help="Override verification command for this iteration")
-    piter.add_argument("--rounds", type=_positive_int, default=5, help="Palindromic ABBA rounds (default: 5)")
+    piter.add_argument("--rounds", type=_positive_int, default=None,
+                       help="Palindromic ABBA rounds (default: 5; 6 with --evidence cpu-time)")
     piter.add_argument("--control", action="store_true", help="Require before/after baseline A/A controls (enabled by default)")
     piter.add_argument("--no-control", action="store_true", help="Disable A/A controls for fast unverified screening (cannot --promote)")
     piter.add_argument("--against", choices=["incumbent", "baseline"], default="incumbent", help="Compare against promoted incumbent (default) or original frozen baseline")
@@ -1429,7 +1430,8 @@ def build_parser() -> argparse.ArgumentParser:
     pconf.add_argument("--test-cmd", action="append", default=None, help="Repeatable unit test or adversarial differential edge-case command (receives $CPU_XRAY_BASELINE_BIN and $CPU_XRAY_CANDIDATE_BIN)")
     pconf.add_argument("--verify", default=None, help="Optional semantic verification command")
     pconf.add_argument("--allow-different-output", action="store_true", help="Allow byte-different output when --verify proves equivalence")
-    pconf.add_argument("--rounds", type=_positive_int, default=5, help="Palindromic ABBA rounds (default: 5)")
+    pconf.add_argument("--rounds", type=_positive_int, default=None,
+                       help="Palindromic ABBA rounds (default: 5; 6 with --evidence cpu-time)")
     pconf.add_argument("--no-control", action="store_true", help="Disable A/A controls (cannot reach SHIP_READY)")
     pconf.add_argument("--min-held-out-ratio", type=float, default=0.98, help="Non-regression floor for held-out workloads (default: 0.98)")
     pconf.add_argument("--wait-quiet-seconds", type=_nonnegative_float, default=0.0, help="Wait up to N seconds for a quiet host")

@@ -51,6 +51,7 @@ from .hotspot import (
 from .ir_asm_analyzer import analyze_source_function
 from .profiler import (
     ABBAResult,
+    CPU_TIME_TIER_MIN_ROUNDS,
     describe_cpu_time_evidence,
     describe_cpu_time_gate,
     _exec_runner,
@@ -907,8 +908,9 @@ def _render_turn1_brief(session: dict[str, Any]) -> str:
             f"ceiling {_fmt_factor(target.get('amdahl_max_ceiling'), 2)})"
         )
         lines.append(f"- **Location:** `{target.get('source_file') or '?'}:{target.get('source_line') or '?'}`")
-        if target.get("library_helpers"):
-            shown = ", ".join(f"`{h['function']}` {h['exclusive_pct']:.1f}%" for h in target["library_helpers"])
+        helpers = [h for h in target.get("library_helpers") or [] if (h.get("exclusive_pct") or 0) >= 0.5]
+        if helpers:  # below 0.5% (a timer interrupt, a stray PLT hit) is sampling noise
+            shown = ", ".join(f"`{h['function']}` {h['exclusive_pct']:.1f}%" for h in helpers)
             lines.append(f"- **Includes library code it calls or inlines:** {shown} (of all samples). "
                          "Calling it less, or with less work per call, is the lever; the library code itself is not.")
         if target.get("regime"):
@@ -2099,13 +2101,27 @@ def _next_iteration_number(sdir: Path, history: list[dict[str, Any]]) -> int:
     return highest + 1
 
 
+DEFAULT_ABBA_ROUNDS = 5
+
+
+def _resolve_rounds(rounds: int | None, evidence: str) -> int:
+    """Default ABBA rounds for an evidence tier; CPU-time evidence needs CPU_TIME_TIER_MIN_ROUNDS."""
+    floor = CPU_TIME_TIER_MIN_ROUNDS if evidence == "cpu-time" else 1
+    if rounds is None:
+        return max(DEFAULT_ABBA_ROUNDS, floor)
+    if rounds < floor:
+        raise ValueError(f"--evidence cpu-time needs --rounds >= {floor} (got {rounds}); "
+                         "with fewer rounds the CPU-time gate can never pass")
+    return rounds
+
+
 def iterate_session(
     session_dir: str | Path,
     *,
     hypothesis: str = "",
     build_cmd: str | None = None,
     verify_cmd: str | None = None,
-    rounds: int = 5,
+    rounds: int | None = None,
     control: bool = True,
     against: str = "incumbent",
     wait_quiet_seconds: float = 0.0,
@@ -2134,6 +2150,7 @@ def iterate_session(
         raise ValueError(f"evidence must be one of {', '.join(EVIDENCE_TIERS)}")
     if simulate not in SIMULATE_MODES:
         raise ValueError(f"simulate must be one of {', '.join(SIMULATE_MODES)}")
+    rounds = _resolve_rounds(rounds, evidence)
     if max_rounds is not None and max_rounds < rounds:
         raise ValueError("--max-rounds must be >= --rounds")
     if against not in ("incumbent", "baseline"):
@@ -2795,7 +2812,7 @@ def confirm_session(
     test_cmds: list[str] | None = None,
     verify_cmd: str | None = None,
     allow_different_output: bool = False,
-    rounds: int = 5,
+    rounds: int | None = None,
     control: bool = True,
     min_held_out_ratio: float = 0.98,
     wait_quiet_seconds: float = 0.0,
@@ -2811,6 +2828,9 @@ def confirm_session(
 ) -> dict[str, Any]:
     """Independently vet a discovered candidate before shipping: fresh cumulative ABBA,
     held-out parity/non-regression checks, and differential/unit `--test-cmd` gates."""
+    if evidence not in EVIDENCE_TIERS:
+        raise ValueError(f"evidence must be one of {', '.join(EVIDENCE_TIERS)}")
+    rounds = _resolve_rounds(rounds, evidence)
     if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
         raise ValueError("timeout_seconds must be finite and positive")
     if not math.isfinite(wait_quiet_seconds) or wait_quiet_seconds < 0:
