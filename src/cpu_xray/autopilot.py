@@ -49,6 +49,7 @@ from .hotspot import (
 from .ir_asm_analyzer import analyze_source_function
 from .profiler import (
     ABBAResult,
+    describe_cpu_time_evidence,
     _exec_runner,
     accepts_optimization,
     exec_with_counters,
@@ -869,14 +870,11 @@ def _diagnose_iteration(abba: ABBAResult | None, verdict: str) -> list[str]:
         msg = f"Measurement did not complete ({abba.verdict}): {'; '.join(abba.warnings) or 'check host load/command'}."
         return [msg]
     if not abba.pmu_ok:
-        cte = abba.cpu_time_evidence or {}
-        extra = ""
-        if cte.get("available"):
-            extra = f" Advisory task-clock speedup={cte.get('cpu_time_speedup')}."
-        return [
-            f"Hardware PMU counters unavailable on this host ({abba.verdict}): "
-            f"hardware acceptance cannot pass.{extra}"
-        ]
+        line = describe_cpu_time_evidence(abba.cpu_time_evidence)
+        notes = [f"Hardware PMU counters unavailable on this host ({abba.verdict})."]
+        if line:
+            notes.append(line + ".")
+        return notes
     if verdict == "ACCEPTED":
         return [
             f"VERIFIED WIN: wall {abba.wall_speedup:.4f}x, cycles {abba.cycle_reduction_ratio:.4f}x, "
@@ -951,6 +949,9 @@ def _render_turn2_brief(session: dict[str, Any], row: dict[str, Any], history: l
             )
         else:
             lines.append(f"- **Hardware ABBA status:** ok=`{a.get('ok')}`, pmu_ok=`{a.get('pmu_ok')}`, verdict=`{a.get('verdict')}`")
+        cpu_line = describe_cpu_time_evidence(a.get("cpu_time_evidence"))
+        if cpu_line:
+            lines.append(f"- **CPU time vs `{row['compared_against']}`:** {cpu_line}")
     if row.get("reverted"):
         lines.append("- **Working tree:** reverted rejected tracked edits back to last clean/promoted state.")
     if row.get("promoted"):
@@ -960,15 +961,21 @@ def _render_turn2_brief(session: dict[str, Any], row: dict[str, Any], history: l
         for note in row["coaching"]:
             lines.append(f"- {note}")
     lines.extend(["", "## Session History"])
-    lines.append("| Iter | Vs | Verdict | Wall | Cycles | Ins | Hypothesis |")
-    lines.append("|---:|---|---|---:|---:|---:|---|")
+    lines.append("| Iter | Vs | Verdict | Wall | Cycles | CPU time [95% CI] | Ins | Hypothesis |")
+    lines.append("|---:|---|---|---:|---:|---:|---:|---|")
     for h in history:
         w = f"{h['wall_speedup']:.4f}x" if h.get("wall_speedup") else "-"
         c = f"{h['cycle_reduction_ratio']:.4f}x" if h.get("cycle_reduction_ratio") else "-"
         ins = f"{h['instruction_ratio']:.4f}x" if h.get("instruction_ratio") else "-"
         vs = h.get("compared_against") or "baseline"
         hyp = (h.get("hypothesis") or "").replace("|", "/")[:72]
-        lines.append(f"| {h['iter']} | {vs} | `{h['verdict']}` | {w} | {c} | {ins} | {hyp} |")
+        ct = "-"
+        if h.get("cpu_time_speedup"):
+            ci = h.get("cpu_time_interval") or {}
+            ct = f"{h['cpu_time_speedup']:.4f}x"
+            if ci.get("lower") and ci.get("upper"):
+                ct += f" [{ci['lower']:.3f}, {ci['upper']:.3f}]"
+        lines.append(f"| {h['iter']} | {vs} | `{h['verdict']}` | {w} | {c} | {ct} | {ins} | {hyp} |")
     return "\n".join(lines) + "\n"
 
 
@@ -1592,6 +1599,9 @@ def _iterate_session_locked(
             "baseline_ipc": abba.baseline_ipc if (abba and abba.ok and abba.pmu_ok) else None,
             "candidate_ipc": abba.candidate_ipc if (abba and abba.ok and abba.pmu_ok) else None,
             "noise_cv_pct": abba.noise_cv_pct if (abba and abba.ok) else None,
+            "cpu_time_speedup": (abba.cpu_time_evidence or {}).get("cpu_time_speedup") if (abba and abba.ok) else None,
+            "cpu_time_interval": (abba.cpu_time_evidence or {}).get("speedup_95pct_interval") if (abba and abba.ok) else None,
+            "cpu_time_verdict": (abba.cpu_time_evidence or {}).get("verdict") if (abba and abba.ok) else None,
             "min_pcore_share": abba.min_pcore_share if (abba and abba.ok) else None,
             "reverted": reverted,
             "promoted": promoted,

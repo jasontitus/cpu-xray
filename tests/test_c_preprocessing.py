@@ -46,7 +46,9 @@ int work(void) {
 """)
         chunk = extract_optimization_chunk(source, "work", extra_cflags=["-DMODE=2", "-UMODE", "-DENABLED"])
         self.assertIn("return 11", chunk.inlined_helpers[0]["source"])
-        self.assertNotIn("22", chunk.assembled_prompt_chunk)
+        # The assembled chunk embeds a random temporary path; inspect only code.
+        self.assertNotIn("return 22", chunk.assembled_prompt_chunk)
+        self.assertNotIn("22", chunk.inlined_helpers[0]["source"])
         self.assertIn("helper() + 100", chunk.function_source)
         self.assertNotIn("200", chunk.function_source)
         self.assertEqual(chunk.inlined_helpers[0]["lines"], "4-4")

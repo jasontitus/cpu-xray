@@ -43,7 +43,8 @@ from .hotspot import (
 from .trace_instructions import discover_hot_instructions_live
 from .linux_perf import is_perf_data, parse_perf_hotspots, parse_perf_instruction_data
 from .ir_asm_analyzer import analyze_source_function
-from .profiler import accepts_optimization, query_host_status, run_abba_comparison, run_memory_hierarchy_probe
+from .profiler import (accepts_optimization, describe_cpu_time_evidence, query_host_status,
+                       run_abba_comparison, run_memory_hierarchy_probe)
 from .source_edit import apply_source_replacement
 from .sequence import validate_sequence
 
@@ -68,6 +69,14 @@ def cmd_host_status(args: argparse.Namespace) -> int:
     if args.mem_probe:
         failed = failed or report["memory_hierarchy_probe"].get("ok") is False
     return 2 if failed else 0
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    from .doctor import diagnose, render
+
+    report = diagnose()
+    print(json.dumps(report, indent=2) if args.json else render(report), end="" if not args.json else "\n")
+    return 0 if report["runner_probe"].get("ok") else 2
 
 
 def cmd_discover(args: argparse.Namespace) -> int:
@@ -473,6 +482,9 @@ def cmd_abba(args: argparse.Namespace) -> int:
     if work is not None:
         report["normalized_work"] = normalize_comparison(report, work)
     print(json.dumps(report, indent=2))
+    summary = describe_cpu_time_evidence(res.cpu_time_evidence)
+    if summary and not res.pmu_ok:
+        print(f"{res.verdict}: {summary}", file=sys.stderr)
     return 0 if res.ok else 2
 
 
@@ -925,6 +937,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--version", action="version", version=f"cpu-xray {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
+
+    pdoc = sub.add_parser("doctor", help="Report which tools and measurement evidence this host supports")
+    pdoc.add_argument("--json", action="store_true", help="Emit JSON")
+    pdoc.set_defaults(func=cmd_doctor)
 
     ph = sub.add_parser("host-status", help="Inspect host CPU/cache topology, loadavg, PMU counters, and optional memory latency ladder")
     ph.add_argument("--mem-probe", action="store_true", help="Run live Sattolo L1D/L2/SLC/DRAM pointer-chase & MLP=8 probe")

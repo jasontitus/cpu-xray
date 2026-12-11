@@ -8,7 +8,7 @@
  *        Runs Sattolo single-cycle random pointer-chase latency ladder (4 KiB .. max_kb)
  *        measuring exact nanoseconds/load AND hardware cycles/load (via RUSAGE_INFO_V6),
  *        plus MLP=1 vs MLP=8 parallel pointer-chase speedup and streaming read GB/s.
- *   3. `cpu_runner exec [--cwd DIR] [--stdout FILE] [--pin-cpu LIST] -- <prog> [args...]`
+ *   3. `cpu_runner exec [--cwd DIR] [--stdin FILE] [--stdout FILE] [--pin-cpu LIST] -- <prog> [args...]`
  *        macOS: executes `<prog>` under QOS_CLASS_USER_INTERACTIVE, captures child hardware
  *        `cycles`, `instructions`, `p_cycles`, `p_instructions`, `energy_nj`, and `wall_ns`
  *        using `waitid(WNOWAIT)` + `proc_pid_rusage(RUSAGE_INFO_V6)` before reaping.
@@ -30,6 +30,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -734,8 +735,27 @@ static int parse_cpu_list(const char *text, cpu_set_t *set) {
 }
 #endif
 
-static int cmd_exec(const char *cwd, char **child_argv, const char *stdout_path, const char *pin_cpus) {
+static int cmd_exec(const char *cwd, char **child_argv, const char *stdout_path, const char *pin_cpus,
+                    const char *stdin_path) {
     promote_qos();
+    /* Open the input before forking so a missing, non-regular or symlinked file
+       fails before any measurement, and every run reads it from offset 0. */
+    int in_fd = -1;
+    if (stdin_path && stdin_path[0] != '\0') {
+        in_fd = open(stdin_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+        struct stat in_st;
+        if (in_fd < 0 || fstat(in_fd, &in_st) != 0 || !S_ISREG(in_st.st_mode)) {
+            fprintf(stderr, "{\"ok\":false,\"error\":\"invalid_stdin\"}\n");
+            if (in_fd >= 0) close(in_fd);
+            return 1;
+        }
+        int flags = fcntl(in_fd, F_GETFL);
+        if (flags < 0 || fcntl(in_fd, F_SETFL, flags & ~O_NONBLOCK) != 0) {
+            fprintf(stderr, "{\"ok\":false,\"error\":\"invalid_stdin\"}\n");
+            close(in_fd);
+            return 1;
+        }
+    }
 #if defined(__linux__)
     /* The child waits on this pipe until counters are attached to it, so
        enable_on_exec starts counting exactly at execvp of the workload. */
@@ -796,6 +816,12 @@ static int cmd_exec(const char *cwd, char **child_argv, const char *stdout_path,
             _exit(126);
         }
         if (out_fd != STDOUT_FILENO) close(out_fd);
+        if (in_fd >= 0) {
+            if (dup2(in_fd, STDIN_FILENO) < 0) {
+                _exit(126);
+            }
+            if (in_fd != STDIN_FILENO) close(in_fd);
+        }
         int devnull_err = open("/dev/null", O_WRONLY);
         if (devnull_err < 0 || dup2(devnull_err, STDERR_FILENO) < 0) {
             _exit(126);
@@ -834,6 +860,7 @@ static int cmd_exec(const char *cwd, char **child_argv, const char *stdout_path,
 #else
     if (wrc == 0) hc = read_pid_counters(pid);
 #endif
+    if (in_fd >= 0) close(in_fd);
 
     int status = 0;
     pid_t waited;
@@ -878,7 +905,9 @@ static int cmd_exec(const char *cwd, char **child_argv, const char *stdout_path,
         ",\"ipc\":%.4f,\"p_cycles\":%" PRIu64 ",\"p_instructions\":%" PRIu64
         ",\"residency_known\":%s,\"pcore_cycle_share\":%s,\"energy_valid\":%s,\"energy_nj\":%s"
         ",\"peak_phys_footprint_bytes\":%" PRIu64 ",\"pageins\":%" PRIu64
-        ",\"task_clock_ns\":%s,\"counter_source\":\"%s\",\"pinned_cpus\":\"%s\"}\n",
+        ",\"task_clock_ns\":%s,\"counter_source\":\"%s\",\"pinned_cpus\":\"%s\""
+        ",\"rusage_valid\":%s,\"minflt\":%ld,\"majflt\":%ld,\"nvcsw\":%ld,\"nivcsw\":%ld"
+        ",\"stdin_redirected\":%s}\n",
         (exit_code == 0) ? "true" : "false",
         wrc,
         exit_code,
@@ -899,14 +928,20 @@ static int cmd_exec(const char *cwd, char **child_argv, const char *stdout_path,
         hc.pageins,
         task_clock,
         counter_source,
-        pin_cpus ? pin_cpus : ""
+        pin_cpus ? pin_cpus : "",
+        waited >= 0 ? "true" : "false",
+        (long)ru.ru_minflt,
+        (long)ru.ru_majflt,
+        (long)ru.ru_nvcsw,
+        (long)ru.ru_nivcsw,
+        in_fd >= 0 ? "true" : "false"
     );
     return (exit_code == 0) ? 0 : 2;
 }
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        fprintf(stderr, "Usage: cpu_runner <host-info | mem-ladder [max_kb] | exec [--cwd DIR] [--stdout FILE] [--pin-cpu LIST] -- cmd ...>\n");
+        fprintf(stderr, "Usage: cpu_runner <host-info | mem-ladder [max_kb] | exec [--cwd DIR] [--stdin FILE] [--stdout FILE] [--pin-cpu LIST] -- cmd ...>\n");
         return 1;
     }
     if (strcmp(argv[1], "host-info") == 0) {
@@ -920,6 +955,7 @@ int main(int argc, char **argv) {
         const char *cwd = NULL;
         const char *stdout_path = NULL;
         const char *pin_cpus = NULL;
+        const char *stdin_path = NULL;
         int i = 2;
         while (i < argc) {
             if (strcmp(argv[i], "--") == 0) {
@@ -927,6 +963,9 @@ int main(int argc, char **argv) {
                 break;
             } else if (strcmp(argv[i], "--cwd") == 0 && i + 1 < argc) {
                 cwd = argv[i + 1];
+                i += 2;
+            } else if (strcmp(argv[i], "--stdin") == 0 && i + 1 < argc) {
+                stdin_path = argv[i + 1];
                 i += 2;
             } else if (strcmp(argv[i], "--stdout") == 0 && i + 1 < argc) {
                 stdout_path = argv[i + 1];
@@ -953,7 +992,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, "{\"ok\":false,\"error\":\"missing_exec_argv\"}\n");
             return 1;
         }
-        return cmd_exec(cwd, &argv[i], stdout_path, pin_cpus);
+        return cmd_exec(cwd, &argv[i], stdout_path, pin_cpus, stdin_path);
     }
     fprintf(stderr, "{\"ok\":false,\"error\":\"unknown_subcommand\"}\n");
     return 1;

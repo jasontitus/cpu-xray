@@ -169,6 +169,7 @@ class TestABBAControls(unittest.TestCase):
                 now[0] += kwargs['timeout']
                 raise subprocess.TimeoutExpired(command, kwargs['timeout'])
             now[0] += 0.3  # first-use native runner compilation
+            Path(command[command.index('-o') + 1]).touch()
             return subprocess.CompletedProcess(command, 0)
 
         with tempfile.TemporaryDirectory() as td, patch.object(

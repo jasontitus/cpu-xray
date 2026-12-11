@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+import hashlib
 import json
 import math
 import os
@@ -40,22 +41,32 @@ def _get_cache_root() -> Path:
 
 def build_cpu_runner(out_bin: Path | None = None, *, deadline: float | None = None) -> Path:
     """Compile `native/cpu_runner.c` with Clang/GCC on first use and cache the binary."""
-    target = out_bin or (_get_cache_root() / "bin" / "cpu_runner")
+    # Key the cached binary by source content, not mtime: an installed package can
+    # carry an older source mtime than a stale cached runner lacking new options.
+    source_tag = hashlib.sha256(RUNNER_SRC.read_bytes()).hexdigest()[:12]
+    target = out_bin or (_get_cache_root() / "bin" / f"cpu_runner-{source_tag}")
     target.parent.mkdir(parents=True, exist_ok=True)
-    if target.is_file() and target.stat().st_mtime >= RUNNER_SRC.stat().st_mtime:
+    if target.is_file() and (out_bin is None or target.stat().st_mtime >= RUNNER_SRC.stat().st_mtime):
         return target
 
     cc = shutil.which("clang") or shutil.which("cc") or "/usr/bin/clang"
     timeout = 30.0 if deadline is None else min(30.0, deadline - time.monotonic())
     if timeout <= 0:
         raise subprocess.TimeoutExpired([cc], 0)
-    subprocess.run(
-        [cc, "-O2", "-Wall", "-Wextra", str(RUNNER_SRC), "-o", str(target)],
-        check=True,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-    )
+    # Build to a private name and rename, so concurrent first uses never execute
+    # a partially written binary.
+    staging = target.with_name(f"{target.name}.{os.getpid()}.tmp")
+    try:
+        subprocess.run(
+            [cc, "-O2", "-Wall", "-Wextra", str(RUNNER_SRC), "-o", str(staging)],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        os.replace(staging, target)
+    finally:
+        staging.unlink(missing_ok=True)
     return target
 
 
@@ -125,6 +136,12 @@ class ExecSample:
     sys_ms: float | None = None
     counter_source: str = ""
     pinned_cpus: str | None = None
+    # wait4 rusage of the workload and its reaped descendants (None when unavailable).
+    minor_faults: int | None = None
+    major_faults: int | None = None
+    voluntary_ctx_switches: int | None = None
+    involuntary_ctx_switches: int | None = None
+    stdin_redirected: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -414,8 +431,12 @@ def exec_with_counters(
     pin_cpu: int | str | list[int] | None = None,
     env: dict[str, str] | None = None,
     clean_outputs: list[Path] | None = None,
+    stdin_path: str | Path | None = None,
 ) -> ExecSample:
     """Execute `argv` once under `cpu_runner exec` and return hardware PMU counters.
+
+    `stdin_path` redirects the workload's standard input from a regular file
+    (opened without following a final symlink); otherwise stdin is /dev/null.
 
     `pin_cpu` binds the workload (and its descendants) to a logical CPU set
     (`2`, `"2,3"`, `"2-3"` or `[2, 3]`) with sched_setaffinity on Linux; it is
@@ -433,6 +454,8 @@ def exec_with_counters(
             cmd.extend(["--cwd", str(cwd)])
         if stdout_path is not None:
             cmd.extend(["--stdout", str(stdout_path)])
+        if stdin_path is not None:
+            cmd.extend(["--stdin", str(Path(stdin_path).absolute())])
         if pin_cpu is not None:
             cmd.extend(["--pin-cpu", str(pin_cpu)])
         cmd.append("--")
@@ -481,7 +504,19 @@ def exec_with_counters(
         sys_ms=float(raw["sys_ns"]) / 1e6 if isinstance(raw.get("sys_ns"), (int, float)) else None,
         counter_source=str(raw.get("counter_source") or ("proc_pid_rusage" if raw.get("pmu_ok") is True else "none")),
         pinned_cpus=(raw["pinned_cpus"] if isinstance(raw.get("pinned_cpus"), str) and raw["pinned_cpus"] else None),
+        minor_faults=_rusage_int(raw, "minflt"),
+        major_faults=_rusage_int(raw, "majflt"),
+        voluntary_ctx_switches=_rusage_int(raw, "nvcsw"),
+        involuntary_ctx_switches=_rusage_int(raw, "nivcsw"),
+        stdin_redirected=raw.get("stdin_redirected") is True,
     )
+
+
+def _rusage_int(raw: dict[str, Any], key: str) -> int | None:
+    value = raw.get(key)
+    if raw.get("rusage_valid") is not True or type(value) is not int or value < 0:
+        return None
+    return value
 
 
 def _cpu_time_evidence(base: list[ExecSample], cand: list[ExecSample], *, fixed_work: bool,
@@ -540,6 +575,13 @@ def _cpu_time_evidence(base: list[ExecSample], cand: list[ExecSample], *, fixed_
             verdict = "CPU_TIME_REGRESSION"
         elif interval["lower"] >= 1.0 / min_meaningful_speedup and interval["upper"] <= min_meaningful_speedup:
             verdict = "CPU_TIME_NEAR_PARITY"
+        elif interval["upper"] < 1.0:
+            # Resolved as slower, but by less than the meaningful threshold (or
+            # straddling it). Reporting this as noise would hide a real result.
+            verdict = "CPU_TIME_SLOWER"
+        elif interval["lower"] > 1.0:
+            # Resolved as faster, but the bound does not clear the threshold.
+            verdict = "CPU_TIME_SMALL_GAIN"
         else:
             verdict = "CPU_TIME_NOISY"
     else:
@@ -568,6 +610,42 @@ def _cpu_time_evidence(base: list[ExecSample], cand: list[ExecSample], *, fixed_
             "Advisory evidence only: it does not change the hardware verdict or acceptance gate.",
         ],
     }
+
+
+_CPU_TIME_MEANING = {
+    "CPU_TIME_FASTER": "faster; the interval clears the meaningful threshold",
+    "CPU_TIME_SMALL_GAIN": "faster, but by less than the meaningful threshold",
+    "CPU_TIME_NEAR_PARITY": "no meaningful difference (interval inside the parity band)",
+    "CPU_TIME_SLOWER": "slower, resolved; magnitude below the regression threshold",
+    "CPU_TIME_REGRESSION": "slower by more than the regression threshold",
+    "CPU_TIME_NOISY": "unresolved: the interval spans parity and the threshold",
+    "CPU_TIME_WITHIN_CONTROL_NOISE": "the effect is smaller than the drift seen between identical runs (A/A)",
+    "CPU_TIME_CONTROL_FAILED": "identical runs (A/A) differed; this host cannot resolve the effect",
+    "CPU_TIME_CONTROL_INCONCLUSIVE": "A/A control had too few rounds for an interval",
+    "FIXED_WORK_UNCONFIRMED": "equal fixed work was not attested",
+}
+
+
+def _sig(value: Any, digits: int = 4) -> str:
+    return f"{value:.{digits}g}" if isinstance(value, (int, float)) and math.isfinite(value) else "n/a"
+
+
+def describe_cpu_time_evidence(evidence: dict[str, Any] | None) -> str | None:
+    """One readable line for briefs: ratio, interval, A/A resolution, verdict and meaning."""
+    if not isinstance(evidence, dict) or not evidence.get("available"):
+        return None
+    parts = [f"CPU-time speedup {_sig(evidence.get('cpu_time_speedup'))}x"]
+    interval = evidence.get("speedup_95pct_interval")
+    if isinstance(interval, dict):
+        parts.append(f"95% interval [{_sig(interval.get('lower'))}, {_sig(interval.get('upper'))}]")
+    controls = evidence.get("aa_controls") or {}
+    resolutions = [c.get("resolution") for c in controls.values() if isinstance(c, dict) and c.get("resolution")]
+    if resolutions:
+        parts.append(f"A/A resolution ±{100 * max(resolutions):.2g}%")
+    verdict = str(evidence.get("verdict"))
+    meaning = _CPU_TIME_MEANING.get(verdict)
+    parts.append(f"verdict `{verdict}`" + (f" ({meaning})" if meaning else ""))
+    return ", ".join(parts)
 
 
 def run_abba_comparison(
@@ -827,8 +905,10 @@ def run_abba_comparison(
             # already drifted by `resolution`, so a bound inside it is not
             # distinguishable from that drift.
             verdict = result.cpu_time_evidence["verdict"]
-            if interval and ((verdict == "CPU_TIME_FASTER" and interval["lower"] < 1.0 + resolution)
-                             or (verdict == "CPU_TIME_REGRESSION" and interval["upper"] > 1.0 - resolution)):
+            if interval and ((verdict in ("CPU_TIME_FASTER", "CPU_TIME_SMALL_GAIN")
+                              and interval["lower"] < 1.0 + resolution)
+                             or (verdict in ("CPU_TIME_REGRESSION", "CPU_TIME_SLOWER")
+                                 and interval["upper"] > 1.0 - resolution)):
                 result.cpu_time_evidence["verdict"] = "CPU_TIME_WITHIN_CONTROL_NOISE"
     result.compute_uncertainty()
     return result
