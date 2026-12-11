@@ -107,6 +107,18 @@ def cmd_memory(args: argparse.Namespace) -> int:
     return 0 if report.get("available") else 2
 
 
+def cmd_import_bench(args: argparse.Namespace) -> int:
+    from .bench_import import compare_results, load_results, render_comparison, render_results
+
+    base = load_results(args.path)
+    if args.compare:
+        result = compare_results(base, load_results(args.compare), threshold=args.threshold)
+        print(json.dumps(result, indent=2) if args.json else render_comparison(result), end="" if not args.json else "\n")
+    else:
+        print(json.dumps(base, indent=2) if args.json else render_results(base), end="" if not args.json else "\n")
+    return 0
+
+
 def cmd_discover(args: argparse.Namespace) -> int:
     cmd_argv = list(args.command or [])
     if cmd_argv and cmd_argv[0] == "--":
@@ -1001,6 +1013,14 @@ def build_parser() -> argparse.ArgumentParser:
     pmem.add_argument("--json", action="store_true", help="Emit JSON")
     pmem.add_argument("command", nargs=argparse.REMAINDER, help="Command after `--`")
     pmem.set_defaults(func=cmd_memory)
+
+    pib = sub.add_parser("import-bench", help="Read hyperfine, Google Benchmark, Criterion, pytest-benchmark or "
+                                              "`go test -bench` results; optionally compare two runs (diagnostic)")
+    pib.add_argument("path", help="Results file, or a target/criterion directory (the baseline when comparing)")
+    pib.add_argument("--compare", help="Second capture (the candidate) to compare against `path`")
+    pib.add_argument("--threshold", type=_positive_float, default=1.02, help="Meaningful speedup (default 1.02)")
+    pib.add_argument("--json", action="store_true", help="Emit JSON")
+    pib.set_defaults(func=cmd_import_bench)
 
     ph = sub.add_parser("host-status", help="Inspect host CPU/cache topology, loadavg, PMU counters, and optional memory latency ladder")
     ph.add_argument("--mem-probe", action="store_true", help="Run live Sattolo L1D/L2/SLC/DRAM pointer-chase & MLP=8 probe")

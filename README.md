@@ -112,6 +112,8 @@ cpu-xray doctor
 cpu-xray startup -- ./my-python-cli --help
 # Heap allocation sites (Valgrind DHAT), page faults and peak RSS:
 cpu-xray memory -- ./tool input.txt
+# Read existing results (hyperfine, Google Benchmark, Criterion, pytest-benchmark, go test -bench); compare two captures:
+cpu-xray import-bench before.json --compare after.json
 # Feed a frozen input on stdin, and batch short runs (hunt picks a batch automatically under ~80 ms):
 cpu-xray hunt --stdin corpus.txt --batch 20 -- ./wc2
 # No hardware PMU (most cloud VMs): opt in to the weaker, separately named CPU-time tier

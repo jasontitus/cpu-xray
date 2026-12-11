@@ -179,7 +179,10 @@ status. Items are ordered by priority.
   Criterion `estimates.json`, Google Benchmark JSON, pytest-benchmark JSON and
   `go test -bench` text into one table, and compares two runs. These are
   diagnostic comparisons (no A/A, unless the user runs repeated captures).
-  *Planned.*
+  *Done:* `cpu-xray import-bench PATH [--compare PATH2]`, also reading hyperfine
+  JSON. Comparisons use unpaired Welch t-intervals on log times where both sides
+  have samples, report `NO_INTERVAL` otherwise, and always print the caveat that
+  separate captures cannot separate drift from change.
 - **P3.3 Go support.** pprof import for discovery. *Not started.*
 
 ### P4. Measure the tool itself
