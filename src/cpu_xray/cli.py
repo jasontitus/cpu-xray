@@ -93,6 +93,20 @@ def cmd_startup(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_memory(args: argparse.Namespace) -> int:
+    from .memory import profile_memory, render_memory
+
+    cmd_argv = list(args.command or [])
+    if cmd_argv and cmd_argv[0] == "--":
+        cmd_argv = cmd_argv[1:]
+    if not cmd_argv:
+        raise ValueError("memory requires a command after `--`")
+    report = profile_memory(cmd_argv, cwd=args.cwd, stdin_path=args.stdin, timeout_s=args.timeout_seconds,
+                            top=args.top)
+    print(json.dumps(report, indent=2) if args.json else render_memory(report), end="" if not args.json else "\n")
+    return 0 if report.get("available") else 2
+
+
 def cmd_discover(args: argparse.Namespace) -> int:
     cmd_argv = list(args.command or [])
     if cmd_argv and cmd_argv[0] == "--":
@@ -978,6 +992,15 @@ def build_parser() -> argparse.ArgumentParser:
     pstart.add_argument("--json", action="store_true", help="Emit JSON")
     pstart.add_argument("command", nargs=argparse.REMAINDER, help="Command after `--`")
     pstart.set_defaults(func=cmd_startup)
+
+    pmem = sub.add_parser("memory", help="Heap allocation sites (Valgrind DHAT) plus native page faults and peak RSS")
+    pmem.add_argument("--top", type=_positive_int, default=10, help="Rows per table")
+    pmem.add_argument("--cwd", help="Working directory for the command")
+    pmem.add_argument("--stdin", help="Regular file fed to the command on standard input")
+    pmem.add_argument("--timeout-seconds", type=_positive_float, default=600.0, help="Timeout per run")
+    pmem.add_argument("--json", action="store_true", help="Emit JSON")
+    pmem.add_argument("command", nargs=argparse.REMAINDER, help="Command after `--`")
+    pmem.set_defaults(func=cmd_memory)
 
     ph = sub.add_parser("host-status", help="Inspect host CPU/cache topology, loadavg, PMU counters, and optional memory latency ladder")
     ph.add_argument("--mem-probe", action="store_true", help="Run live Sattolo L1D/L2/SLC/DRAM pointer-chase & MLP=8 probe")

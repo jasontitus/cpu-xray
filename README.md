@@ -110,6 +110,8 @@ cpu-xray status /tmp/cpu-xray-hunts/zstd-*
 cpu-xray doctor
 # Where does a short command's startup go (Python imports, dynamic loading)?
 cpu-xray startup -- ./my-python-cli --help
+# Heap allocation sites (Valgrind DHAT), page faults and peak RSS:
+cpu-xray memory -- ./tool input.txt
 # Feed a frozen input on stdin, and batch short runs (hunt picks a batch automatically under ~80 ms):
 cpu-xray hunt --stdin corpus.txt --batch 20 -- ./wc2
 # No hardware PMU (most cloud VMs): opt in to the weaker, separately named CPU-time tier

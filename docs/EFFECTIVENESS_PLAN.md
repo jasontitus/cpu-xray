@@ -152,7 +152,11 @@ status. Items are ordered by priority.
   summary (allocation count, bytes allocated, peak heap, top allocation sites)
   plus page faults from the runner. Peak RSS becomes a reported non-regression
   check in `iterate` (warning when the candidate's median peak RSS grows > 10%).
-  RSS warning: *done* (`resource_checks` in the iteration row). DHAT command: *planned*.
+  RSS warning: *done* (`resource_checks` in the iteration row). *Done:* `cpu-xray memory -- cmd`
+  ranks allocation sites (first frame outside the allocator) by block count and by
+  peak live bytes, reports bytes still live at exit, and flags short-lived churn
+  and allocations that are barely touched; page faults and peak RSS come from a
+  native runner run.
 - **P2.3 System calls, I/O and threads.** Runner reports voluntary/involuntary
   context switches and page faults from `wait4`; `iterate` flags I/O-bound runs
   (CPU time / wall < 0.7). Runner counters and the waiting flag: *done*. `strace -c` summary when

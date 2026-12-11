@@ -16,7 +16,7 @@ Use [`./scripts/cpu-xray`](./scripts/cpu-xray) as the profiler, compiler-forensi
 
 Use this when the user names a command to speed up (`zstd -19 x.txt -o x.txt.zstd`, `./tool bench data.bin`). Full detail for every step: [references/AUTOPILOT.md](references/AUTOPILOT.md).
 
-1. **Check the host.** `./scripts/cpu-xray doctor` says whether hardware counters, `perf` and Valgrind work, and which evidence tier `iterate` can reach. If one run takes tens of milliseconds, also run `./scripts/cpu-xray startup -- <cmd>`: when imports or dynamic loading dominate, fix those first.
+1. **Check the host.** `./scripts/cpu-xray doctor` says whether hardware counters, `perf` and Valgrind work, and which evidence tier `iterate` can reach. If one run takes tens of milliseconds, also run `./scripts/cpu-xray startup -- <cmd>`: when imports or dynamic loading dominate, fix those first. If the brief flags peak-RSS growth or the profile is full of `malloc`/`free`, run `./scripts/cpu-xray memory -- <cmd>` to see allocation sites.
 2. **Profile.** `./scripts/cpu-xray hunt -- <cmd> [args]` (options: `--repo`, `--build`, `--verify`, `--stdin FILE`, `--batch N`, `--output-file`). It freezes the baseline binary and outputs, profiles, extracts the #1 hotspot and writes `<session>/turn1_brief.md`.
    - Never use input-deleting or in-place flags (`gzip` without `-k`, `zstd --rm`); `hunt` refuses them.
    - Aim for 0.3–2 s per run. Shorter runs are batched automatically (`--batch`); `--stdin` freezes a read-only copy of the input.
