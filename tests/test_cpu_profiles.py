@@ -1,6 +1,7 @@
 """Tests for CPU profile detection and the Zen 3 profile used by CI runners."""
 from __future__ import annotations
 
+import os
 import unittest
 from unittest import mock
 
@@ -43,6 +44,17 @@ class Zen3ProfileTests(unittest.TestCase):
                 mock.patch.object(cpu_profiles.platform, "system", return_value="Linux"), \
                 mock.patch.object(cpu_profiles, "_overlay_host_topology", side_effect=lambda p: p):
             self.assertEqual(cpu_profiles.detect_local_cpu_id(), "amd_zen4")
+
+    def test_env_override_resolves_local_and_none(self):
+        with mock.patch.dict(os.environ, {"CPU_XRAY_CPU_PROFILE": "amd_zen4"}):
+            self.assertEqual(cpu_profiles.resolve_cpu_profile("local").cpu_id, "amd_zen4")
+            self.assertEqual(cpu_profiles.resolve_cpu_profile(None).cpu_id, "amd_zen4")
+            self.assertEqual(cpu_profiles.resolve_cpu_profile("zen3").cpu_id, "amd_zen3")
+
+    def test_invalid_env_override_fails_closed(self):
+        with mock.patch.dict(os.environ, {"CPU_XRAY_CPU_PROFILE": "not-a-cpu"}):
+            with self.assertRaisesRegex(ValueError, "CPU_XRAY_CPU_PROFILE"):
+                cpu_profiles.resolve_cpu_profile("local")
 
     def test_unknown_amd_cpuid_still_fails_closed(self):
         info = {

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, fields, replace
+import os
 import platform
 import subprocess
 from pathlib import Path
@@ -643,11 +644,32 @@ def _local_profile() -> CPUProfile:
     return profile
 
 
+_CPU_PROFILE_ENV = "CPU_XRAY_CPU_PROFILE"
+
+
+def _env_cpu_override() -> str | None:
+    raw = os.environ.get(_CPU_PROFILE_ENV, "").strip().lower()
+    return raw or None
+
+
 def resolve_cpu_profile(name_or_host: str | None = None) -> CPUProfile:
-    if name_or_host is None:
-        return _local_profile()
-    key = name_or_host.strip().lower()
-    if key in ("auto", "local", "host"):
+    """Resolve a profile; `local`/`auto` honor an explicit ``CPU_XRAY_CPU_PROFILE`` override.
+
+    The override exists for hosts whose exact CPUID is unsupported (shared CI
+    runners) so tests can still run against a declared model. Without it,
+    unknown local CPUs remain errors rather than guessed SKUs.
+    """
+    key = "" if name_or_host is None else name_or_host.strip().lower()
+    if key in ("", "auto", "local", "host"):
+        override = _env_cpu_override()
+        if override is not None:
+            if override in CPU_PROFILES:
+                return CPU_PROFILES[override]
+            if override in HOST_ALIASES:
+                return CPU_PROFILES[HOST_ALIASES[override]]
+            raise ValueError(
+                f"Unknown {_CPU_PROFILE_ENV} value {override!r}; choose from {', '.join(CPU_PROFILES)}"
+            )
         return _local_profile()
     if key in CPU_PROFILES:
         return CPU_PROFILES[key]
