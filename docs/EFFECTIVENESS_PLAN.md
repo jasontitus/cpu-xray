@@ -89,6 +89,15 @@ status. Items are ordered by priority.
   (system libraries built without paths are excluded).
   *Risks:* memory-bound code ranks low by instruction share; AVX-512 binaries
   cannot run (reported). *Done* (rows are kept only inside the project roots).
+  *Revised after the corpus (P4.1):* exclusive Cachegrind counts ranked `main`
+  above `upcase` when 98.5% of instructions were in libc `strlen` called from
+  `upcase`. The fallback now runs Callgrind and credits each project function
+  with its own instructions plus the inclusive cost of calls it makes directly
+  into non-project code; calls between project functions are not added, so
+  project chains are not double counted (qsort-style callbacks are, and the
+  warning says so). The hot line includes those library calls, so it points
+  at the loop that calls `strlen`. GCC clone suffixes (`.constprop.0`) are
+  stripped from names. `profile_mode` keeps its old value for compatibility.
 - **P1.5 Instruction/branch deltas in iteration feedback.** When the
   measurement has no PMU and Valgrind exists, `iterate --simulate auto` runs
   Cachegrind on the candidate and on the compared binary (cached per binary
@@ -171,7 +180,17 @@ status. Items are ordered by priority.
   the function that should be found. A runner checks that `hunt` finds the
   right function, that `iterate` accepts the fix and that A/A runs (variant vs
   itself) are not accepted. Results are reported as hit rate and false-accept
-  rate per evidence tier. *Planned.*
+  rate per evidence tier. *Done:* four C cases (`strlen_loop`,
+  `quadratic_distinct`, `column_major`, `invariant_call`), runner
+  `run_corpus.py`, manual CI job. First result on this VM (no PMU, CPU-time
+  tier, 6 rounds): before the Callgrind change, 3/4 hotspots (strlen_loop
+  missed); after, 4/4 hotspots, 4/4 fixes accepted (3.0x-47x), 0/8 A/A
+  accepts. Building the corpus also caught two broken case designs (GCC
+  hoisting a pure function out of the loop; an init loop that really was the
+  hotspot), which is why cases are now timed with both GCC and Clang.
+  *Gap:* every fix is large. A case with a ~5-10% win is needed to measure
+  the gate's power near the threshold, and 8 A/A runs say little about a 5%
+  false-accept target.
 
 ### P5. Agent ergonomics
 

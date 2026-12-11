@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import platform
 import shutil
+import subprocess
 import tempfile
 import unittest
 
@@ -96,29 +97,89 @@ class RunnerStdinTests(unittest.TestCase):
 
 
 
-class CachegrindHotspotFallbackTests(unittest.TestCase):
-    def test_rows_without_source_are_dropped_and_amdahl_is_null(self):
+CALLGRIND_SAMPLE = """# callgrind format
+version: 1
+positions: line
+events: Ir
+summary: 1000
+
+fl={src}
+fn=main
+10 40
+cfl={src}
+cfn=upcase
+calls=3 7
+20 700
+cfi=???
+cfn=0x109100
+calls=1 0
+21 10
+fn=upcase
+8 100
+cob=???
+cfi=???
+cfn=0x1090b0
+calls=6000 0
+9 600
+fi=/usr/include/ctype.h
+50 5
+
+fl=sort.c
+fn=count_distinct
+30 50
+cfl=???
+cfn=qsort
+calls=1 0
+31 150
+
+fl=elf/dl-lookup.c
+fn=do_lookup_x
+1 45
+"""
+
+
+class CallgrindAttributionTests(unittest.TestCase):
+    def test_library_calls_are_charged_to_the_project_caller(self):
+        from cpu_xray.cachegrind import attribute_to_project, parse_callgrind_output
+
+        total, functions = parse_callgrind_output(CALLGRIND_SAMPLE.format(src="/p/prog.c"))
+        self.assertEqual(total, 1000)
+        rows = {r["function"]: r for r in attribute_to_project(total, functions,
+                                                                  lambda f: f in ("/p/prog.c", "sort.c"))}
+        self.assertEqual(set(rows), {"main", "upcase", "count_distinct"})
+        self.assertEqual(rows["upcase"]["self_ir"], 105)
+        self.assertEqual(rows["upcase"]["attributed_ir"], 705)
+        self.assertEqual(rows["upcase"]["hot_line"], 9)
+        # main's call into upcase (project) is not added, its call into a PLT stub is.
+        self.assertEqual(rows["main"]["attributed_ir"], 50)
+        self.assertEqual(rows["main"]["inclusive_ir"], 750)
+        self.assertEqual(rows["main"]["hot_line"], 10)
+        self.assertEqual(rows["count_distinct"]["attributed_ir"], 200)
+
+    def test_compressed_names(self):
+        from cpu_xray.cachegrind import parse_callgrind_output
+
+        text = "events: Ir\nfl=(1) /p/a.c\nfn=(1) f\n3 10\ncfl=(1)\ncfn=(2) g\ncalls=1 5\n3 20\nfn=(2)\n5 20\n"
+        _, functions = parse_callgrind_output(text)
+        self.assertEqual(functions[("f", "/p/a.c")].calls, {("g", "/p/a.c"): 20})
+        self.assertEqual(functions[("g", "/p/a.c")].self_ir, 20)
+
+    def test_hunt_fallback_ranks_project_functions(self):
         from unittest.mock import patch
         from cpu_xray import autopilot
-        from cpu_xray.cachegrind import SimulationReport, SimulationRow
 
         with tempfile.TemporaryDirectory() as td:
-            src = Path(td) / "hot.c"
+            src = Path(td) / "prog.c"
             src.write_text("int main(void){return 0;}\n")
-            report = SimulationReport(available=True, command=["x"], totals={"Ir": 1000})
-            report.functions = [
-                SimulationRow("main", str(src), None, {"Ir": 900}),
-                SimulationRow("do_lookup_x", "elf/dl-lookup.c", None, {"Ir": 100}),
-            ]
-            report.lines = {"by_instructions": [SimulationRow("main", str(src), 7, {"Ir": 800})]}
+            text = CALLGRIND_SAMPLE.format(src=src)
             with patch("cpu_xray.cachegrind.find_valgrind", return_value="/usr/bin/valgrind"), \
-                    patch("cpu_xray.cachegrind.simulate_command", return_value=report):
+                    patch("cpu_xray.cachegrind.callgrind_command", return_value=(text, "", 0)):
                 entries, warnings = autopilot._cachegrind_hotspots(
                     ["x"], cwd=Path(td), exe_path=Path(td) / "x", native_wall_ms=10.0, clean_outputs=[])
-        self.assertEqual([e.symbol for e in entries], ["main"])
-        self.assertEqual(entries[0].exclusive_pct, 90.0)
+        self.assertEqual([e.bare_name for e in entries], ["upcase", "main"])
+        self.assertEqual(entries[0].exclusive_pct, 70.5)
         self.assertIsNone(entries[0].amdahl_speedup_if_2_0x)
-        self.assertTrue(entries[0].source_location.endswith("hot.c:7"))
+        self.assertTrue(entries[0].source_location.endswith("prog.c:9"))
         self.assertTrue(any(w.startswith("HOTSPOTS_FROM_INSTRUCTION_COUNTS") for w in warnings))
 
     def test_missing_valgrind_is_silent(self):
@@ -129,6 +190,24 @@ class CachegrindHotspotFallbackTests(unittest.TestCase):
             self.assertEqual(autopilot._cachegrind_hotspots(
                 ["x"], cwd=Path("."), exe_path=Path("x"), native_wall_ms=1.0, clean_outputs=[]), ([], []))
 
+    @unittest.skipUnless(shutil.which("valgrind") and shutil.which("cc"), "needs valgrind and a C compiler")
+    def test_real_callgrind_finds_strlen_loop(self):
+        from cpu_xray import autopilot
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "prog.c"
+            src.write_text(
+                "#include <string.h>\n#include <stdio.h>\n"
+                "__attribute__((noinline)) static void up(char *s) {\n"
+                "    for (size_t i = 0; i < strlen(s); i++) s[i] = (char)(s[i] & ~32);\n}\n"
+                "int main(void) { static char b[3001]; memset(b, 'a', 3000); up(b); puts(b + 2990); return 0; }\n")
+            subprocess.run(["cc", "-O2", "-g", "-o", str(root / "prog"), str(src)], check=True)
+            entries, _ = autopilot._cachegrind_hotspots(
+                [str(root / "prog")], cwd=root, exe_path=root / "prog", native_wall_ms=5.0, clean_outputs=[])
+        self.assertEqual(entries[0].bare_name, "up")
+        self.assertGreater(entries[0].exclusive_pct, 50.0)
+        self.assertTrue(entries[0].source_location.endswith("prog.c:4"))
 
 
 class StudentTTests(unittest.TestCase):

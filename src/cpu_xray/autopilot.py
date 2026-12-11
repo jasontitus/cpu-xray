@@ -45,6 +45,7 @@ from .hotspot import (
     HotspotEntry,
     discover_hotspots_live,
     extract_optimization_chunk,
+    short_symbol_leaf,
 )
 from .ir_asm_analyzer import analyze_source_function
 from .profiler import (
@@ -71,6 +72,7 @@ EVIDENCE_TIERS = ("hardware", "cpu-time")
 SHORT_WORKLOAD_MS = 80.0
 BATCH_TARGET_MS = 300.0
 FALLBACK_MAX_NATIVE_MS = 4000.0
+_GCC_CLONE_SUFFIX = re.compile(r"(\.(?:constprop|isra|part|cold|lto_priv|localalias)(?:\.\d+)?)+$")
 SIMULATE_MODES = ("auto", "always", "never")
 SIMULATE_AUTO_MAX_NATIVE_MS = 2000.0
 SIMULATION_TOP_DELTAS = 8
@@ -1231,73 +1233,82 @@ def _cachegrind_hotspots(
     stdin_path: str | None = None,
     project_roots: list[Path] | None = None,
 ) -> tuple[list[HotspotEntry], list[str]]:
-    """Rank functions by exact Cachegrind instruction counts when time sampling is unavailable.
+    """Rank functions by exact instruction counts (Valgrind Callgrind) when time sampling is unavailable.
 
     Instruction share is not time share: memory-bound or mispredict-bound code is
-    under-ranked, so Amdahl fields stay null. Counts are exclusive, so time a
-    project function spends inside libc is not credited to it; the brief reports
-    the share outside the project instead. Only rows whose source file resolves
-    inside a project root (repo, else working directory) are kept.
+    under-ranked, so Amdahl fields stay null. Each project function is credited
+    with its own instructions plus those of library code it calls directly
+    (`strlen` in a loop is charged to the loop's function); calls between
+    project functions are not added. Only functions whose source file resolves
+    inside a project root (repo, else working directory) are ranked.
     """
-    from .cachegrind import find_valgrind, simulate_command
+    from .cachegrind import attribute_to_project, callgrind_command, find_valgrind, parse_callgrind_output
 
     if find_valgrind() is None:
         return [], []
     if native_wall_ms > FALLBACK_MAX_NATIVE_MS:
         return [], [f"INSTRUCTION_COUNT_FALLBACK_SKIPPED: one native run takes {native_wall_ms:.0f} ms; "
-                    "Cachegrind runs 20-100x slower. Use a smaller input or install perf."]
+                    "Callgrind runs 20-100x slower. Use a smaller input or install perf."]
     roots = [root.resolve() for root in (project_roots or [cwd])]
-    # Cachegrind typically runs 20-100x slower than native.
     timeout = min(600.0, max(120.0, native_wall_ms / 1000.0 * 150.0))
-    report = simulate_command(argv, cwd=cwd, top_k=60, timeout_s=timeout, cache_sim=False,
-                              branch_sim=False, stdin_path=stdin_path, clean_outputs=clean_outputs)
-    _clean_files(clean_outputs)
-    if not report.available:
-        return [], [f"INSTRUCTION_COUNT_FALLBACK_UNAVAILABLE: {report.unavailable_reason}"]
-    total = report.totals.get("Ir", 0)
+    try:
+        text, reason, _ = callgrind_command(argv, cwd=cwd, timeout_s=timeout, stdin_path=stdin_path,
+                                            clean_outputs=clean_outputs)
+    finally:
+        _clean_files(clean_outputs)
+    if text is None:
+        return [], [f"INSTRUCTION_COUNT_FALLBACK_UNAVAILABLE: {reason}"]
+    total, functions = parse_callgrind_output(text)
     if not total:
         return [], ["INSTRUCTION_COUNT_FALLBACK_UNAVAILABLE: no instructions were counted"]
-    top_lines: dict[tuple[str, str], int] = {}
-    for row in report.lines.get("by_instructions", []):
-        top_lines.setdefault((row.function, row.file), row.line or 0)
-    def project_file(raw: str) -> Path | None:
-        if not raw:
-            return None
-        candidates = [Path(raw)] if Path(raw).is_absolute() else [root / raw for root in roots] + [cwd / raw]
-        for candidate in candidates:
-            try:
-                resolved = candidate.resolve()
-            except OSError:
-                continue
-            if resolved.is_file() and any(resolved.is_relative_to(root) for root in roots):
-                return resolved
-        return None
 
+    resolved_files: dict[str, Path | None] = {}
+
+    def project_file(raw: str) -> Path | None:
+        if raw in resolved_files:
+            return resolved_files[raw]
+        found = None
+        if raw and raw != "???":
+            candidates = [Path(raw)] if Path(raw).is_absolute() else [root / raw for root in roots] + [cwd / raw]
+            for candidate in candidates:
+                try:
+                    resolved = candidate.resolve()
+                except OSError:
+                    continue
+                if resolved.is_file() and any(resolved.is_relative_to(root) for root in roots):
+                    found = resolved
+                    break
+        resolved_files[raw] = found
+        return found
+
+    rows = attribute_to_project(total, functions, lambda raw: project_file(raw) is not None)
     entries: list[HotspotEntry] = []
-    project_ir = 0
-    for row in report.functions:
-        path = project_file(row.file)
-        if path is None:
+    project_self = 0
+    for row in rows:
+        path = project_file(row["file"])
+        project_self += row["self_ir"]
+        if path is None or not row["attributed_ir"] or len(entries) >= 60:
             continue
-        ir = int(row.events.get("Ir", 0))
-        project_ir += ir
-        share = 100.0 * ir / total
-        line = top_lines.get((row.function, row.file))
-        bare = re.split(r"[(<]", row.function, maxsplit=1)[0].split("::")[-1] or row.function
+        share = 100.0 * row["attributed_ir"] / total
+        inclusive = 100.0 * row["inclusive_ir"] / total
+        # GCC clones (`f.constprop.0`, `f.isra.0`, `f.part.0`, `f.cold`) keep the declaration's name.
+        bare = _GCC_CLONE_SUFFIX.sub("", short_symbol_leaf(row["function"])) or row["function"]
+        line = row["hot_line"]
         entries.append(HotspotEntry(
-            rank=len(entries) + 1, symbol=row.function, demangled=row.function, bare_name=bare,
-            binary=str(exe_path), exclusive_pct=round(share, 2), inclusive_pct=round(share, 2),
-            exclusive_weight=float(ir), inclusive_weight=float(ir), top_caller="",
-            source_location=f"{path}:{line}" if line else str(path),
+            rank=len(entries) + 1, symbol=row["function"], demangled=row["function"], bare_name=bare,
+            binary=str(exe_path), exclusive_pct=round(share, 2), inclusive_pct=round(inclusive, 2),
+            exclusive_weight=float(row["attributed_ir"]), inclusive_weight=float(row["inclusive_ir"]),
+            top_caller="", source_location=f"{path}:{line}" if line else str(path),
             amdahl_speedup_if_1_5x=None, amdahl_speedup_if_2_0x=None, amdahl_max_ceiling=None,
         ))
+    library_share = 100.0 * (total - project_self) / total
     warnings = [
         "HOTSPOTS_FROM_INSTRUCTION_COUNTS: time sampling found no actionable hotspot, so functions are ranked "
-        "by exact Cachegrind instruction counts. Instruction share is not time share (memory- and "
+        "by exact Callgrind instruction counts. Instruction share is not time share (memory- and "
         "mispredict-bound code ranks low); Amdahl estimates are unavailable.",
-        f"INSTRUCTIONS_OUTSIDE_PROJECT({100.0 * (total - project_ir) / total:.1f}%): counts are exclusive; "
-        "instructions in libc/runtime libraries (memcpy, allocator, ...) are not credited to the project "
-        "function that called them.",
+        f"LIBRARY_INSTRUCTIONS_ATTRIBUTED({library_share:.1f}%): instructions in libc/runtime code are credited "
+        "to the project function that called it directly; a library routine calling back into the project "
+        "(qsort comparators) counts the callback twice.",
         "VALGRIND_CPU_DISPATCH: Valgrind reports a different CPU, so runtime-dispatched code (glibc ifuncs, "
         "hand-written SIMD dispatch) may take a different path than native runs.",
     ]

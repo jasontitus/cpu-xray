@@ -3,6 +3,7 @@ name: tests
 on:
   push:
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -27,3 +28,24 @@ jobs:
         run: PYTHONPATH=src python -m cpu_xray.cli doctor
       - name: Unit and integration tests
         run: PYTHONPATH=src python -m unittest discover -s tests -p "test_*.py"
+
+  known-speedups:
+    # Minutes of timing on a shared runner: run on demand only.
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang llvm valgrind
+      - name: Known-speedup corpus
+        run: python benchmarks/known_speedups/run_corpus.py --aa-runs 3 --json corpus.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: known-speedups
+          path: corpus.json

@@ -335,3 +335,182 @@ def render_comparison(result: dict[str, Any]) -> str:
     out.append("\nLimitations: " + " ".join(result.get("limitations", [])))
     return "\n".join(out)
 
+
+
+# --- Callgrind: instruction counts with call edges -------------------------------------------
+
+@dataclass
+class CallgrindFunction:
+    function: str
+    file: str
+    self_ir: int = 0
+    # (callee function, callee file) -> inclusive Ir of those calls
+    calls: dict[tuple[str, str], int] = field(default_factory=dict)
+    # source line in the function's own file -> self Ir there
+    line_ir: dict[int, int] = field(default_factory=dict)
+    # (source line, callee file, inclusive Ir) for calls made from the function's own file
+    line_calls: list[tuple[int, str, int]] = field(default_factory=list)
+
+
+def parse_callgrind_output(text: str) -> tuple[int, dict[tuple[str, str], CallgrindFunction]]:
+    """Parse an uncompressed or name-compressed Callgrind profile with `positions: line`.
+
+    Returns the total Ir and, per (function, file), the exclusive Ir, the
+    inclusive Ir of each call edge and per-line costs. Only the first event
+    (Ir, the default) is read.
+    """
+    names: dict[str, dict[str, str]] = {"fl": {}, "fn": {}, "ob": {}}
+
+    def resolve(kind: str, value: str) -> str:
+        value = value.strip()
+        if value.startswith("("):
+            close = value.find(")")
+            if close > 0:
+                ident, rest = value[1:close], value[close + 1:].strip()
+                table = names[kind]
+                if rest:
+                    table[ident] = rest
+                return table.get(ident, value)
+        return value
+
+    functions: dict[tuple[str, str], CallgrindFunction] = {}
+    total = 0
+    summary = None
+    fl = fi = ""
+    current: CallgrindFunction | None = None
+    cfl: str | None = None
+    cfn: str | None = None
+    pending_call = False
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        head = line[0]
+        if head.isdigit() or head in "+-*":
+            parts = line.split()
+            if len(parts) < 2:
+                continue
+            try:
+                number = int(parts[0]) if head.isdigit() else None
+                cost = int(parts[1])
+            except ValueError:
+                continue
+            if current is None:
+                continue
+            own_line = number is not None and fi == current.file
+            if pending_call:
+                key = (cfn or "???", cfl if cfl is not None else fl)
+                current.calls[key] = current.calls.get(key, 0) + cost
+                if own_line:
+                    current.line_calls.append((number, key[1], cost))
+                pending_call = False
+                cfl = cfn = None
+            else:
+                current.self_ir += cost
+                total += cost
+                if own_line:
+                    current.line_ir[number] = current.line_ir.get(number, 0) + cost
+            continue
+        key, _, value = line.partition("=")
+        if key in ("fl", "fi", "fe", "fn", "cfl", "cfi", "cfn", "ob", "cob"):
+            kind = "fn" if key in ("fn", "cfn") else ("ob" if key in ("ob", "cob") else "fl")
+            name = resolve(kind, value)
+            if key == "fl":
+                fl = fi = name
+            elif key in ("fi", "fe"):
+                fi = name
+            elif key == "fn":
+                fi = fl
+                current = functions.setdefault((name, fl), CallgrindFunction(name, fl))
+            elif key in ("cfl", "cfi"):
+                cfl = name
+            elif key == "cfn":
+                cfn = name
+        elif key == "calls":
+            pending_call = True
+        elif line.startswith("summary:") or line.startswith("totals:"):
+            try:
+                summary = int(line.split(":", 1)[1].split()[0])
+            except (ValueError, IndexError):
+                pass
+    return (summary if summary else total), functions
+
+
+def attribute_to_project(total: int, functions: dict[tuple[str, str], CallgrindFunction],
+                         is_project_file) -> list[dict[str, Any]]:
+    """Credit each project function with its own Ir plus the inclusive Ir of calls it makes
+    directly into non-project code (libc, runtime, PLT stubs).
+
+    This charges `strlen` in a loop to the project function that calls it. Calls
+    from one project function to another are not added, so project costs are not
+    double counted along project call chains; a library routine that calls back
+    into the project (qsort comparators) is the exception, and its callback's
+    own Ir is then counted twice. `inclusive_ir` adds every callee.
+    """
+    project_cache: dict[str, bool] = {}
+
+    def in_project(path: str) -> bool:
+        if path not in project_cache:
+            project_cache[path] = bool(path) and path != "???" and bool(is_project_file(path))
+        return project_cache[path]
+
+    rows = []
+    for (name, path), fn in functions.items():
+        if not in_project(path):
+            continue
+        library = sum(cost for (callee, callee_file), cost in fn.calls.items() if not in_project(callee_file))
+        inclusive = fn.self_ir + sum(cost for (callee, _), cost in fn.calls.items() if callee != name)
+        per_line = dict(fn.line_ir)
+        for number, callee_file, cost in fn.line_calls:
+            if not in_project(callee_file):
+                per_line[number] = per_line.get(number, 0) + cost
+        hot_line = max(per_line.items(), key=lambda item: item[1])[0] if per_line else None
+        rows.append({
+            "function": name, "file": path, "self_ir": fn.self_ir, "library_ir": library,
+            "attributed_ir": fn.self_ir + library, "inclusive_ir": min(inclusive, total) if total else inclusive,
+            "hot_line": hot_line,
+        })
+    rows.sort(key=lambda row: row["attributed_ir"], reverse=True)
+    return rows
+
+
+def callgrind_command(argv: list[str], *, cwd: str | Path | None = None, timeout_s: float = 600.0,
+                      stdin_path: str | Path | None = None,
+                      clean_outputs: list[Path] | None = None) -> tuple[str | None, str, int | None]:
+    """Run `argv` once under Callgrind. Returns (profile text or None, failure reason, exit code)."""
+    valgrind = find_valgrind()
+    if valgrind is None:
+        return None, "valgrind is not installed (apt install valgrind)", None
+    with tempfile.TemporaryDirectory(prefix="cpu-xray-callgrind-") as temporary:
+        output = Path(temporary) / "callgrind.out"
+        command = [valgrind, "--tool=callgrind", f"--callgrind-out-file={output}", "--compress-strings=no",
+                   "--compress-pos=no", "--", *argv]
+        if clean_outputs:
+            from .profiler import safe_unlink_regular
+
+            for path in clean_outputs:
+                safe_unlink_regular(path)
+        stdin_handle = None
+        try:
+            if stdin_path is not None:
+                fd = os.open(str(Path(stdin_path).absolute()), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                             | getattr(os, "O_NONBLOCK", 0))
+                stdin_handle = os.fdopen(fd, "rb")
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise OSError(f"stdin is not a regular file: {stdin_path}")
+                os.set_blocking(fd, True)
+            result = subprocess.run(command, cwd=str(cwd) if cwd is not None else None, capture_output=True,
+                                    timeout=timeout_s,
+                                    stdin=stdin_handle if stdin_handle is not None else subprocess.DEVNULL)
+        except subprocess.TimeoutExpired:
+            return None, f"simulation exceeded {timeout_s:g}s", None
+        except OSError as error:
+            return None, f"valgrind failed to start: {error}", None
+        finally:
+            if stdin_handle is not None:
+                stdin_handle.close()
+        if result.returncode != 0:
+            return None, f"workload exited with code {result.returncode} under valgrind", result.returncode
+        if not output.exists():
+            return None, "callgrind wrote no output", result.returncode
+        return output.read_text(errors="replace"), "", result.returncode
