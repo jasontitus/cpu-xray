@@ -58,6 +58,21 @@ class CPUCostEstimate:
         return asdict(self)
 
 
+
+def simd_target(profile) -> str:
+    """The instruction set that reaches the profile's widest SIMD width.
+
+    Profiles list a narrower set first (AVX2 before AVX-512, SSE4.2 before AVX2); naming it next
+    to the wider width would ask for vectors that set does not have.
+    """
+    extensions = tuple(profile.simd_extensions)
+    for bits, prefix in ((512, "AVX512"), (256, "AVX")):
+        if profile.simd_width_bits >= bits:
+            wide = [ext for ext in extensions if ext.startswith(prefix)]
+            if wide:
+                return wide[0]
+    return extensions[0] if extensions else "SIMD"
+
 def _classify_cache_tier(working_set_kb: float, cpu: CPUProfile) -> tuple[str, float]:
     l3_kb = cpu.l3_or_slc_mb * 1024.0
     if working_set_kb <= 0.85 * cpu.l1d_kb:
@@ -294,7 +309,7 @@ def evaluate_cpu_cost(
         else:
             prescriptions.insert(
                 0,
-                f"Vectorize the scalar loop across {prof.simd_width_bits}-bit SIMD lanes (`chunks_exact` autovectorization or `{prof.simd_extensions[0]}` intrinsics) "
+                f"Vectorize the scalar loop across {prof.simd_width_bits}-bit SIMD lanes (`chunks_exact` autovectorization or `{simd_target(prof)}` intrinsics) "
                 "and unroll 2-4 accumulators to saturate all vector pipes.",
             )
     elif static_prof.loop_max_simd_bits >= 128:
@@ -345,7 +360,7 @@ def render_turn1_guardrails(
     safety_rule = (
         "Crate enforces `#![forbid(unsafe_code)]` — DO NOT emit `unsafe` or `core::arch`; use `chunks_exact`, fixed-array `.try_into().unwrap()` after one `.get(...)` check, and `u64` SWAR (`from_le_bytes` + `trailing_zeros`)."
         if (lang == "rust" and forbid_unsafe)
-        else f"Preserve exact public signature and safe boundary checks; target `{ch.simd_extensions[0]}` ({ch.simd_width_bits}-bit SIMD)."
+        else f"Preserve exact public signature and safe boundary checks; target `{simd_target(ch)}` ({ch.simd_width_bits}-bit SIMD)."
     )
     ws_note = (
         f" Assumed table working set is ~{working_set_kb:.0f} KiB (not measured residency) vs `{ch.l1d_kb} KiB L1D` / `{ch.l2_kb} KiB L2`."

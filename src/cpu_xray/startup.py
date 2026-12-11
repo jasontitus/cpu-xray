@@ -46,6 +46,37 @@ def parse_importtime(stderr: str) -> list[dict[str, Any]]:
     return rows
 
 
+def _package_key(module: str) -> str:
+    """The package a module belongs to; a vendored copy (`pip._vendor.rich.x`) counts as its own package."""
+    parts = module.split(".")
+    for index, part in enumerate(parts[:-1]):
+        if part in ("_vendor", "vendor", "_vendored", "extern", "_extern"):
+            return ".".join(parts[:index + 2])
+    return parts[0]
+
+
+def import_chains(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """For each module first imported from another package, its cumulative time and importer chain.
+
+    `-X importtime` prints a module after everything it imported, so a row's importer is the
+    next row with a smaller depth. Chains run from the direct importer up to the depth-0 import.
+    """
+    found: dict[str, dict[str, Any]] = {}
+    for index, row in enumerate(rows):
+        if row["depth"] == 0 or row["module"] in found:
+            continue
+        chain, depth = [], row["depth"]
+        for later in rows[index + 1:]:
+            if later["depth"] < depth:
+                chain.append(later["module"])
+                depth = later["depth"]
+                if depth == 0:
+                    break
+        if chain and _package_key(chain[0]) != _package_key(row["module"]):
+            found[row["module"]] = {"cumulative_us": row["cumulative_us"], "chain": chain}
+    return found
+
+
 def parse_loader_statistics(stderr: str) -> list[dict[str, int]]:
     """One record per process from glibc `LD_DEBUG=statistics` output (TSC cycles)."""
     records: list[dict[str, int]] = []
@@ -185,6 +216,7 @@ def analyze_startup(argv: list[str], *, cwd: str | Path | None = None, repeat: i
             startup_modules.update(row["module"] for row in rows)
             startup_totals.append(sum(row["self_us"] for row in rows))
     if any(import_runs):
+        chain_runs = [import_chains(rows) for rows in import_runs]
         import_runs = [[row for row in rows if row["module"] not in startup_modules] for rows in import_runs]
         per_module: dict[str, dict[str, list[int]]] = {}
         per_package: dict[str, list[int]] = {}
@@ -215,6 +247,16 @@ def analyze_startup(argv: list[str], *, cwd: str | Path | None = None, repeat: i
                            key=lambda item: item[1], reverse=True)
         packages = sorted(((p, ms(v)) for p, v in per_package.items()), key=lambda item: item[1], reverse=True)
         import_ms = round(statistics.median(totals) / 1000.0, 3)
+        crossings: dict[str, dict[str, Any]] = {}
+        for run in chain_runs:
+            for module, info in run.items():
+                if module in startup_modules:
+                    continue
+                slot = crossings.setdefault(module, {"cum": [], "chain": info["chain"]})
+                slot["cum"].append(info["cumulative_us"])
+        heavy = sorted(((m, ms(c["cum"]), c["chain"]) for m, c in crossings.items()),
+                       key=lambda item: item[1], reverse=True)
+        heavy = [item for item in heavy if item[1] >= 1.0][:min(top, 10)]
         report["python"] = {
             "interpreter": interp_cmd[0] if interp_cmd else None,
             "interpreter_flags": interp_cmd[1:] if interp_cmd else [],
@@ -225,6 +267,9 @@ def analyze_startup(argv: list[str], *, cwd: str | Path | None = None, repeat: i
             "modules_imported_median": int(statistics.median(len(rows) for rows in import_runs)),
             "top_level_imports_by_cumulative_ms": [{"module": m, "cumulative_ms": v} for m, v in top_level[:top]],
             "packages_by_self_ms": [{"package": p, "self_ms": v} for p, v in packages[:top]],
+            # Modules pulled in from another package, heaviest first, with who imported them.
+            "cross_package_imports": [{"module": m, "cumulative_ms": v, "imported_by": chain}
+                                      for m, v, chain in heavy],
         }
         if floor:
             report["python"]["interpreter_floor_ms_median"] = _median(floor)
@@ -277,6 +322,14 @@ def render_startup(report: dict[str, Any]) -> str:
         lines += [f"| `{row['module']}` | {row['cumulative_ms']} |" for row in py["top_level_imports_by_cumulative_ms"]]
         lines += ["", "## Packages by own import time (non-overlapping)", "| Package | ms |", "|---|---:|"]
         lines += [f"| `{row['package']}` | {row['self_ms']} |" for row in py["packages_by_self_ms"]]
+        if py.get("cross_package_imports"):
+            lines += ["", "## Heaviest imports from other packages, and who pulls them in",
+                      "Cumulative time includes everything the module imported; nested entries overlap.", "",
+                      "| Module | ms | Imported by (direct importer first) |", "|---|---:|---|"]
+            for row in py["cross_package_imports"]:
+                chain = row["imported_by"]
+                shown = " ← ".join(f"`{m}`" for m in chain[:4]) + (f" ← … ({len(chain) - 4} more)" if len(chain) > 4 else "")
+                lines.append(f"| `{row['module']}` | {row['cumulative_ms']} | {shown} |")
     loader = report.get("dynamic_loader")
     if loader:
         lines += ["", "## Dynamic loader (glibc `LD_DEBUG=statistics`)",

@@ -428,3 +428,30 @@ Corpus after the Code review 3 fixes (file-access guard on, steal-scaled bar;
 no-PMU VM, `--evidence cpu-time`, 6 rounds): hotspots 5/5, fixes accepted 5/5
 (1.07x to 43.7x), A/A false accepts 0/10, no errors and no
 `UNTRACKED_FILE_ACCESS` false rejections.
+
+## Field trial: common slow CLI commands
+
+Run on the same no-PMU cloud VM (Intel Xeon, AVX-512, no `perf`), using real
+upstream code rather than the corpus. Each source change was written by hand
+from what the tool reported, then judged by the tool.
+
+| Command | Tool path | What the tool pointed at | Change tried | Verdict |
+|---|---|---|---|---|
+| `bzip2 -9 -c` on 8 MB of text (0.59 s) | `hunt`, `iterate --evidence cpu-time` | `mainSort` 46% (hot line in inlined `mainQSort3`), `mainGtU` 16% | compare the first 12 bytes in `mainGtU` as two big-endian words | `ACCEPTED_CPU_TIME`: 1.115x [1.071, 1.16], byte-exact, file access clean; instructions 0.916x, mispredicts 0.822x |
+| `jq` group-by over a 27 MB JSON file (1.6 s) | `hunt`, `iterate` | flat profile: parser 16%, `jv_free` 9%, allocator 15% | copy runs of plain string bytes in `jv_parser_next` with one `memcpy` | `REJECTED_CPU_TIME_GATE`: 0.993x [0.957, 1.029]; instructions only 0.984x. A correct rejection: the strings are short. |
+| `pip --version` (pip 26.2, 176 ms) | `startup`, then `abba --control` | 74% of the run is imports; the new chain table showed `rich.traceback` → `pygments.lexers` loaded only for `--debug` | defer two `rich.traceback` imports (vendored `rich/logging.py`, `cli/base_command.py`) | `CPU_TIME_FASTER`: 1.107x [1.088, 1.127] over 30 rounds (15 rounds were unresolved at ±5.9% A/A) |
+| `pytest/black/mypy --version` | `startup` | 66-73% of each run is imports (pytest: `importlib.metadata`, `dataclasses`, `argparse`) | not tried | — |
+| GNU `sort`, `grep`, `git status` (system binaries) | `syscalls`, `simulate` | `sort`: 69% of syscall time is `futex` waits, 1,954 4 KiB writes; 72% of instructions in stripped code (`???`) and 18% in `memcmp` | none: no symbols, no source | Only coarse guidance without debug symbols |
+
+Tool gaps found and fixed in this round:
+
+| Gap | Fix |
+|---|---|
+| `startup` ranked packages but did not say who imported them, so the fix (which import to defer) had to be found by hand | `startup` now lists the heaviest imports that cross a package boundary, with the importer chain. Vendored packages (`pip._vendor.rich`) count as their own package. After a fix, a re-run names the next importer (here `base_command` after `rich/logging`). |
+| The hunt brief named the profiled function (`mainSort`) but showed the source of a different one (`mainQSort3`, inlined into it) without explanation | The brief adds a note naming the inlined function that holds the hot line. Qualified Rust/C++ names are matched by token, so they do not trigger it. |
+| Guardrails said "target `AVX2` (512-bit SIMD)" on AVX-512 profiles (and SSE4.2 for 256-bit Kaby Lake) | `simd_target` picks an extension that has the profile's width. |
+
+Open: `simulate` and `discover` give no hint when most cost sits in stripped
+code (`???`); a note pointing at debug symbols (`debuginfod`, `-dbgsym`
+packages) would help. Startup gains of about 5% need about 30 `abba` rounds on
+this VM.

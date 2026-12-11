@@ -109,6 +109,7 @@ cpu-xray status /tmp/cpu-xray-hunts/zstd-*
 # Which tools and evidence tiers does this host support?
 cpu-xray doctor
 # Where does a short command's startup go (Python imports, dynamic loading)?
+# Also lists the heaviest cross-package imports and the chain that pulls each in.
 cpu-xray startup -- ./my-python-cli --help
 # Heap allocation sites (Valgrind DHAT), page faults and peak RSS:
 cpu-xray memory -- ./tool input.txt

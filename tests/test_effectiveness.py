@@ -667,3 +667,53 @@ class GateReportingTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FieldTrialFixTests(unittest.TestCase):
+    def test_simd_target_names_an_extension_with_the_profile_width(self):
+        from cpu_xray.cost_model import simd_target
+        from cpu_xray.cpu_profiles import CPU_PROFILES
+        self.assertEqual(simd_target(CPU_PROFILES["intel_emeraldrapids"]), "AVX512F")
+        self.assertEqual(simd_target(CPU_PROFILES["intel_kabylake"]), "AVX2")
+        self.assertEqual(simd_target(CPU_PROFILES["amd_zen3"]), "AVX2")
+        self.assertEqual(simd_target(CPU_PROFILES["m1"]), "NEON")
+
+    @unittest.skipUnless(shutil.which("clang") or shutil.which("cc"), "needs a C compiler for chunk extraction")
+    def test_brief_names_the_inlined_function_that_holds_the_hot_line(self):
+        from cpu_xray.autopilot import _extract_target_brief
+        from cpu_xray.hotspot import HotspotEntry
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "sorter.c"
+            src.write_text(
+                "static int inner(int *a, int n) {\n"
+                "  int s = 0;\n"
+                "  for (int i = 0; i < n; i++) s += a[i];\n"
+                "  return s;\n"
+                "}\n"
+                "int outer(int *a, int n) {\n"
+                "  return inner(a, n) + 1;\n"
+                "}\n")
+            exe = Path(td) / "sorter"
+            exe.write_bytes(b"")
+            hot = HotspotEntry(1, "outer", "outer", "outer", str(exe), 90.0, 90.0, 9, 9, "main",
+                               source_location=f"{src}:3")
+            target = _extract_target_brief([hot], Path(td), exe, None, 1)
+        self.assertTrue(target["available"])
+        self.assertEqual(target.get("source_function"), "inner")
+        self.assertTrue(any("inlined into `outer`" in note for note in target["notes"]), target["notes"])
+
+    @unittest.skipUnless(shutil.which("clang") or shutil.which("cc"), "needs a C compiler for chunk extraction")
+    def test_brief_adds_no_inlining_note_when_the_hot_line_is_in_the_profiled_function(self):
+        from cpu_xray.autopilot import _extract_target_brief
+        from cpu_xray.hotspot import HotspotEntry
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "sorter.c"
+            src.write_text("int outer(int *a, int n) {\n  int s = 0;\n  for (int i = 0; i < n; i++) s += a[i];\n"
+                           "  return s;\n}\n")
+            exe = Path(td) / "sorter"
+            exe.write_bytes(b"")
+            hot = HotspotEntry(1, "outer", "outer", "outer", str(exe), 90.0, 90.0, 9, 9, "main",
+                               source_location=f"{src}:3")
+            target = _extract_target_brief([hot], Path(td), exe, None, 1)
+        self.assertNotIn("source_function", target)
+        self.assertFalse(any("inlined into" in note for note in target["notes"]), target["notes"])

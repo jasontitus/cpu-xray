@@ -753,6 +753,15 @@ def _extract_target_brief(
         target["chunk_lines"] = [chunk.start_line, chunk.end_line]
         target["snippet"] = chunk.assembled_prompt_chunk
         forbid_unsafe = chunk.forbid_unsafe
+        profiled = str(target.get("function") or "")
+        if chunk.target_function and profiled and not re.search(
+                rf"(?<![\w]){re.escape(chunk.target_function)}(?![\w])", profiled):
+            # The profiler charges inlined code to its caller; the hot source line lives in another function.
+            target["source_function"] = chunk.target_function
+            where = f"`{src_path.name}:{src_line}`" if src_line else f"`{src_path.name}`"
+            target["notes"].append(
+                f"The hot line {where} is inside `{chunk.target_function}`, which the compiler inlined into "
+                f"`{profiled}`; the source shown is `{chunk.target_function}`. Edit it there.")
         chunk_fn = chunk.target_function
         if chunk.table_footprints:
             ws_kb = sum(chunk.table_footprints.values()) / 1024.0
