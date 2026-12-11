@@ -423,3 +423,8 @@ steal landed there; above 10% the host is rejected.
 | `-y` fd paths left escaped | nit | Fixed (`_unescape` handles octal and hex escapes). Test added. |
 | `chdir`, symlink target text, traced stdout to /dev/null | nit | Fixed: per-process cwd tracking, symlink target skipped, traced stdout goes to a regular file. |
 | Case `created_outputs` included heuristic paths that were never created | nit | Fixed: only paths the baseline created are recorded. `--case --flag` needs `--case=--flag` (argparse), documented here. |
+
+Corpus after the Code review 3 fixes (file-access guard on, steal-scaled bar;
+no-PMU VM, `--evidence cpu-time`, 6 rounds): hotspots 5/5, fixes accepted 5/5
+(1.07x to 43.7x), A/A false accepts 0/10, no errors and no
+`UNTRACKED_FILE_ACCESS` false rejections.
