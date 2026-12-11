@@ -79,6 +79,20 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     return 0 if report["runner_probe"].get("ok") else 2
 
 
+def cmd_startup(args: argparse.Namespace) -> int:
+    from .startup import analyze_startup, render_startup
+
+    cmd_argv = list(args.command or [])
+    if cmd_argv and cmd_argv[0] == "--":
+        cmd_argv = cmd_argv[1:]
+    if not cmd_argv:
+        raise ValueError("startup requires a command after `--`")
+    report = analyze_startup(cmd_argv, cwd=args.cwd, repeat=args.repeat, top=args.top,
+                             timeout_s=args.timeout_seconds, stdin_path=args.stdin)
+    print(json.dumps(report, indent=2) if args.json else render_startup(report), end="" if not args.json else "\n")
+    return 0
+
+
 def cmd_discover(args: argparse.Namespace) -> int:
     cmd_argv = list(args.command or [])
     if cmd_argv and cmd_argv[0] == "--":
@@ -951,6 +965,16 @@ def build_parser() -> argparse.ArgumentParser:
     pdoc = sub.add_parser("doctor", help="Report which tools and measurement evidence this host supports")
     pdoc.add_argument("--json", action="store_true", help="Emit JSON")
     pdoc.set_defaults(func=cmd_doctor)
+
+    pstart = sub.add_parser("startup", help="Where a short command's startup goes: Python imports and dynamic loading")
+    pstart.add_argument("--repeat", type=_positive_int, default=5, help="Clean and traced runs each (default 5)")
+    pstart.add_argument("--top", type=_positive_int, default=15, help="Rows per table")
+    pstart.add_argument("--cwd", help="Working directory for the command")
+    pstart.add_argument("--stdin", help="Regular file fed to the command on standard input")
+    pstart.add_argument("--timeout-seconds", type=_positive_float, default=120.0, help="Per-run timeout")
+    pstart.add_argument("--json", action="store_true", help="Emit JSON")
+    pstart.add_argument("command", nargs=argparse.REMAINDER, help="Command after `--`")
+    pstart.set_defaults(func=cmd_startup)
 
     ph = sub.add_parser("host-status", help="Inspect host CPU/cache topology, loadavg, PMU counters, and optional memory latency ladder")
     ph.add_argument("--mem-probe", action="store_true", help="Run live Sattolo L1D/L2/SLC/DRAM pointer-chase & MLP=8 probe")

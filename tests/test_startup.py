@@ -1,0 +1,75 @@
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+from cpu_xray.startup import analyze_startup, parse_importtime, parse_loader_statistics, python_interpreter
+
+IMPORTTIME = """\
+import time: self [us] | cumulative | imported package
+import time:       212 |        212 |   _io
+import time:        49 |         49 |       _json
+import time:       379 |        427 |     json.scanner
+import time:       496 |       7215 |   json.decoder
+import time:       193 |       7821 | json
+some program output on stderr
+"""
+
+LOADER = """\
+     14567:\t
+     14567:\truntime linker statistics:
+     14567:\t  total startup time in dynamic loader: 211127 cycles
+     14567:\t            time needed for relocation: 31845 cycles (15.0%)
+     14567:\t                 number of relocations: 774
+     14567:\t      number of relocations from cache: 8
+     14567:\t           time needed to load objects: 37480 cycles (17.7%)
+     14567:\truntime linker statistics:
+     14567:\t           final number of relocations: 774
+"""
+
+
+class StartupParsingTests(unittest.TestCase):
+    def test_importtime_depths(self):
+        rows = {r["module"]: r for r in parse_importtime(IMPORTTIME)}
+        self.assertEqual(len(rows), 5)
+        self.assertEqual(rows["json"]["depth"], 0)
+        self.assertEqual(rows["json.decoder"]["depth"], 1)
+        self.assertEqual(rows["_json"]["depth"], 3)
+        self.assertEqual(rows["json"]["cumulative_us"], 7821)
+
+    def test_loader_statistics(self):
+        self.assertEqual(parse_loader_statistics(LOADER), [
+            {"total_cycles": 211127, "relocation_cycles": 31845, "relocations": 774, "load_cycles": 37480}])
+
+    def test_interpreter_detection(self):
+        with tempfile.TemporaryDirectory() as td:
+            script = Path(td) / "tool"
+            script.write_text("#!/usr/bin/env python3\nprint(1)\n")
+            native = Path(td) / "native"
+            native.write_bytes(b"\x7fELF")
+            self.assertTrue(python_interpreter([str(script)]).endswith("python3"))
+            self.assertIsNone(python_interpreter([str(native)]))
+            self.assertEqual(python_interpreter(["./tool"], cwd=td), python_interpreter([str(script)]))
+        self.assertIsNotNone(python_interpreter(["python3", "-c", "pass"]))
+
+
+class StartupRunTests(unittest.TestCase):
+    def test_python_command(self):
+        report = analyze_startup([sys.executable, "-c", "import json"], repeat=2)
+        self.assertEqual(report["exit_codes"], [0])
+        modules = [row["module"] for row in report["python"]["top_level_imports_by_cumulative_ms"]]
+        self.assertIn("json", modules)
+        self.assertGreater(report["python"]["interpreter_floor_ms_median"], 0)
+        self.assertNotIn("PYTHONPROFILEIMPORTTIME", os.environ)
+
+    def test_failing_command_is_noted(self):
+        report = analyze_startup([sys.executable, "-c", "raise SystemExit(3)"], repeat=1)
+        self.assertEqual(report["exit_codes"], [3])
+        self.assertTrue(any("exited with" in note for note in report["notes"]))
+
+
+if __name__ == "__main__":
+    unittest.main()

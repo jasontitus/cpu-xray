@@ -159,7 +159,12 @@ status. Items are ordered by priority.
   available. Thread-count sweeps are documented as `confirm --held-out` cases.
 - **P2.4 Startup analysis.** Python `-X importtime` aggregation for Python CLIs
   (`cpu-xray startup -- python3 tool.py`), and dynamic-linker statistics
-  (`LD_DEBUG=statistics`) for native tools. *Planned.*
+  (`LD_DEBUG=statistics`) for native tools. *Done* as `cpu-xray startup -- cmd`:
+  clean runs give the wall time; traced runs set `PYTHONPROFILEIMPORTTIME=1`
+  (so console-script entry points and subprocesses report too) and
+  `LD_DEBUG=statistics`. Reports top-level imports by cumulative time, packages
+  by non-overlapping self time, the interpreter floor (`python -c pass`) and
+  loader cycles; flags imports above 30% of the traced run.
 
 ### P3. Workload suites and libraries
 

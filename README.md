@@ -108,6 +108,8 @@ cpu-xray confirm /tmp/cpu-xray-hunts/zstd-* --held-out "-19 other.txt -o /tmp/ot
 cpu-xray status /tmp/cpu-xray-hunts/zstd-*
 # Which tools and evidence tiers does this host support?
 cpu-xray doctor
+# Where does a short command's startup go (Python imports, dynamic loading)?
+cpu-xray startup -- ./my-python-cli --help
 # Feed a frozen input on stdin, and batch short runs (hunt picks a batch automatically under ~80 ms):
 cpu-xray hunt --stdin corpus.txt --batch 20 -- ./wc2
 # No hardware PMU (most cloud VMs): opt in to the weaker, separately named CPU-time tier
