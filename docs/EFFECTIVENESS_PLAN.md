@@ -201,8 +201,11 @@ status. Items are ordered by priority.
   hoisting a pure function out of the loop; an init loop that really was the
   hotspot), which is why cases are now timed with both GCC and Clang.
   `small_redundant_pass` adds a ~8% win: accepted at 1.07x CPU time with 6
-  rounds, 0/3 A/A accepts. *Gap:* a handful of A/A runs says little about a
-  5% false-accept target; quote one only after `--aa-runs 20` or more.
+  rounds, 0/3 A/A accepts. A 20-run A/A on that case (real runs, this VM):
+  0/20 accepted while the 1.08x fix was accepted, which bounds the real-host
+  false-accept rate below ~14% (95%, one-sided). The stronger evidence is code
+  review 1's Monte Carlo through the real gate (0/300 at 6 rounds, 0/200 with
+  sequential looks).
 
 ### P5. Agent ergonomics
 
