@@ -8,6 +8,7 @@ Inspired by [`metal-xray`](https://github.com/jasontitus/metal-xray), `cpu-xray`
 - **[LLM Harness Integration Guide](docs/LLM_HARNESS_GUIDE.md)** — End-to-end Python loop (`discover` -> `extract-chunk` -> `turn1` -> `diff-test`/`abba` -> `turn2`) and telemetry reference.
 - **[Historical `lz4r` Telemetry Receipt](docs/receipts/lz4r_xray_live_receipt.json)** — Original hardware counters, memory-latency ladder, and static/MCA profiles. Field names and modeling conclusions reflect the capture version, not current output; the receipt is not rewritten after classifier changes.
 - **[Sealed Compilation Provenance & Call-Sequence Replay](docs/PROVENANCE_AND_SEQUENCE_REPLAY.md)** — `metal-xray` transfer map, contract, progress, and adversarial review disposition.
+- **[Case Studies](docs/case-studies/)** — Closed-loop campaigns with receipts: [upstream `asg017/sqlite-vec` PRs](docs/case-studies/sqlite-vec-upstream/README.md) (`2.29x`–`10.25x` on real `vec0` KNN, two release-blocking bugs caught in review), [SQLite embedding similarity](docs/case-studies/sqlite-embeddings/README.md) (`7.73x` cumulative), [`zstd` 1.6.0](docs/case-studies/zstd-1.6.0/), and [field trials](docs/case-studies/field-trials/).
 
 ---
 

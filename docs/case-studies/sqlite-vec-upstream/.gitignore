@@ -1,0 +1,6 @@
+sqlite-vec/
+db/
+/bench_vec0
+/bench_base
+/bench_pr*
+__pycache__/
