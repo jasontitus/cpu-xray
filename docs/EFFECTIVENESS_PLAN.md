@@ -167,7 +167,10 @@ status. Items are ordered by priority.
   native runner run.
 - **P2.3 System calls, I/O and threads.** Runner reports voluntary/involuntary
   context switches and page faults from `wait4`; `iterate` flags I/O-bound runs
-  (CPU time / wall < 0.7). Runner counters and the waiting flag: *done*. `strace -c` summary when
+  (CPU time / wall < 0.7). Runner counters and the waiting flag: *done*.
+  `cpu-xray syscalls -- cmd` (`strace -f -c -w`): *done*; counts and errors are exact,
+  times are ptrace-inflated so only shares are reported; flags waiting-dominated
+  runs, >= 10k read/write calls and >= 100 failed path probes. `strace -c` summary when
   available. Thread-count sweeps are documented as `confirm --held-out` cases.
 - **P2.4 Startup analysis.** Python `-X importtime` aggregation for Python CLIs
   (`cpu-xray startup -- python3 tool.py`), and dynamic-linker statistics

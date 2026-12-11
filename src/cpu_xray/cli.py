@@ -119,6 +119,20 @@ def cmd_import_bench(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_syscalls(args: argparse.Namespace) -> int:
+    from .syscalls import render_syscalls, trace_syscalls
+
+    cmd_argv = list(args.command or [])
+    if cmd_argv and cmd_argv[0] == "--":
+        cmd_argv = cmd_argv[1:]
+    if not cmd_argv:
+        raise ValueError("syscalls requires a command after `--`")
+    report = trace_syscalls(cmd_argv, cwd=args.cwd, stdin_path=args.stdin, timeout_s=args.timeout_seconds,
+                            top=args.top)
+    print(json.dumps(report, indent=2) if args.json else render_syscalls(report), end="" if not args.json else "\n")
+    return 0 if report.get("available") else 2
+
+
 def cmd_discover(args: argparse.Namespace) -> int:
     cmd_argv = list(args.command or [])
     if cmd_argv and cmd_argv[0] == "--":
@@ -1013,6 +1027,15 @@ def build_parser() -> argparse.ArgumentParser:
     pmem.add_argument("--json", action="store_true", help="Emit JSON")
     pmem.add_argument("command", nargs=argparse.REMAINDER, help="Command after `--`")
     pmem.set_defaults(func=cmd_memory)
+
+    psys = sub.add_parser("syscalls", help="System-call counts, errors and time shares of one run (strace -f -c -w)")
+    psys.add_argument("--top", type=_positive_int, default=12, help="Rows per table")
+    psys.add_argument("--cwd", help="Working directory for the command")
+    psys.add_argument("--stdin", help="Regular file fed to the command on standard input")
+    psys.add_argument("--timeout-seconds", type=_positive_float, default=600.0, help="Timeout")
+    psys.add_argument("--json", action="store_true", help="Emit JSON")
+    psys.add_argument("command", nargs=argparse.REMAINDER, help="Command after `--`")
+    psys.set_defaults(func=cmd_syscalls)
 
     pib = sub.add_parser("import-bench", help="Read hyperfine, Google Benchmark, Criterion, pytest-benchmark or "
                                               "`go test -bench` results; optionally compare two runs (diagnostic)")
