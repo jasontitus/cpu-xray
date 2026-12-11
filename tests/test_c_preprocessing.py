@@ -1,6 +1,7 @@
 """Consumer regressions for compiler-selected definitions and original provenance."""
 from dataclasses import replace
 import json
+import os
 from pathlib import Path
 import shutil
 import tempfile
@@ -249,6 +250,9 @@ int work(void) {
         self.assertFalse(profile.compile_provenance["production_equivalent"])
 
     def test_database_without_target_uses_requested_local_cpu_not_driver_default(self):
+        env = patch.dict(os.environ, {"CPU_XRAY_CPU_PROFILE": ""})
+        env.start()
+        self.addCleanup(env.stop)
         source = self.source("int work(int n) { return n + 1; }\n")
         database = self.root / "compile_commands.json"
         database.write_text(json.dumps([{

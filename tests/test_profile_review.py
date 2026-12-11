@@ -16,6 +16,12 @@ from cpu_xray import cpu_profiles, profiler
 
 
 class ProfileIdentityTests(unittest.TestCase):
+    def setUp(self):
+        # These tests exercise host detection; the CI override must not mask it.
+        patcher = patch.dict(os.environ, {"CPU_XRAY_CPU_PROFILE": ""})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_unknown_names_never_inherit_local_hardware(self):
         with patch.object(cpu_profiles, "detect_local_cpu_id", return_value="m2_max"):
             for name in ("m2x_max", "m3", "some-epyc", "nuc.invalid", "", "   "):

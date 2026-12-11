@@ -28,7 +28,8 @@ class Zen3ProfileTests(unittest.TestCase):
         }
         with mock.patch.object(cpu_profiles, "_linux_cpuinfo", return_value=info), \
                 mock.patch.object(cpu_profiles.platform, "system", return_value="Linux"), \
-                mock.patch.object(cpu_profiles, "_overlay_host_topology", side_effect=lambda p: p):
+                mock.patch.object(cpu_profiles, "_overlay_host_topology", side_effect=lambda p: p), \
+                mock.patch.dict(os.environ, {"CPU_XRAY_CPU_PROFILE": ""}):
             self.assertEqual(cpu_profiles.detect_local_cpu_id(), "amd_zen3")
             self.assertEqual(cpu_profiles.resolve_cpu_profile("local").cpu_id, "amd_zen3")
             self.assertEqual(cpu_profiles.resolve_cpu_profile(None).cpu_id, "amd_zen3")

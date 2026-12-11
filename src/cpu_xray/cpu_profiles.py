@@ -659,8 +659,10 @@ def resolve_cpu_profile(name_or_host: str | None = None) -> CPUProfile:
     runners) so tests can still run against a declared model. Without it,
     unknown local CPUs remain errors rather than guessed SKUs.
     """
-    key = "" if name_or_host is None else name_or_host.strip().lower()
-    if key in ("", "auto", "local", "host"):
+    local = name_or_host is None or (
+        isinstance(name_or_host, str) and name_or_host.strip().lower() in ("auto", "local", "host")
+    )
+    if local:
         override = _env_cpu_override()
         if override is not None:
             if override in CPU_PROFILES:
@@ -671,6 +673,7 @@ def resolve_cpu_profile(name_or_host: str | None = None) -> CPUProfile:
                 f"Unknown {_CPU_PROFILE_ENV} value {override!r}; choose from {', '.join(CPU_PROFILES)}"
             )
         return _local_profile()
+    key = name_or_host.strip().lower()
     if key in CPU_PROFILES:
         return CPU_PROFILES[key]
     if key in HOST_ALIASES:
