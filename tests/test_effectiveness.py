@@ -378,5 +378,23 @@ class IterationSimulationTests(unittest.TestCase):
         self.assertEqual(_render_simulation_lines(None, "baseline"), [])
 
 
+
+class ResourceCheckTests(unittest.TestCase):
+    def test_waiting_and_rss_growth_are_flagged(self):
+        from cpu_xray.autopilot import _resource_checks
+
+        result = _abba([1.0] * 6)
+        self.assertEqual(_resource_checks(result)["notes"], [])
+        for sample in result.samples:
+            if sample.label == "cand":
+                sample.task_clock_ms = sample.wall_ms * 0.4
+                sample.peak_rss_mb = 1.5
+        checks = _resource_checks(result)
+        self.assertEqual(checks["candidate_cpu_wall_ratio"], 0.4)
+        self.assertEqual(checks["rss_ratio"], 1.5)
+        self.assertEqual(len(checks["notes"]), 2)
+        self.assertIsNone(_resource_checks(None))
+
+
 if __name__ == "__main__":
     unittest.main()

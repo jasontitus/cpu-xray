@@ -890,6 +890,42 @@ def _render_turn1_brief(session: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _resource_checks(abba: ABBAResult | None) -> dict[str, Any] | None:
+    """Advisory checks beside the CPU verdict: time spent off CPU and peak-RSS growth.
+
+    `cpu_wall_ratio` is median (user+sys CPU time) / wall per side. Below 0.7 the
+    run spends much of its wall time waiting (I/O, sleeps, locks, page cache), which
+    neither cycles nor CPU time measure. Peak RSS growing by more than 10% is
+    reported as a memory regression to weigh against the speedup.
+    """
+    import statistics
+
+    if abba is None or not abba.ok:
+        return None
+    out: dict[str, Any] = {"notes": []}
+    for side, label in (("baseline", abba.baseline_label), ("candidate", abba.candidate_label)):
+        ratios = [s.task_clock_ms / s.wall_ms for s in abba.samples
+                  if s.label == label and s.task_clock_ms is not None and s.wall_ms > 0]
+        out[f"{side}_cpu_wall_ratio"] = round(statistics.median(ratios), 3) if ratios else None
+    waiting = [side for side in ("baseline", "candidate")
+               if out[f"{side}_cpu_wall_ratio"] is not None and out[f"{side}_cpu_wall_ratio"] < 0.7]
+    if waiting:
+        out["notes"].append(
+            f"Mostly waiting: CPU time / wall is {out['baseline_cpu_wall_ratio']} (baseline) and "
+            f"{out['candidate_cpu_wall_ratio']} (candidate). Time off CPU (I/O, sleeps, locks) is invisible "
+            "to cycles and CPU time; check the wall-time result and consider `strace -c` or an I/O profiler.")
+    rss = _abba_rss_energy(abba)
+    out["baseline_rss_mb"], out["candidate_rss_mb"] = rss["baseline_rss_mb"], rss["candidate_rss_mb"]
+    if rss["baseline_rss_mb"] and rss["candidate_rss_mb"]:
+        growth = rss["candidate_rss_mb"] / rss["baseline_rss_mb"]
+        out["rss_ratio"] = round(growth, 4)
+        if growth > 1.10:
+            out["notes"].append(
+                f"Peak RSS grew {growth:.2f}x ({rss['baseline_rss_mb']} -> {rss['candidate_rss_mb']} MiB): "
+                "weigh the memory cost against the speedup.")
+    return out
+
+
 def _diagnose_iteration(abba: ABBAResult | None, verdict: str) -> list[str]:
     if abba is None:
         return []
@@ -1923,6 +1959,9 @@ def _iterate_session_locked(
             promoted = True
 
         coaching = _diagnose_iteration(abba, verdict)
+        resource_checks = _resource_checks(abba)
+        if resource_checks:
+            coaching.extend(resource_checks["notes"])
         if tier_gate and not tier_gate.get("passed"):
             coaching.append("CPU-time gate not met: " + "; ".join(tier_gate.get("reasons") or []) + ".")
         elif tier_gate and tier_gate.get("passed"):
@@ -1987,6 +2026,7 @@ def _iterate_session_locked(
             "coaching": coaching,
             "abba": abba.to_dict() if abba else None,
             "simulation": simulation,
+            "resource_checks": resource_checks,
             "iter_dir": str(iter_dir),
         }
         history_entry = {k: v for k, v in row.items() if k != "abba"}
