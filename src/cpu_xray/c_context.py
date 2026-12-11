@@ -268,6 +268,11 @@ def resolve_c_context(source: str | Path, *, cpu=None, compile_commands=None,
             file = (cwd / record["file"]).resolve()
             if (entry is not None and file == entry) or (entry is None and (file == root or (root.is_dir() and file.is_relative_to(root)))):
                 candidates.append((record, cwd, file))
+        if not candidates:
+            wanted = entry or root
+            raise ValueError(f"{database.name} has no entry for {wanted.name}: it was recorded from a build that did "
+                             "not compile this file (an incremental `bear -- make` overwrites the database). "
+                             "Touch the sources and record it again, or select another translation unit")
         if len(candidates) != 1:
             raise ValueError("Missing or ambiguous compile context; select one translation unit and one database entry")
         record, cwd, entry = candidates[0]

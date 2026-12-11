@@ -589,6 +589,15 @@ def exec_with_counters(
     rejected on other platforms. Pin a set, not one CPU, when the workload has
     helper threads: one CPU serializes them and distorts timing.
     """
+    if stdout_path is None:
+        # Not /dev/null: GNU grep, for one, stops at the first match when it sees /dev/null.
+        scratch = Path(tempfile.mkdtemp(prefix="cpu-xray-stdout-"))
+        try:
+            return exec_with_counters(argv, label=label, cwd=cwd, stdout_path=scratch / "stdout.bin",
+                                      timeout_s=timeout_s, pin_cpu=pin_cpu, env=env,
+                                      clean_outputs=clean_outputs, stdin_path=stdin_path)
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
     pin_cpu = normalize_cpu_list(pin_cpu)
     if clean_outputs:
         for out_p in clean_outputs:

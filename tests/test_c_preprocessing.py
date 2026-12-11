@@ -108,9 +108,9 @@ int work(void) {
         self.assertIn("return 1", extract_optimization_chunk(self.root, "work", translation_unit=source).function_source)
         database = self.root / "compile_commands.json"
         entry = {"directory": str(self.root), "file": str(source), "arguments": ["clang", "-c", str(source)]}
-        for entries in ([entry, entry], []):
+        for entries, message in (([entry, entry], "ambiguous"), ([], "no entry for work.c")):
             database.write_text(json.dumps(entries))
-            with self.assertRaisesRegex(CPreprocessingError, "ambiguous"):
+            with self.assertRaisesRegex(CPreprocessingError, message):
                 extract_optimization_chunk(source, "work", compile_commands=database)
         database.write_text(json.dumps([{**entry, "file": str(other)}]))
         with self.assertRaises(CPreprocessingError):

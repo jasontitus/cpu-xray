@@ -486,3 +486,27 @@ accepts 0/10.
 
 Open: multi-threaded workloads have about twice the A/A drift on this VM, so
 gains under about 10% need single-threaded runs or more rounds to resolve.
+
+### Field trial 3: jq and GNU grep with perf
+
+Same host and tools; each program was rebuilt from source with `-O2 -g` and a
+`compile_commands.json` recorded by `bear`.
+
+| Program and workload | perf hunt | Change | Verdict |
+|---|---|---|---|
+| jq 1.7.1 `group_by` over a 27 MB, 180k-row JSON file (1.6 s) | Memory management, not parsing: `jvp_array_free` 18.5% (16.7% in `free`), refcount increments 14.9%, `jv_mem_alloc` 11.7%. Under the hood, `malloc_consolidate` was about 15%: every free of a large array made glibc merge all fastbins. (The Cachegrind hunt had ranked the parser first by instruction count.) | `mallopt(M_MXFAST, 0)` at startup, glibc only. `GLIBC_TUNABLES=glibc.malloc.mxfast=0` first confirmed the cause: 1.61 s to 1.40 s. | `ACCEPTED_CPU_TIME`: CPU 1.114x [1.06, 1.172], wall 1.112x; instructions 1.004x, simulated D1 read misses 0.80x; peak RSS unchanged (323 MB vs 322 MB) |
+| grep 3.11 `-cE '(GET\|POST) /api/v[12]/[a-z]+/[0-9]{4,5} HTTP'` on the 158 MB log in `C.UTF-8` (1.0 s; 0.17 s in the C locale) | `EGexecute` 80%, of which glibc `re_search` 77.8%: the DFA gives up on `[a-z]` in any multibyte locale, so every candidate line goes to the regex matcher | When the locale is UTF-8 and collates by code point (`C.UTF-8`, confirmed with `strcoll`), a bracket range with ASCII endpoints stays in the DFA, except under `-i` (case folding can match the Kelvin sign and long s). 495 adversarial comparisons (3 locales, 15 patterns, 10 option sets, invalid UTF-8) matched the original. | `ACCEPTED_CPU_TIME`: **5.8x** [5.61, 6.00], wall 5.75x; instructions 0.068x |
+
+Tool gaps found and fixed:
+
+| Gap | Fix |
+|---|---|
+| Profiling runs (perf, Cachegrind/Callgrind, the macOS sampler, the Python profiler, `startup`, `syscalls`) and the whole-process counter run sent the program's stdout to `/dev/null`. GNU grep then stops at the first match, so a grep hunt profiled 2 ms of work instead of 150 ms. (Timed ABBA runs already used a scratch file.) | `stdout_sink()`: stdout goes to an anonymous regular temp file. `exec_with_counters` defaults to a scratch file. A test checks that measured programs never see `/dev/null` as stdout. |
+| Sessions did not record the locale. The grep result exists only in `C.UTF-8`; an `iterate` in another locale would compare different work. | `hunt` records `LANG`, `LANGUAGE` and `LC_*`; `iterate` and `confirm` refuse to run under a different locale and print the `export`/`unset` that restores it. Older sessions are not checked. |
+| A compile database that did not cover the target file (an incremental `bear -- make` overwrites it) failed with "missing or ambiguous compile context" | The error names the file with no entry and says to touch the sources and record again. |
+
+Benchmarking note: hyperfine's `--output=null` also hands grep `/dev/null`,
+so grep timings taken that way measure the first-match shortcut.
+
+Corpus after these fixes (perf sampling, scratch stdout): hotspots 5/5, fixes
+accepted 5/5 (1.06x to 42.2x), A/A false accepts 0/10.

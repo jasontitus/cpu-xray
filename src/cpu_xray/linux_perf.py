@@ -40,6 +40,7 @@ from .profiler import exec_with_counters, safe_unlink_regular
 from .sampled_code import (
     BUILD_ID_MISSING_MESSAGE, NativeCaller, _read_image, _symbolized_frames, read_artifact_identity, resolve_sampled_code,
 )
+from .sinks import stdout_sink
 
 PERF_DATA_MAGIC = b"PERFILE2"
 
@@ -220,10 +221,11 @@ def record_command(
     started = time.monotonic()
     stdin_handle = _open_regular_stdin(stdin_path) if stdin_path is not None else None
     try:
-        proc = subprocess.Popen(command, cwd=str(cwd) if cwd is not None else None,
-                                stdin=stdin_handle if stdin_handle is not None else subprocess.DEVNULL,
-                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
-                                start_new_session=True, env={**os.environ, **env} if env else None)
+        with stdout_sink() as sink:
+            proc = subprocess.Popen(command, cwd=str(cwd) if cwd is not None else None,
+                                    stdin=stdin_handle if stdin_handle is not None else subprocess.DEVNULL,
+                                    stdout=sink, stderr=subprocess.PIPE, text=True,
+                                    start_new_session=True, env={**os.environ, **env} if env else None)
     finally:
         if stdin_handle is not None:
             stdin_handle.close()

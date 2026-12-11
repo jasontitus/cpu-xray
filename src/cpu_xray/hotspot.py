@@ -32,6 +32,7 @@ import xml.etree.ElementTree as ET
 from .profiler import ExecSample, exec_with_counters, safe_unlink_regular
 from .c_context import C_SUFFIXES, CPreprocessingError, active_items, original_span, resolve_c_context
 from .sampled_code import SampledCodeReport
+from .sinks import stdout_sink
 
 _SAMPLE_NODE_RE = re.compile(
     r"^(?P<prefix>[\s+!:|]*?)(?P<count>\d+)\s+(?P<sym>.+?)\s+\(in\s+(?P<bin>[^)]+)\)"
@@ -636,14 +637,15 @@ def discover_hotspots_live(
     if clean_outputs:
         for out_p in clean_outputs:
             safe_unlink_regular(out_p)
-    proc = subprocess.Popen(
-        argv,
-        cwd=str(cwd) if cwd is not None else None,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        env=env,
-    )
+    with stdout_sink() as sink:
+        proc = subprocess.Popen(
+            argv,
+            cwd=str(cwd) if cwd is not None else None,
+            stdin=subprocess.DEVNULL,
+            stdout=sink,
+            stderr=subprocess.DEVNULL,
+            env=env,
+        )
     try:
         time.sleep(warmup_seconds + 0.01)
         if proc.poll() is not None:

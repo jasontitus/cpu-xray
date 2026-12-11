@@ -1954,6 +1954,9 @@ def hunt_command(
             "batch": effective_batch,
             "batch_source": "explicit" if batch is not None else "auto",
             "hunt_saw_pmu": sample.pmu_ok,
+            # Locale variables change what many tools do (grep's [a-z] in UTF-8 is 6x slower
+            # than in C); iterate and confirm refuse to measure under different ones.
+            "workload_env": workload_env(),
             "warnings": warnings,
             "baseline": {
                 "exit_code": sample.exit_code,
@@ -1985,6 +1988,33 @@ def hunt_command(
     except BaseException:
         shutil.rmtree(session_dir, ignore_errors=True)
         raise
+
+
+_WORKLOAD_ENV_RE = re.compile(r"^(LANG|LANGUAGE|LC_[A-Z]+)$")
+
+
+def workload_env() -> dict[str, str]:
+    """The locale variables of this process, which every measured run inherits."""
+    return {key: value for key, value in sorted(os.environ.items()) if _WORKLOAD_ENV_RE.match(key)}
+
+
+def _check_workload_env(session: dict[str, Any]) -> None:
+    recorded = session.get("workload_env")
+    if recorded is None:  # sessions recorded before this check
+        return
+    current = workload_env()
+    if current == recorded:
+        return
+    changed = sorted(set(recorded) | set(current))
+    detail = ", ".join(f"{key}: hunt {recorded.get(key, '(unset)')!r}, now {current.get(key, '(unset)')!r}"
+                       for key in changed if recorded.get(key) != current.get(key))
+    exports = " ".join(f"{key}={shlex.quote(value)}" for key, value in recorded.items())
+    extra = sorted(set(current) - set(recorded))
+    fix = " and ".join(part for part in (f"`export {exports}`" if exports else "",
+                                         f"`unset {' '.join(extra)}`" if extra else "") if part)
+    raise ValueError(f"the locale differs from the one this session was hunted under ({detail}); another locale "
+                     f"can mean different work, so the comparison would not be like for like. Run {fix} first, "
+                     "or start a new hunt.")
 
 
 def _load_validated_session(sdir: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
@@ -2177,6 +2207,7 @@ def _iterate_session_locked(
     session_path = sdir / "session.json"
     history_path = sdir / "history.json"
     session, history = _load_validated_session(sdir)
+    _check_workload_env(session)
     stdin_path = _session_stdin(session, sdir)
     batch = session["batch"]
 
@@ -2841,6 +2872,7 @@ def _confirm_session_locked(
     if evidence not in EVIDENCE_TIERS:
         raise ValueError(f"evidence must be one of {', '.join(EVIDENCE_TIERS)}")
     session, _ = _load_validated_session(sdir)
+    _check_workload_env(session)
     stdin_path = _session_stdin(session, sdir)
     batch = session["batch"]
     hunt_saw_pmu = bool(session.get("hunt_saw_pmu"))

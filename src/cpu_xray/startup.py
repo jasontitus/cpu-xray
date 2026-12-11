@@ -21,6 +21,7 @@ import statistics
 import subprocess
 import time
 from typing import Any
+from .sinks import stdout_sink
 
 _IMPORT_LINE = re.compile(r"^import time:\s+(\d+)\s+\|\s+(\d+)\s+\|(\s+)(\S+)\s*$")
 _LOADER_TOTAL = re.compile(r"total startup time in dynamic loader:\s+(\d+)")
@@ -155,8 +156,9 @@ def _run(argv: list[str], *, cwd, env, timeout_s: float, stdin_path) -> tuple[fl
     stdin = _open_stdin(stdin_path) if stdin_path else subprocess.DEVNULL
     try:
         start = time.perf_counter()
-        proc = subprocess.run(argv, cwd=cwd, env=env, stdin=stdin, stdout=subprocess.DEVNULL,
-                              stderr=subprocess.PIPE, timeout=timeout_s)
+        with stdout_sink() as sink:
+            proc = subprocess.run(argv, cwd=cwd, env=env, stdin=stdin, stdout=sink,
+                                  stderr=subprocess.PIPE, timeout=timeout_s)
         elapsed = (time.perf_counter() - start) * 1000.0
     finally:
         if stdin is not subprocess.DEVNULL:

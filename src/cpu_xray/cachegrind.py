@@ -28,6 +28,7 @@ import stat
 import subprocess
 import tempfile
 from typing import Any
+from .sinks import stdout_sink
 
 EVENT_ORDER = ("Ir", "I1mr", "ILmr", "Dr", "D1mr", "DLmr", "Dw", "D1mw", "DLmw", "Bc", "Bcm", "Bi", "Bim")
 
@@ -157,10 +158,12 @@ def simulate_command(argv: list[str], *, cwd: str | Path | None = None, top_k: i
         try:
             if stdin_path is not None:
                 stdin_handle = _open_regular_stdin(stdin_path)
-            # The workload's stdout is discarded (it may be binary or huge); stderr is Valgrind's.
-            result = subprocess.run(command, cwd=str(cwd) if cwd is not None else None,
-                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=timeout_s,
-                                    stdin=stdin_handle if stdin_handle is not None else subprocess.DEVNULL)
+            # The workload's stdout goes to a discarded scratch file (not /dev/null: see
+            # `stdout_sink`); stderr is Valgrind's.
+            with stdout_sink() as sink:
+                result = subprocess.run(command, cwd=str(cwd) if cwd is not None else None,
+                                        stdout=sink, stderr=subprocess.PIPE, timeout=timeout_s,
+                                        stdin=stdin_handle if stdin_handle is not None else subprocess.DEVNULL)
             result.stderr = result.stderr.decode(errors="replace")
         except subprocess.TimeoutExpired:
             report.unavailable_reason = f"simulation exceeded {timeout_s:g}s"
@@ -649,9 +652,10 @@ def callgrind_command(argv: list[str], *, cwd: str | Path | None = None, timeout
         try:
             if stdin_path is not None:
                 stdin_handle = _open_regular_stdin(stdin_path)
-            result = subprocess.run(command, cwd=str(cwd) if cwd is not None else None,
-                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=timeout_s,
-                                    stdin=stdin_handle if stdin_handle is not None else subprocess.DEVNULL)
+            with stdout_sink() as sink:
+                result = subprocess.run(command, cwd=str(cwd) if cwd is not None else None,
+                                        stdout=sink, stderr=subprocess.PIPE, timeout=timeout_s,
+                                        stdin=stdin_handle if stdin_handle is not None else subprocess.DEVNULL)
         except subprocess.TimeoutExpired:
             return None, f"simulation exceeded {timeout_s:g}s", None
         except OSError as error:

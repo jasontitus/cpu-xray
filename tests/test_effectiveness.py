@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 import platform
 import shutil
@@ -770,3 +771,66 @@ class FieldTrialFixTests(unittest.TestCase):
         self.assertIn("define", ir)
         self.assertIn("clang", Path(provenance["compiler"]).name)
         self.assertTrue(provenance["compiler_substituted_for"].endswith("gcc"))
+
+
+DEVNULL_PROBE = ("import os, sys; open(sys.argv[1], 'w').write("
+                 "str(os.path.samestat(os.fstat(1), os.stat(os.devnull))))")
+
+
+class StdoutNotDevNullTests(unittest.TestCase):
+    """GNU grep stops at the first match when stdout is /dev/null; measured runs must not use it."""
+
+    def probe(self, run):
+        with tempfile.TemporaryDirectory() as td:
+            flag = Path(td) / "saw_devnull"
+            run([sys.executable, "-c", DEVNULL_PROBE, str(flag)])
+            return flag.read_text()
+
+    def test_counter_runs(self):
+        try:
+            profiler.build_cpu_runner()
+        except Exception as error:  # no C compiler
+            self.skipTest(f"cpu_runner unavailable: {error}")
+        self.assertEqual(self.probe(lambda argv: profiler.exec_with_counters(argv)), "False")
+
+    def test_startup_runs(self):
+        from cpu_xray.startup import analyze_startup
+        self.assertEqual(self.probe(lambda argv: analyze_startup(argv, repeat=1)), "False")
+
+    @unittest.skipUnless(shutil.which("strace"), "needs strace")
+    def test_syscall_runs(self):
+        from cpu_xray.syscalls import trace_syscalls
+        self.assertEqual(self.probe(lambda argv: trace_syscalls(argv)), "False")
+
+    def test_sink_is_a_regular_file(self):
+        import stat
+        from cpu_xray.sinks import stdout_sink
+        with stdout_sink() as sink:
+            self.assertTrue(stat.S_ISREG(os.fstat(sink.fileno()).st_mode))
+
+
+class WorkloadEnvTests(unittest.TestCase):
+    def test_locale_change_is_refused(self):
+        from unittest.mock import patch
+        from cpu_xray import autopilot
+        session = {"workload_env": {"LC_ALL": "C.UTF-8"}}
+        with patch.dict(os.environ, {"LC_ALL": "C.UTF-8"}, clear=False):
+            for key in [k for k in os.environ if k.startswith("LC_") and k != "LC_ALL"] + ["LANG", "LANGUAGE"]:
+                os.environ.pop(key, None)
+            autopilot._check_workload_env(session)  # same locale: allowed
+            os.environ["LC_ALL"] = "C"
+            with self.assertRaisesRegex(ValueError, r"export LC_ALL=C.UTF-8"):
+                autopilot._check_workload_env(session)
+        autopilot._check_workload_env({})  # older sessions carry no record
+
+    def test_missing_compile_database_entry_is_named(self):
+        import json
+        from cpu_xray.c_context import resolve_c_context
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "a.c").write_text("int a(void) { return 1; }\n")
+            (root / "b.c").write_text("int b(void) { return 2; }\n")
+            (root / "compile_commands.json").write_text(json.dumps([{
+                "directory": str(root), "file": "a.c", "arguments": ["cc", "-c", "a.c"]}]))
+            with self.assertRaisesRegex(ValueError, r"no entry for b\.c"):
+                resolve_c_context(root / "b.c", cpu="local", compile_commands=root / "compile_commands.json")

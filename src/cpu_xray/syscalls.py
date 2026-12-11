@@ -16,6 +16,7 @@ import stat
 import subprocess
 import tempfile
 from typing import Any
+from .sinks import stdout_sink
 
 _ROW = re.compile(r"^\s*([0-9.]+)\s+([0-9.]+)\s+(\d+)\s+(\d+)\s+(?:(\d+)\s+)?(\S+)\s*$")
 _WAIT_CALLS = {"futex", "wait4", "waitid", "poll", "ppoll", "select", "pselect6", "epoll_wait", "epoll_pwait",
@@ -84,10 +85,11 @@ def trace_syscalls(argv: list[str], *, cwd: str | Path | None = None, stdin_path
                 if not stat.S_ISREG(os.fstat(fd).st_mode):
                     raise OSError(f"stdin is not a regular file: {stdin_path}")
                 os.set_blocking(fd, True)
-            proc = subprocess.run([strace, "-f", "-c", "-w", "-o", str(output), "--", *argv],
-                                  cwd=str(cwd) if cwd is not None else None, stdout=subprocess.DEVNULL,
-                                  stderr=subprocess.PIPE, timeout=timeout_s,
-                                  stdin=stdin_handle if stdin_handle is not None else subprocess.DEVNULL)
+            with stdout_sink() as sink:
+                proc = subprocess.run([strace, "-f", "-c", "-w", "-o", str(output), "--", *argv],
+                                      cwd=str(cwd) if cwd is not None else None, stdout=sink,
+                                      stderr=subprocess.PIPE, timeout=timeout_s,
+                                      stdin=stdin_handle if stdin_handle is not None else subprocess.DEVNULL)
         except subprocess.TimeoutExpired:
             report["unavailable_reason"] = f"traced run exceeded {timeout_s:g}s"
             return report

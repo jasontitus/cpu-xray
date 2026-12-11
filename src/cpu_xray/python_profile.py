@@ -14,6 +14,7 @@ import tempfile
 from typing import Any
 
 from .hotspot import HotspotEntry, HotspotReport
+from .sinks import stdout_sink
 
 
 @dataclass
@@ -263,8 +264,9 @@ def discover_python_profile(
         command = [argv[0], *flags, str(runner.resolve()), str(output), json.dumps(config)]
         with tempfile.TemporaryFile() as stderr:
             try:
-                process = subprocess.Popen(command, cwd=directory, stdout=subprocess.DEVNULL, stderr=stderr,
-                                           start_new_session=os.name == "posix")
+                with stdout_sink() as sink:
+                    process = subprocess.Popen(command, cwd=directory, stdout=sink, stderr=stderr,
+                                               start_new_session=os.name == "posix")
                 try:
                     process.wait(timeout=timeout_s)
                 except subprocess.TimeoutExpired as exc:
