@@ -186,6 +186,17 @@ status. Items are ordered by priority.
 - **P3.1 Workload suites.** `hunt --case "<args>"` (repeatable) records extra
   cases; `iterate` measures every case, requires parity on all, accepts on the
   geometric mean while rejecting any case below 0.98. *Planned.*
+  *Revised design (cost-driven):* timing every case in every iteration multiplies
+  the slowest step by the number of cases, and `confirm --held-out` already
+  times other inputs before shipping. So: `hunt --case` freezes each case's exit
+  code and stdout hash (cases must not write files beyond the session's cleaned
+  outputs; checked by snapshotting the working directory); `iterate` checks
+  parity on every case before timing, which is cheap and catches input-specific
+  bugs at the iteration that introduces them; `confirm` times every recorded
+  case as held-out by default. `--case-timing all` on `iterate` opts into the
+  geometric-mean gate when the user can afford it.
+  *Open question for review:* whether parity-only cases give a false sense of
+  generality; the brief must say they were checked, not timed.
 - **P3.2 Import existing benchmark results.** `cpu-xray import-bench` reads
   Criterion `estimates.json`, Google Benchmark JSON, pytest-benchmark JSON and
   `go test -bench` text into one table, and compares two runs. These are
