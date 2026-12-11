@@ -201,7 +201,9 @@ status. Items are ordered by priority.
 
 - **P5.1 Shorter skill.** `SKILL.md` becomes a short fast path (`doctor`,
   `hunt`, `iterate`, `confirm`) with the long material moved to
-  `references/`. *Planned.*
+  `references/`. *Done:* SKILL.md is 49 lines (was 221); the full autopilot
+  text is `references/AUTOPILOT.md` and the six-step workflow is
+  `references/MANUAL_WORKFLOW.md`, both moved verbatim.
 
 ## Review log
 

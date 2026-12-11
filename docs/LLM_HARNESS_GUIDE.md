@@ -15,7 +15,7 @@ ln -sfn /path/to/cpu-xray/skills/cpu-xray ~/.agents/skills/cpu-xray
 Once installed, open any Rust, C, or C++ workspace (for example `../lz4r`) and ask the agent:
 > *"Use cpu-xray to profile `lz4r` decoding on Silesia dickens and optimize the top hotspot without regressing x86."*
 
-[`skills/cpu-xray/SKILL.md`](../skills/cpu-xray/SKILL.md) and [`REGIME_PLAYBOOK.md`](../skills/cpu-xray/references/REGIME_PLAYBOOK.md) enforce a strict 6-step loop:
+[`skills/cpu-xray/SKILL.md`](../skills/cpu-xray/SKILL.md) gives the agent the `doctor` → `hunt` → `iterate` → `confirm` fast path ([details](../skills/cpu-xray/references/AUTOPILOT.md)). For library APIs and instruction-level work, [`MANUAL_WORKFLOW.md`](../skills/cpu-xray/references/MANUAL_WORKFLOW.md) and [`REGIME_PLAYBOOK.md`](../skills/cpu-xray/references/REGIME_PLAYBOOK.md) enforce a strict 6-step loop:
 1. **`host-status --mem-probe`** — Confirms low host load and calibrates L1D/L2/SLC/DRAM pointer-chase latencies.
 2. **`discover --warmup-seconds <delay> --cwd <repo> -- <bench_cmd>`** — Samples a persistent workload after known setup. Counters cover a separate whole-process execution; exclusive-work Amdahl estimates retain hidden system time in their denominator.
 3. **Freeze baseline + `dossier --phase full`** — Copies the unmodified binary to `/tmp/xray_frozen_baseline`, extracts relevant source/table sizes, and generates static bottleneck hypotheses. Each supported target gets independent codegen; missing targets/symbols have no cycle estimate.
