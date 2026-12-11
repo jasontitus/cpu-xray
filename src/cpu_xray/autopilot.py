@@ -2686,7 +2686,9 @@ def _abba_rss_energy(abba: ABBAResult) -> dict[str, float | None]:
 
 def _kind_count(report: dict[str, Any], kind: str) -> str:
     rows = [h for h in report["held_out"] if h.get("kind", "held_out") == kind]
-    return f"{sum(1 for h in rows if h['passed'])}/{len(rows)}"
+    # A CPU-time gate pass counts: it is what ship_ready_cpu_time requires of each held-out.
+    passed = sum(1 for h in rows if h["passed"] or (h.get("cpu_time_gate") or {}).get("passed"))
+    return f"{passed}/{len(rows)}"
 
 
 def _render_confirm_brief(report: dict[str, Any]) -> str:

@@ -855,3 +855,14 @@ class WorkloadEnvTests(unittest.TestCase):
             autopilot.iterate_session("/nonexistent-session", evidence="cpu-time", max_rounds=5)
         for cmd in ("iterate", "confirm"):
             self.assertIsNone(build_parser().parse_args([cmd, "s"]).rounds)
+
+    def test_confirm_brief_counts_cpu_time_held_out_passes(self):
+        from cpu_xray import autopilot
+        report = {"held_out": [
+            {"passed": False, "cpu_time_gate": {"passed": True}},
+            {"passed": False, "cpu_time_gate": {"passed": False}},
+            {"passed": True, "cpu_time_gate": None},
+            {"passed": False, "kind": "case", "cpu_time_gate": {"passed": True}},
+        ]}
+        self.assertEqual(autopilot._kind_count(report, "held_out"), "2/3")
+        self.assertEqual(autopilot._kind_count(report, "case"), "1/1")
