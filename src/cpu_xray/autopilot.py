@@ -71,6 +71,9 @@ EVIDENCE_TIERS = ("hardware", "cpu-time")
 SHORT_WORKLOAD_MS = 80.0
 BATCH_TARGET_MS = 300.0
 FALLBACK_MAX_NATIVE_MS = 4000.0
+SIMULATE_MODES = ("auto", "always", "never")
+SIMULATE_AUTO_MAX_NATIVE_MS = 2000.0
+SIMULATION_TOP_DELTAS = 8
 _IMPLICIT_OUT_SUFFIXES = (".zst", ".zstd", ".gz", ".lz4", ".bz2", ".xz")
 _SYSTEM_SOURCE_PREFIXES = ("/usr/", "/Library/", "/System/", "/Applications/")
 _SYSTEM_LIB_PREFIXES = ("/usr/lib/", "/System/Library/", "/lib/", "/lib64/")
@@ -940,6 +943,142 @@ def _diagnose_iteration(abba: ABBAResult | None, verdict: str) -> list[str]:
     return [f"Cycle regression ({abba.cycle_reduction_ratio:.4f}x): revert and revise hypothesis."]
 
 
+def _valgrind_version(valgrind: str) -> str:
+    try:
+        proc = subprocess.run([valgrind, "--version"], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return "unknown"
+    return (proc.stdout or proc.stderr).strip() or "unknown"
+
+
+def _simulation_report_from_dict(data: dict[str, Any]):
+    from .cachegrind import SimulationReport, SimulationRow
+
+    report = SimulationReport(available=bool(data.get("available")), command=list(data.get("command") or []))
+    for name in ("unavailable_reason", "exit_code", "cache_config", "totals", "derived", "warnings", "limitations"):
+        if name in data:
+            setattr(report, name, data[name])
+    report.functions = [SimulationRow(**row) for row in data.get("functions") or []]
+    report.lines = {key: [SimulationRow(**row) for row in rows] for key, rows in (data.get("lines") or {}).items()}
+    return report
+
+
+def _cached_simulation(argv: list[str], *, sdir: Path, cwd: Path, stdin_path: str | None,
+                       stdin_sha: str | None, clean_outputs: list[Path], timeout_s: float,
+                       valgrind: str) -> tuple[Any, bool]:
+    """Cachegrind report for `argv`, cached in the session by everything that determines it.
+
+    The key covers the executable's SHA-256, the arguments, the working
+    directory, the stdin hash, the Valgrind version and the simulation options,
+    so a cached report is reused only for an identical run (typically the
+    incumbent across iterations). Only successful reports are cached.
+    """
+    from .cachegrind import simulate_command
+
+    exe = Path(argv[0]) if os.path.isabs(argv[0]) else (cwd / argv[0])
+    material = {
+        "binary_sha256": _sha256(exe),
+        "args": list(argv[1:]),
+        "cwd": str(cwd),
+        "stdin_sha256": stdin_sha,
+        "valgrind": _valgrind_version(valgrind),
+        "options": {"cache_sim": True, "branch_sim": True, "top_k": 60},
+    }
+    key = hashlib.sha256(json.dumps(material, sort_keys=True).encode()).hexdigest()[:24]
+    cache_dir = sdir / "simulations"
+    cache_path = cache_dir / f"{key}.json"
+    if cache_path.is_file() and not cache_path.is_symlink():
+        try:
+            cached = json.loads(cache_path.read_text())
+            if cached.get("key_material") == material:
+                return _simulation_report_from_dict(cached["report"]), True
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+    try:
+        report = simulate_command([str(exe), *argv[1:]], cwd=cwd, top_k=60, timeout_s=timeout_s,
+                                  stdin_path=stdin_path, clean_outputs=clean_outputs)
+    finally:
+        _clean_files(clean_outputs)
+    if report.available:
+        cache_dir.mkdir(exist_ok=True)
+        _write_json_atomic(cache_path, {"key_material": material, "report": report.to_dict()})
+    return report, False
+
+
+def _iteration_simulation(mode: str, *, abba: ABBAResult, session: dict[str, Any], sdir: Path,
+                          compare_argv: list[str], cand_argv: list[str], cwd: Path,
+                          stdin_path: str | None, clean_outputs: list[Path], batch: int) -> dict[str, Any] | None:
+    """Diagnostic Cachegrind comparison of the compared binary and the candidate.
+
+    Never changes a verdict. `auto` runs only without hardware counters, with
+    Valgrind installed and when one native run takes at most 2 s (Cachegrind is
+    20-100x slower); `always` runs whenever Valgrind exists.
+    """
+    from .cachegrind import compare_simulations, find_valgrind
+
+    if mode == "never":
+        return None
+    out: dict[str, Any] = {"mode": mode, "ran": False, "skipped_reason": None}
+    valgrind = find_valgrind()
+    per_run_ms = max(float(session.get("baseline", {}).get("wall_ms") or 0.0),
+                     (abba.candidate_median_ms or 0.0) / max(1, batch) if abba.ok else 0.0)
+    if valgrind is None:
+        out["skipped_reason"] = "valgrind is not installed"
+    elif mode == "auto" and abba.pmu_ok:
+        out["skipped_reason"] = "hardware counters are available"
+    elif mode == "auto" and per_run_ms > SIMULATE_AUTO_MAX_NATIVE_MS:
+        out["skipped_reason"] = (f"one native run takes {per_run_ms:.0f} ms (> {SIMULATE_AUTO_MAX_NATIVE_MS:.0f} ms "
+                                 "for --simulate auto); pass --simulate always to run anyway")
+    if out["skipped_reason"]:
+        return out if mode == "always" or valgrind is not None else None
+    timeout_s = min(600.0, max(120.0, 150.0 * per_run_ms / 1000.0))
+    stdin_sha = (session.get("stdin") or {}).get("sha256")
+    common = dict(sdir=sdir, cwd=cwd, stdin_path=stdin_path, stdin_sha=stdin_sha, clean_outputs=clean_outputs,
+                  timeout_s=timeout_s, valgrind=valgrind)
+    base_report, base_cached = _cached_simulation(compare_argv, **common)
+    cand_report, cand_cached = _cached_simulation(cand_argv, **common)
+    comparison = compare_simulations(base_report, cand_report, top_k=SIMULATION_TOP_DELTAS)
+    comparison.pop("limitations", None)
+    out.update({"ran": True, "cached": {"compared": base_cached, "candidate": cand_cached},
+                "comparison": comparison, "note": (
+                    "Diagnostic only: exact instruction counts and simulated branch/cache misses for one run "
+                    "of each binary. Fewer instructions is not a speedup; acceptance uses timing.")})
+    return out
+
+
+def _render_simulation_lines(sim: dict[str, Any] | None, compared: str) -> list[str]:
+    if not sim:
+        return []
+    if not sim.get("ran"):
+        return [f"- **Instruction counts:** not simulated ({sim.get('skipped_reason')})"]
+    comparison = sim.get("comparison") or {}
+    if not comparison.get("available"):
+        reason = (comparison.get("candidate", {}).get("unavailable_reason")
+                  or comparison.get("baseline", {}).get("unavailable_reason") or "unavailable")
+        return [f"- **Instruction counts:** simulation failed ({reason})"]
+    ratios = comparison.get("ratios_cand_over_base") or {}
+    parts = []
+    for name, label in (("Ir", "instructions"), ("Bc", "cond. branches"), ("Bcm", "mispredicts"),
+                        ("D1mr", "D1 read misses"), ("DLmr", "LL read misses")):
+        value = ratios.get(name)
+        if value is not None:
+            parts.append(f"{label} `{value:.4f}x`")
+    lines = ["", f"## Instruction Counts vs `{compared}` (Cachegrind, diagnostic)",
+             "- Candidate / compared: " + (", ".join(parts) or "no events"),
+             f"- {sim.get('note')}"]
+    deltas = [d for d in comparison.get("function_deltas") or [] if d.get("ir_delta")]
+    if deltas:
+        lines.append("")
+        lines.append("| Function | File | Ir delta | Mispredict delta | D1 miss delta |")
+        lines.append("|---|---|---:|---:|---:|")
+        for d in deltas:
+            mark = "" if d.get("complete") else " (in one top list only)"
+            lines.append(f"| `{d['function']}`{mark} | `{d['file']}` | {d['ir_delta']:+,} | "
+                         f"{d['bcm_delta']:+,} | {d['d1mr_delta']:+,} |")
+    return lines
+
+
+
 def _render_turn2_brief(session: dict[str, Any], row: dict[str, Any], history: list[dict[str, Any]]) -> str:
     lines: list[str] = [
         f"# CPU X-Ray Iteration {row['iter']:04d} (`{row['verdict']}`)",
@@ -984,6 +1123,7 @@ def _render_turn2_brief(session: dict[str, Any], row: dict[str, Any], history: l
         lines.extend(["", "## Diagnosis"])
         for note in row["coaching"]:
             lines.append(f"- {note}")
+    lines.extend(_render_simulation_lines(row.get("simulation"), row["compared_against"]))
     lines.extend(["", "## Session History"])
     lines.append("| Iter | Vs | Verdict | Wall | Cycles | CPU time [95% CI] | Ins | Hypothesis |")
     lines.append("|---:|---|---|---:|---:|---:|---:|---|")
@@ -1597,6 +1737,7 @@ def iterate_session(
     timeout_seconds: float = 60.0,
     evidence: str = "hardware",
     max_rounds: int | None = None,
+    simulate: str = "auto",
 ) -> dict[str, Any]:
     """Build, verify parity, run hardware ABBA, record durable history, and emit Turn-2 brief.
 
@@ -1606,6 +1747,8 @@ def iterate_session(
     """
     if evidence not in EVIDENCE_TIERS:
         raise ValueError(f"evidence must be one of {', '.join(EVIDENCE_TIERS)}")
+    if simulate not in SIMULATE_MODES:
+        raise ValueError(f"simulate must be one of {', '.join(SIMULATE_MODES)}")
     if max_rounds is not None and max_rounds < rounds:
         raise ValueError("--max-rounds must be >= --rounds")
     if against not in ("incumbent", "baseline"):
@@ -1642,6 +1785,7 @@ def iterate_session(
                 timeout_seconds=timeout_seconds,
                 evidence=evidence,
                 max_rounds=max_rounds,
+                simulate=simulate,
             )
         finally:
             fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
@@ -1667,6 +1811,7 @@ def _iterate_session_locked(
     timeout_seconds: float,
     evidence: str = "hardware",
     max_rounds: int | None = None,
+    simulate: str = "auto",
 ) -> dict[str, Any]:
     session_path = sdir / "session.json"
     history_path = sdir / "history.json"
@@ -1751,6 +1896,7 @@ def _iterate_session_locked(
         cand_sha: str | None = None,
         accepted_tier: str | None = None,
         tier_gate: dict[str, Any] | None = None,
+        simulation: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         if ok and accepted_tier is None:
             accepted_tier = "hardware"
@@ -1840,6 +1986,7 @@ def _iterate_session_locked(
             "error": error,
             "coaching": coaching,
             "abba": abba.to_dict() if abba else None,
+            "simulation": simulation,
             "iter_dir": str(iter_dir),
         }
         history_entry = {k: v for k, v in row.items() if k != "abba"}
@@ -2024,6 +2171,20 @@ def _iterate_session_locked(
         return finish(ok=False, verdict="INPUT_CHANGED", build_ok=True, build_ms=build_ms, parity_ok=True,
                       error=f"frozen stdin changed during measurement: {exc}", abba=abba, cand_sha=cand_sha)
 
+    simulation: dict[str, Any] | None = None
+    try:
+        simulation = _iteration_simulation(
+            simulate, abba=abba, session=session, sdir=sdir, compare_argv=compare_argv,
+            cand_argv=list(session["candidate_argv"]), cwd=work_cwd, stdin_path=stdin_path,
+            clean_outputs=clean_outputs, batch=batch)
+    except (OSError, ValueError) as exc:
+        simulation = {"mode": simulate, "ran": False, "skipped_reason": f"simulation error: {exc}"}
+    try:
+        _session_stdin(session, sdir)
+    except ValueError as exc:
+        return finish(ok=False, verdict="INPUT_CHANGED", build_ok=True, build_ms=build_ms, parity_ok=True,
+                      error=f"frozen stdin changed during simulation: {exc}", abba=abba, cand_sha=cand_sha)
+
     tier_gate: dict[str, Any] | None = None
     base_accept = accepts_optimization(abba, parity_passed=True)
     if base_accept:
@@ -2054,6 +2215,7 @@ def _iterate_session_locked(
         abba=abba, cand_sha=cand_sha,
         accepted_tier=("cpu_time" if verdict == "ACCEPTED_CPU_TIME" else "hardware") if accepted else None,
         tier_gate=tier_gate,
+        simulation=simulation,
     )
 
 

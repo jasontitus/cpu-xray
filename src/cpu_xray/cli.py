@@ -837,6 +837,7 @@ def cmd_iterate(args: argparse.Namespace) -> int:
         timeout_seconds=args.timeout_seconds,
         evidence=args.evidence,
         max_rounds=args.max_rounds,
+        simulate=args.simulate,
     )
     if args.json:
         print(json.dumps(res, indent=2))
@@ -1276,6 +1277,7 @@ def build_parser() -> argparse.ArgumentParser:
     piter.add_argument("--allow-build-change", action="store_true", help="Allow --promote when the build command differs from the session baseline (records the confound)")
     piter.add_argument("--timeout-seconds", type=_positive_float, default=60.0, help="Per-run timeout in seconds")
     piter.add_argument("--evidence", choices=["hardware", "cpu-time"], default="hardware", help="Acceptance evidence: hardware counters (default) or, on hosts without a PMU, task-clock CPU time with A/A controls and a wall-time co-gate (reported as *_CPU_TIME, never ACCEPTED/SHIP_READY)")
+    piter.add_argument("--simulate", choices=["auto", "always", "never"], default="auto", help="Diagnostic Cachegrind instruction/branch/cache deltas vs the compared binary (never changes the verdict). auto: only without hardware counters and when one run takes <= 2 s")
     piter.add_argument("--max-rounds", type=_positive_int, default=None,
                        help="Sequential stopping between --rounds and this many rounds (Bonferroni-corrected looks)")
     piter.add_argument("--json", action="store_true", help="Print iteration JSON instead of Turn-2 markdown brief")

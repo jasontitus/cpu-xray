@@ -95,7 +95,10 @@ status. Items are ordered by priority.
   SHA-256 in the session) and adds Ir/branch/mispredict/D1-miss ratios plus the
   top function deltas to the result and brief. `auto` skips workloads whose
   native run exceeds 2 s (Cachegrind is 20–100× slower); `always`/`never`
-  override. Diagnostic only. *Next.*
+  override. Diagnostic only. *Done:* cached under `<session>/simulations/`, keyed by
+  binary SHA-256, arguments, cwd, stdin hash, Valgrind version and options (only
+  successful reports are cached); outputs are cleaned around each run and stdin is
+  re-verified afterwards. The brief adds an "Instruction Counts" section.
 - **P1.6 Adaptive rounds.** `--max-rounds N` (>= `--rounds`) on `abba`,
   `iterate`, `confirm`. After `--rounds` complete rounds, interim looks happen on
   a fixed schedule (each look roughly 1.5× the previous round count, capped at

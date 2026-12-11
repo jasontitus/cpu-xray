@@ -18,6 +18,8 @@ Use [`./scripts/cpu-xray`](./scripts/cpu-xray) as your closed-loop profiler, com
 
 When the user gives you a single CLI workload command (for example `zstd -19 x.txt -o x.txt.zstd`, `./target/release/tool bench data.bin`, or `./parse twitter.json`) and wants you to find the slowest code and iterate on it automatically, use the high-level autopilot workflow:
 
+0. **Check the host (`doctor`):** `./scripts/cpu-xray doctor` reports whether hardware counters, `perf`, Valgrind and the LLVM tools are usable, and which evidence tier `iterate` can reach here. On VMs without a PMU, hotspots come from Cachegrind instruction counts (instruction share, not time share) and acceptance needs `--evidence cpu-time` (below).
+
 1. **Intake & Profile (`hunt`):**
    ```bash
    ./scripts/cpu-xray hunt -- ./zstd -19 x.txt -o x.txt.zstd
@@ -41,6 +43,9 @@ When the user gives you a single CLI workload command (for example `zstd -19 x.t
    - `--revert-on-reject` restores tracked git edits back to the last clean/promoted checkpoint on failure (refuses if tracked files were dirty at `hunt` or if git `HEAD` moved).
    - If a valid algorithmic change legally alters output bytes (e.g. different valid compressed bitstream), pass `--verify "<roundtrip check>" --allow-different-output`; never waive exact output parity without a strong semantic `--verify` oracle.
    - Inspect progress anytime with `./scripts/cpu-xray status <session_dir>`.
+   - **Inputs and short runs:** `hunt --stdin FILE` freezes a read-only copy of the input in the session and feeds it to every run (commands without `--stdin` read an empty stdin). For runs under ~80 ms, `hunt` picks `--batch N` (N runs per timed sample, ≈300 ms) and stores it; override with `--batch`.
+   - **Hosts without hardware counters:** pass `--rounds 6 --evidence cpu-time` (optionally `--max-rounds 40` to keep sampling until the corrected interval is decisive). This is a weaker, separately named tier: success reports `ACCEPTED_CPU_TIME` and `accepted_tier: cpu_time` (exit 0), never `ACCEPTED`. It needs both A/A controls, ≤ 2% hypervisor steal, a CPU-time paired interval whose lower bound clears both the threshold and the A/A drift, and a wall-time co-gate. Say "accepted on CPU-time evidence" when reporting such results.
+   - **Instruction deltas:** without hardware counters, `iterate` also runs both binaries once under Cachegrind (`--simulate auto`, skipped when one run exceeds 2 s; `always`/`never` override) and adds instruction, branch-mispredict and D1-miss ratios plus per-function deltas to `turn2_brief.md`. Use them to explain a timing result, never as acceptance evidence.
 
 3. **Stopping, Bottleneck Shift & Mandatory Candidate Vetting Gate (`confirm`):**
    - **Stop** after 3–5 consecutive rejections without a new microarchitectural lever, or when the remaining target hotspot has `< 10%` exclusive share.

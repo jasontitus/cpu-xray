@@ -106,6 +106,14 @@ cpu-xray hunt -- ./zstd -19 x.txt -o x.txt.zstd
 cpu-xray iterate /tmp/cpu-xray-hunts/zstd-* --hypothesis "Unroll match loop 2x" --rounds 5 --revert-on-reject --promote
 cpu-xray confirm /tmp/cpu-xray-hunts/zstd-* --held-out "-19 other.txt -o /tmp/other.zst" --test-cmd "make test"
 cpu-xray status /tmp/cpu-xray-hunts/zstd-*
+# Which tools and evidence tiers does this host support?
+cpu-xray doctor
+# Feed a frozen input on stdin, and batch short runs (hunt picks a batch automatically under ~80 ms):
+cpu-xray hunt --stdin corpus.txt --batch 20 -- ./wc2
+# No hardware PMU (most cloud VMs): opt in to the weaker, separately named CPU-time tier
+# (ACCEPTED_CPU_TIME / SHIP_READY_CPU_TIME), with adaptive rounds up to 40:
+cpu-xray iterate /tmp/cpu-xray-hunts/wc2-* --hypothesis "..." --rounds 6 --max-rounds 40 --evidence cpu-time --promote
+cpu-xray confirm /tmp/cpu-xray-hunts/wc2-* --rounds 6 --evidence cpu-time --held-out "small.txt"
 
 # 1. Inspect host CPU/cache sysctls + run live Sattolo L1D/L2/SLC/DRAM latency ladder & MLP=8 probe
 cpu-xray host-status --mem-probe --max-kb 65536
@@ -193,6 +201,10 @@ cpu-xray abba --fixed-work --rounds 3 --base "./bin_v1 bench" --cand "./bin_v2 b
 # Wait for a quiet window and reject comparisons with drifting A/A controls:
 cpu-xray abba --fixed-work --rounds 5 --wait-quiet-seconds 60 --control \
   --base "./bin_v1 bench" --cand "./bin_v2 bench"
+
+# Short command reading stdin: 10 runs per sample, stop early once the corrected interval is decisive:
+cpu-xray abba --fixed-work --control --rounds 6 --max-rounds 40 --batch 10 --stdin input.txt \
+  --base "./bin_v1" --cand "./bin_v2"
 
 # 8. Headless LLM Prompt + Autotune Sweep (`rust`/`c` block + `tuning` JSON specializations)
 cpu-xray prompt ../lz4r/crates/lz4r-core/src --function interleave8 --cpus m2_max,intel_kabylake > turn1_prompt.txt

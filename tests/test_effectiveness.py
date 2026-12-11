@@ -312,5 +312,71 @@ class SessionMigrationTests(unittest.TestCase):
                 _freeze_stdin(link, root / "b2")
 
 
+
+class IterationSimulationTests(unittest.TestCase):
+    def _report(self, ir):
+        from cpu_xray.cachegrind import SimulationReport, SimulationRow
+
+        return SimulationReport(available=True, command=["x"], totals={"Ir": ir, "Bc": ir // 10},
+                                functions=[SimulationRow("hot", "/src/proj/hot.c", None, {"Ir": ir})])
+
+    def test_cache_key_reuses_identical_runs_only(self):
+        from unittest.mock import patch
+        from cpu_xray import autopilot
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            exe = root / "tool"
+            exe.write_bytes(b"v1")
+            calls = []
+
+            def fake(argv, **kwargs):
+                calls.append(list(argv))
+                return self._report(1000)
+
+            common = dict(sdir=root, cwd=root, stdin_path=None, stdin_sha=None, clean_outputs=[],
+                          timeout_s=60, valgrind="valgrind")
+            with patch("cpu_xray.cachegrind.simulate_command", side_effect=fake), \
+                    patch.object(autopilot, "_valgrind_version", return_value="valgrind-3.22.0"):
+                first, cached1 = autopilot._cached_simulation([str(exe), "a"], **common)
+                second, cached2 = autopilot._cached_simulation([str(exe), "a"], **common)
+                _, cached3 = autopilot._cached_simulation([str(exe), "b"], **common)
+                exe.write_bytes(b"v2")
+                _, cached4 = autopilot._cached_simulation([str(exe), "a"], **common)
+                _, cached5 = autopilot._cached_simulation([str(exe), "a"], **{**common, "stdin_sha": "abc"})
+            self.assertEqual((cached1, cached2, cached3, cached4, cached5), (False, True, False, False, False))
+            self.assertEqual(len(calls), 4)
+            self.assertEqual(second.totals, first.totals)
+            self.assertEqual(second.functions[0].function, "hot")
+
+    def test_auto_skips_with_pmu_or_long_runs_and_never_is_silent(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from cpu_xray import autopilot
+
+        session = {"baseline": {"wall_ms": 10.0}}
+        kwargs = dict(session=session, sdir=Path("."), compare_argv=["a"], cand_argv=["b"], cwd=Path("."),
+                      stdin_path=None, clean_outputs=[], batch=1)
+        pmu = SimpleNamespace(ok=True, pmu_ok=True, candidate_median_ms=10.0)
+        slow = SimpleNamespace(ok=True, pmu_ok=False, candidate_median_ms=5000.0)
+        with patch("cpu_xray.cachegrind.find_valgrind", return_value="/usr/bin/valgrind"):
+            self.assertIsNone(autopilot._iteration_simulation("never", abba=pmu, **kwargs))
+            self.assertIn("hardware counters", autopilot._iteration_simulation("auto", abba=pmu, **kwargs)["skipped_reason"])
+            self.assertIn("--simulate always", autopilot._iteration_simulation("auto", abba=slow, **kwargs)["skipped_reason"])
+        with patch("cpu_xray.cachegrind.find_valgrind", return_value=None):
+            self.assertIsNone(autopilot._iteration_simulation("auto", abba=slow, **kwargs))
+            self.assertFalse(autopilot._iteration_simulation("always", abba=slow, **kwargs)["ran"])
+
+    def test_brief_lines(self):
+        from cpu_xray.autopilot import _render_simulation_lines
+        from cpu_xray.cachegrind import compare_simulations
+
+        comparison = compare_simulations(self._report(1000), self._report(800))
+        text = "\n".join(_render_simulation_lines({"ran": True, "comparison": comparison, "note": "diag"}, "baseline"))
+        self.assertIn("instructions `0.8000x`", text)
+        self.assertIn("| `hot` | `proj/hot.c` | -200 |", text)
+        self.assertEqual(_render_simulation_lines(None, "baseline"), [])
+
+
 if __name__ == "__main__":
     unittest.main()
