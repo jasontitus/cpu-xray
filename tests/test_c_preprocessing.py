@@ -66,7 +66,9 @@ int work(void) {
         self.assertEqual(chunk.inlined_helpers[0]["file"], str(header.resolve()))
         self.assertEqual(chunk.inlined_helpers[0]["lines"], "2-2")
         self.assertIn("return 7", chunk.inlined_helpers[0]["source"])
-        self.assertNotIn("99", chunk.assembled_prompt_chunk)
+        # The assembled chunk embeds a random temporary path (which can contain "99"); match code only.
+        self.assertNotIn("return 99", chunk.assembled_prompt_chunk)
+        self.assertNotIn("return 9;", chunk.assembled_prompt_chunk)
         self.assertEqual(extract_optimization_chunk(header, "helper", translation_unit=source).start_line, 2)
         with self.assertRaises(CPreprocessingError):
             extract_optimization_chunk(header, "helper")
