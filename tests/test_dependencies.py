@@ -32,7 +32,7 @@ class PrerequisiteTests(unittest.TestCase):
         with patch("builtins.__import__", side_effect=without_capstone), patch.object(dep.release_compare, "_load") as load:
             result = dep.analyze_dependencies("profile.json", "target", "source.c", "x86_64")
         self.assertFalse(result["available"])
-        self.assertIn("cpu-xray[dependencies]", result["unavailable_reason"])
+        self.assertIn("metal-xray[dependencies]", result["unavailable_reason"])
         load.assert_not_called()
 
 

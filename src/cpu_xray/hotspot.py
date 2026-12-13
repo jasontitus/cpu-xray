@@ -88,9 +88,8 @@ _RUST_KEYWORDS = {
 }
 
 
-def _find_demangler() -> str | None:
+def _find_cxx_demangler() -> str | None:
     for cand in (
-        shutil.which("rustfilt"),
         "/opt/homebrew/opt/llvm/bin/llvm-cxxfilt",
         shutil.which("llvm-cxxfilt"),
         shutil.which("c++filt"),
@@ -101,6 +100,35 @@ def _find_demangler() -> str | None:
         p = subprocess.run(["xcrun", "--find", "llvm-cxxfilt"], capture_output=True, text=True, timeout=3)
         if p.returncode == 0 and p.stdout.strip():
             return p.stdout.strip()
+    except Exception:
+        pass
+    return None
+
+
+def _find_demangler() -> str | None:
+    rustfilt = shutil.which("rustfilt")
+    if rustfilt and Path(rustfilt).is_file():
+        return rustfilt
+    return _find_cxx_demangler()
+
+
+def _run_demangler_tool(tool: str, abi_symbols: list[str]) -> list[str] | None:
+    # abi_symbols already stripped any extra Mach-O leading underscore (__Z -> _Z, __R -> _R).
+    # Pass -n (--no-strip-underscore) to c++filt / llvm-cxxfilt so Darwin toolchains (e.g. Xcode 16)
+    # that default to Mach-O underscore stripping do not eat the ABI leading underscore.
+    cmd = [tool] if Path(tool).name == "rustfilt" else [tool, "-n"]
+    try:
+        proc = subprocess.run(
+            cmd,
+            input="\n".join(abi_symbols) + "\n",
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if proc.returncode == 0:
+            lines = proc.stdout.splitlines()
+            if len(lines) == len(abi_symbols):
+                return [re.sub(r"::h[0-9a-f]{16}$", "", ln.strip()) for ln in lines]
     except Exception:
         pass
     return None
@@ -117,24 +145,25 @@ def demangle_symbols(symbols: list[str]) -> dict[str, str]:
     tool = _find_demangler()
     out: dict[str, str] = {}
     if tool:
-        try:
-            proc = subprocess.run(
-                [tool],
-                input="\n".join(abi_symbols) + "\n",
-                capture_output=True,
-                text=True,
-                timeout=5,
-            )
-            if proc.returncode == 0:
-                lines = proc.stdout.splitlines()
-                if len(lines) == len(uniq):
-                    for raw, dec in zip(uniq, lines):
-                        # Strip trailing Rust hash `::h0123456789abcdef`
-                        cleaned = re.sub(r"::h[0-9a-f]{16}$", "", dec.strip())
-                        out[raw] = cleaned
-                    return out
-        except Exception:
-            pass
+        decoded = _run_demangler_tool(tool, abi_symbols)
+        if decoded is not None:
+            # rustfilt demangles Rust (_R / Rust _ZN) but leaves C++ Itanium symbols (_Z...) unchanged;
+            # chain remaining _Z/_R symbols through llvm-cxxfilt / c++filt -n when available.
+            if Path(tool).name == "rustfilt":
+                rem_idx = [
+                    i for i, (abi, dec) in enumerate(zip(abi_symbols, decoded))
+                    if dec == abi and abi.startswith(("_Z", "_R"))
+                ]
+                if rem_idx:
+                    cxx_tool = _find_cxx_demangler()
+                    if cxx_tool and cxx_tool != tool:
+                        cxx_dec = _run_demangler_tool(cxx_tool, [abi_symbols[i] for i in rem_idx])
+                        if cxx_dec is not None:
+                            for idx, val in zip(rem_idx, cxx_dec):
+                                decoded[idx] = val
+            for raw, dec in zip(uniq, decoded):
+                out[raw] = dec
+            return out
 
     for s in uniq:
         if s.startswith(("_ZN", "__ZN")):

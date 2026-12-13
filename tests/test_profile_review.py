@@ -29,9 +29,17 @@ class ProfileIdentityTests(unittest.TestCase):
                     cpu_profiles.resolve_cpu_profile(name)
             self.assertEqual(cpu_profiles.resolve_cpu_profile("local").cpu_id, "m2_max")
         for alias, target in (("nuc8i7hvk", "intel_kabylake"), ("M2", "m2_max"),
-                              ("macstudio-2.local", "m1_ultra"), ("grace", "neoverse_v2")):
+                              ("m1-mini", "m1"), ("grace", "neoverse_v2")):
             with self.subTest(alias=alias):
                 self.assertEqual(cpu_profiles.resolve_cpu_profile(alias).cpu_id, target)
+        with patch.dict("os.environ", {"CPU_XRAY_HOST_CPUS": ""}):
+            with self.assertRaises(ValueError):
+                cpu_profiles.resolve_cpu_profile("mac-studio.local")
+        with patch.dict("os.environ", {"CPU_XRAY_HOST_CPUS": "mac-studio.local=m1_ultra, Custom-Box.local=m1_ultra, bad=nope"}):
+            self.assertEqual(cpu_profiles.resolve_cpu_profile("mac-studio.local").cpu_id, "m1_ultra")
+            self.assertEqual(cpu_profiles.resolve_cpu_profile("custom-box.local").cpu_id, "m1_ultra")
+            with self.assertRaisesRegex(ValueError, "CPU_XRAY_HOST_CPUS"):
+                cpu_profiles.resolve_cpu_profile("bad")
 
     def test_unsupported_hosts_do_not_become_supported_skus(self):
         with patch.object(cpu_profiles.platform, "system", return_value="Darwin"), patch.object(
@@ -216,7 +224,7 @@ class TelemetryAvailabilityTests(unittest.TestCase):
                 'int main(int argc, char **argv) {\n'
                 '    (void)argc; capability = atoi(argv[1]);\n'
                 '    char *child[] = {"/usr/bin/true", NULL};\n'
-                '    return cmd_exec(NULL, child, NULL);\n}\n',
+                '    return cmd_exec(NULL, child, NULL, NULL, NULL);\n}\n',
                 encoding="utf-8",
             )
             subprocess.run([compiler, "-O0", str(source), "-o", str(binary)],
@@ -229,14 +237,42 @@ class TelemetryAvailabilityTests(unittest.TestCase):
                     self.assertEqual(raw["energy_valid"], capability == 1)
                     self.assertEqual(raw["energy_nj"], 0 if capability == 1 else None)
 
-    @unittest.skipIf(sys.platform == "darwin", "POSIX wall-only backend")
     def test_native_wall_only_probe_does_not_report_zero_cycle_latency(self):
-        probe = profiler.run_memory_hierarchy_probe(256)
-        self.assertTrue(probe["ok"])
-        for row in probe["ladder"]:
-            self.assertGreater(row["ns_per_load"], 0)
-            self.assertFalse(row["pmu_ok"])
-            self.assertIsNone(row["cycles_per_load"])
+        if sys.platform != "darwin":
+            probe = profiler.run_memory_hierarchy_probe(256)
+            self.assertTrue(probe["ok"])
+            for row in probe["ladder"]:
+                self.assertGreater(row["ns_per_load"], 0)
+                if row["pmu_ok"]:
+                    self.assertIsNotNone(row["cycles_per_load"])
+                    self.assertGreater(row["cycles_per_load"], 0)
+                else:
+                    self.assertIsNone(row["cycles_per_load"])
+        mocked_out = json.dumps({
+            "ok": True,
+            "ladder": [{"size_kb": 16, "ns_per_load": 1.75, "pmu_ok": False, "cycles_per_load": None}],
+            "mlp_probe": {"size_kb": 256, "serial_ns_per_load": 5.0, "mlp8_effective_ns_per_load": 1.0, "mlp8_speedup": 5.0},
+            "stream_read_gbs": 50.0,
+        })
+        with patch.object(profiler, "build_cpu_runner", return_value=Path("runner")), patch.object(
+            profiler.subprocess, "run", return_value=subprocess.CompletedProcess(["runner"], 0, mocked_out, "")
+        ):
+            wall_only = profiler.run_memory_hierarchy_probe(256)
+        self.assertTrue(wall_only["ok"])
+        self.assertFalse(wall_only["ladder"][0]["pmu_ok"])
+        self.assertIsNone(wall_only["ladder"][0]["cycles_per_load"])
+
+    def test_cpu_xray_host_cpus_precedence_and_fail_closed_validation(self):
+        from cpu_xray.cpu_profiles import resolve_cpu_profile
+        with patch.dict(os.environ, {"CPU_XRAY_HOST_CPUS": "m1=m1_ultra", "CPU_XRAY_CPU_PROFILE": "m4_pro"}, clear=False):
+            # Canonical profile IDs take precedence over CPU_XRAY_HOST_CPUS hostnames
+            self.assertEqual(resolve_cpu_profile("m1").cpu_id, "m1")
+        with patch.dict(os.environ, {"CPU_XRAY_HOST_CPUS": "mac-studio.local="}, clear=False):
+            # Empty RHS fails closed instead of silently falling back to HOST_ALIASES
+            with self.assertRaisesRegex(ValueError, "CPU_XRAY_HOST_CPUS"):
+                resolve_cpu_profile("mac-studio.local")
+        with patch.dict(os.environ, {"CPU_XRAY_HOST_CPUS": "mybox.local=local", "CPU_XRAY_CPU_PROFILE": "m4_pro"}, clear=False):
+            self.assertEqual(resolve_cpu_profile("mybox.local").cpu_id, "m4_pro")
 
     def test_energy_zero_remains_distinct_from_unavailable(self):
         for extra, expected in (({}, None), ({"energy_nj": 0}, None),

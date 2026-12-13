@@ -473,16 +473,14 @@ CPU_PROFILES["graviton4"] = replace(
     model_notes=("Only core count and per-core L2 are sourced here; other capacities and timings are inherited model assumptions, not Graviton4 measurements.",),
 )
 
+HOST_CPUS_ENV = "CPU_XRAY_HOST_CPUS"
+
 HOST_ALIASES: dict[str, str] = {
-    "192.168.70.62": "m1",
     "m1_mini": "m1",
-    "macstudio-2": "m1_ultra",
-    "macstudio-2.local": "m1_ultra",
-    "jason-m2": "m2_max",
-    "jason-macbook": "m2_max",
+    "m1-mini": "m1",
+    "m2-max": "m2_max",
     "m2": "m2_max",
-    "opentestimony-mini": "m4_pro",
-    "opentestimony-mini.local": "m4_pro",
+    "m4-mini": "m4_pro",
     "m4": "m4_pro",
     "m5": "m5_max",
     "nuc": "intel_kabylake",
@@ -652,16 +650,30 @@ def _env_cpu_override() -> str | None:
     return raw or None
 
 
+def host_cpu_map() -> dict[str, str]:
+    """Parse ``CPU_XRAY_HOST_CPUS`` (`host=cpu_profile,...`) without hard-coding machine names."""
+    raw = os.environ.get(HOST_CPUS_ENV, "")
+    mapping: dict[str, str] = {}
+    for entry in raw.split(","):
+        if "=" not in entry:
+            continue
+        host, cpu_key = entry.split("=", 1)
+        h = host.strip().lower()
+        c = cpu_key.strip().lower()
+        if h:
+            mapping[h] = c
+    return mapping
+
+
 def resolve_cpu_profile(name_or_host: str | None = None) -> CPUProfile:
     """Resolve a profile; `local`/`auto` honor an explicit ``CPU_XRAY_CPU_PROFILE`` override.
 
-    The override exists for hosts whose exact CPUID is unsupported (shared CI
-    runners) so tests can still run against a declared model. Without it,
-    unknown local CPUs remain errors rather than guessed SKUs.
+    Machine-specific hostnames can also be mapped via ``CPU_XRAY_HOST_CPUS`` (`host=cpu_profile,...`).
+    Without an override or match, unknown local CPUs remain errors rather than guessed SKUs.
     """
-    local = name_or_host is None or (
-        isinstance(name_or_host, str) and name_or_host.strip().lower() in ("auto", "local", "host")
-    )
+    if name_or_host is not None and not isinstance(name_or_host, str):
+        raise ValueError(f"CPU profile name must be a string or None, got {type(name_or_host).__name__}")
+    local = name_or_host is None or name_or_host.strip().lower() in ("auto", "local", "host")
     if local:
         override = _env_cpu_override()
         if override is not None:
@@ -676,6 +688,19 @@ def resolve_cpu_profile(name_or_host: str | None = None) -> CPUProfile:
     key = name_or_host.strip().lower()
     if key in CPU_PROFILES:
         return CPU_PROFILES[key]
+    env_hosts = host_cpu_map()
+    if key in env_hosts:
+        mapped = env_hosts[key]
+        if mapped in ("auto", "local", "host"):
+            return resolve_cpu_profile("local")
+        if mapped in CPU_PROFILES:
+            return CPU_PROFILES[mapped]
+        if mapped in HOST_ALIASES:
+            return CPU_PROFILES[HOST_ALIASES[mapped]]
+        raise ValueError(
+            f"Unknown CPU profile {mapped!r} configured in {HOST_CPUS_ENV} for host {name_or_host!r}; "
+            f"choose from {', '.join(CPU_PROFILES)}"
+        )
     if key in HOST_ALIASES:
         return CPU_PROFILES[HOST_ALIASES[key]]
     raise ValueError(f"Unknown CPU profile or alias {name_or_host!r}; choose from {', '.join(CPU_PROFILES)}")

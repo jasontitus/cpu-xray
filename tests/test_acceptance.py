@@ -354,9 +354,11 @@ class TestDifferentialExecution(unittest.TestCase):
 @unittest.skipUnless(shutil.which("clang") or shutil.which("cc"), "native compiler unavailable")
 class TestNativeExecution(unittest.TestCase):
     def test_native_success_failure_signal_and_missing_output_directory(self):
+        true_bin = shutil.which("true") or "/usr/bin/true"
+        false_bin = shutil.which("false") or "/usr/bin/false"
         with tempfile.TemporaryDirectory() as td:
             runner = profiler.build_cpu_runner(Path(td) / "runner")
-            for argv, code in ((["/usr/bin/true"], 0), (["/usr/bin/false"], 1),
+            for argv, code in (([true_bin], 0), ([false_bin], 1),
                                ([str(Path(td) / "missing")], 127),
                                (["/bin/sh", "-c", "kill -TERM $$"], 143)):
                 with self.subTest(argv=argv):
@@ -370,7 +372,7 @@ class TestNativeExecution(unittest.TestCase):
                         self.assertGreater(raw["cycles"], 0)
                         self.assertGreater(raw["instructions"], 0)
             proc = subprocess.run([str(runner), "exec", "--stdout", str(Path(td) / "missing" / "out"),
-                                   "--", "/usr/bin/true"], capture_output=True, text=True, timeout=5)
+                                   "--", true_bin], capture_output=True, text=True, timeout=5)
             self.assertEqual(json.loads(proc.stdout)["exit_code"], 126)
 
 

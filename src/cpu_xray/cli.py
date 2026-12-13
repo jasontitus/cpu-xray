@@ -907,7 +907,7 @@ def cmd_iterate(args: argparse.Namespace) -> int:
         evidence=args.evidence,
         max_rounds=args.max_rounds,
         simulate=args.simulate,
-        verify_cases=args.verify_cases,
+        verify_cases=False if getattr(args, "no_verify_cases", False) else (True if args.verify_cases else None),
         file_access_check=not args.no_file_access_check,
         allow_file_access=args.allow_file_access,
     )
@@ -945,6 +945,7 @@ def cmd_confirm(args: argparse.Namespace) -> int:
         allow_build_change=args.allow_build_change,
         evidence=args.evidence,
         recorded_cases=args.recorded_cases,
+        verify_cases=False if getattr(args, "no_verify_cases", False) else (True if getattr(args, "verify_cases", False) else None),
         file_access_check=not args.no_file_access_check,
         allow_file_access=args.allow_file_access,
     )
@@ -1361,7 +1362,12 @@ def build_parser() -> argparse.ArgumentParser:
     phunt.add_argument("--cwd", default=None, help="Working directory for the workload command")
     phunt.add_argument("--repo", default=None, help="Override local source repository path (auto-detected from git/DWARF/binary if omitted)")
     phunt.add_argument("--build", default=None, help="Override build command run inside --repo via /bin/sh -c (auto-detected for Cargo/Make/CMake/Zig if omitted)")
-    phunt.add_argument("--verify", default=None, help="Optional extra correctness command via /bin/sh -c (e.g. `zstd -dc x.txt.zstd | cmp - x.txt`)")
+    phunt.add_argument(
+        "--verify", default=None,
+        help="Optional semantic verification command via /bin/sh -c (receives $CPU_XRAY_CANDIDATE_STDOUT, "
+             "$CPU_XRAY_BASELINE_STDOUT, $CPU_XRAY_CASE_KIND, $CPU_XRAY_CASE_INDEX, $CPU_XRAY_CASE_ARGS, "
+             "$CPU_XRAY_OUTPUT_FILES, $CPU_XRAY_OUTPUT_FILES_JSON)",
+    )
     phunt.add_argument("--output-file", action="append", default=None, help="Explicit output file written by the workload (auto-cleaned before/after trials & SHA-256 checked)")
     phunt.add_argument("--compile-commands", default=None, help="Optional compile_commands.json for C/C++ forensics (auto-detected if present in repo/build)")
     phunt.add_argument("--seconds", type=_positive_int, default=2, help="Live sampling duration in seconds")
@@ -1383,12 +1389,17 @@ def build_parser() -> argparse.ArgumentParser:
 
     piter = sub.add_parser(
         "iterate",
-        help="Build edited repo, verify exact parity, run hardware ABBA vs frozen baseline, log history & Turn-2 brief",
+        help="Build edited repo, verify parity (exact/tolerance/semantic), run controlled ABBA vs incumbent/baseline, log history & Turn-2 brief",
     )
     piter.add_argument("session", help="Session directory created by `cpu-xray hunt`")
     piter.add_argument("--hypothesis", default="", help="One-line falsifiable optimization hypothesis recorded in history")
     piter.add_argument("--build", default=None, help="Override build command for this iteration")
-    piter.add_argument("--verify", default=None, help="Override verification command for this iteration")
+    piter.add_argument(
+        "--verify", default=None,
+        help="Override semantic verification command for this iteration (receives $CPU_XRAY_CANDIDATE_STDOUT, "
+             "$CPU_XRAY_BASELINE_STDOUT, $CPU_XRAY_CASE_KIND, $CPU_XRAY_CASE_INDEX, $CPU_XRAY_CASE_ARGS, "
+             "$CPU_XRAY_OUTPUT_FILES, $CPU_XRAY_OUTPUT_FILES_JSON)",
+    )
     piter.add_argument("--rounds", type=_positive_int, default=None,
                        help="Palindromic ABBA rounds (default: 5; 6 with --evidence cpu-time)")
     piter.add_argument("--control", action="store_true", help="Require before/after baseline A/A controls (enabled by default)")
@@ -1408,9 +1419,11 @@ def build_parser() -> argparse.ArgumentParser:
                      help="Skip the strace comparison of files touched by baseline and candidate (warm-cache guard)")
     piter.add_argument("--allow-file-access", action="append", default=None, metavar="GLOB",
                      help="Repeatable: a path the candidate may touch although the baseline does not")
-    piter.add_argument("--verify-cases", action="store_true",
-                       help="With --allow-different-output, also run --verify on each recorded case "
-                            "($CPU_XRAY_CASE_INDEX, $CPU_XRAY_CASE_ARGS, $CPU_XRAY_CANDIDATE_STDOUT)")
+    piter_vc = piter.add_mutually_exclusive_group()
+    piter_vc.add_argument("--verify-cases", action="store_true",
+                          help="Also run --verify on each recorded case (enabled automatically whenever --verify is configured)")
+    piter_vc.add_argument("--no-verify-cases", action="store_true",
+                          help="Skip --verify on recorded cases (withholds acceptance when --verify or --allow-different-output is active)")
     piter.add_argument("--simulate", choices=["auto", "always", "never"], default="auto", help="Diagnostic Cachegrind instruction/branch/cache deltas vs the compared binary (never changes the verdict). auto: only without hardware counters and when one run takes <= 2 s")
     piter.add_argument("--max-rounds", type=_positive_int, default=None,
                        help="Sequential stopping between --rounds and this many rounds (Bonferroni-corrected looks)")
@@ -1428,7 +1441,12 @@ def build_parser() -> argparse.ArgumentParser:
     pconf.add_argument("session", help="Session directory created by `cpu-xray hunt`")
     pconf.add_argument("--held-out", action="append", default=None, help="Repeatable held-out arg string tested against frozen baseline for parity and non-regression (e.g. `--held-out 'items.db y'`)")
     pconf.add_argument("--test-cmd", action="append", default=None, help="Repeatable unit test or adversarial differential edge-case command (receives $CPU_XRAY_BASELINE_BIN and $CPU_XRAY_CANDIDATE_BIN)")
-    pconf.add_argument("--verify", default=None, help="Optional semantic verification command")
+    pconf.add_argument(
+        "--verify", default=None,
+        help="Optional semantic verification command (receives $CPU_XRAY_CANDIDATE_STDOUT, $CPU_XRAY_BASELINE_STDOUT, "
+             "$CPU_XRAY_CASE_KIND, $CPU_XRAY_CASE_INDEX, $CPU_XRAY_CASE_ARGS, $CPU_XRAY_OUTPUT_FILES, "
+             "$CPU_XRAY_OUTPUT_FILES_JSON)",
+    )
     pconf.add_argument("--allow-different-output", action="store_true", help="Allow byte-different output when --verify proves equivalence")
     pconf.add_argument("--rounds", type=_positive_int, default=None,
                        help="Palindromic ABBA rounds (default: 5; 6 with --evidence cpu-time)")
@@ -1449,6 +1467,11 @@ def build_parser() -> argparse.ArgumentParser:
                      help="Repeatable: a path the candidate may touch although the baseline does not")
     pconf.add_argument("--recorded-cases", type=_nonnegative_int, default=3,
                        help="Time up to N recorded `hunt --case` workloads that exit 0 (default 3; 0 skips)")
+    pconf_vc = pconf.add_mutually_exclusive_group()
+    pconf_vc.add_argument("--verify-cases", action="store_true",
+                          help="Also run --verify on recorded and held-out cases (enabled automatically whenever --verify is configured)")
+    pconf_vc.add_argument("--no-verify-cases", action="store_true",
+                          help="Skip --verify on recorded/held-out cases (withholds SHIP_READY when --verify or --allow-different-output is active)")
     pconf.add_argument("--json", action="store_true", help="Print full confirm_report.json instead of markdown brief")
     pconf.set_defaults(func=cmd_confirm)
 

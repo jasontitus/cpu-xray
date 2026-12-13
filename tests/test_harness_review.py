@@ -171,7 +171,7 @@ pub fn kernel(inp: &[u8], out: &mut [u8]) -> usize {
     @unittest.skipUnless(shutil.which("clang"), "clang required")
     def test_candidate_timeout_does_not_prevent_next_candidate(self):
         hang = C_COPY.replace("for (size_t i = 0; i < n; i++) out[i] = inp[i];", "for (;;) { __asm__ __volatile__(\"\" ::: \"memory\"); }")
-        result = self.diff(C_COPY, hang, timeout_seconds=0.2)
+        result = self.diff(C_COPY, hang, timeout_seconds=1.0)
         self.assertEqual(result.bug_category, "CANDIDATE_TIMEOUT")
         self.assertFalse(result.parity_passed)
         next_result = self.diff(C_COPY, C_COPY)

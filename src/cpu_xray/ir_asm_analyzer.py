@@ -45,11 +45,14 @@ def _find_llvm_tool(name: str) -> str | None:
     if w:
         return w
     # Check rustup llvm-tools if installed
-    rustup_dir = Path.home() / ".rustup" / "toolchains"
-    if rustup_dir.is_dir():
-        for p in sorted(rustup_dir.glob(f"*/lib/rustlib/*/bin/{name}"), reverse=True):
-            if p.is_file():
-                return str(p)
+    try:
+        rustup_dir = Path.home() / ".rustup" / "toolchains"
+        if rustup_dir.is_dir():
+            for p in sorted(rustup_dir.glob(f"*/lib/rustlib/*/bin/{name}"), reverse=True):
+                if p.is_file():
+                    return str(p)
+    except OSError:
+        pass
     try:
         r = subprocess.run(["xcrun", "--find", name], capture_output=True, text=True, timeout=3)
         if r.returncode == 0 and r.stdout.strip():

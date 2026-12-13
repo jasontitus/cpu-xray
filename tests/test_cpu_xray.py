@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import shutil
 import tempfile
 import unittest
 
@@ -194,6 +195,7 @@ pub fn walk<const N: usize>(fixed: &[u16; 64], unknown: &[u8; N], slice: &[u8]) 
             chunk = extract_optimization_chunk(source, "walk")
             self.assertEqual(chunk.table_footprints, {"parameter:fixed": 128})
 
+    @unittest.skipUnless(shutil.which("rustc"), "rustc unavailable")
     def test_ir_asm_mca_and_5_regime_cost_model(self) -> None:
         with tempfile.TemporaryDirectory() as d:
             rs_file = Path(d) / "kernels.rs"
@@ -258,6 +260,7 @@ pub fn pointer_chase(ring: &[u32; 65536], mut idx: usize, steps: usize) -> usize
             full_d = render_synthesis_dossier(rs_file, "pointer_chase", ["m2_max", "intel_kabylake"], working_set_kb=1152.0)
             self.assertIn("Cross-CPU Static Hypotheses", full_d)
 
+    @unittest.skipUnless(shutil.which("rustc"), "rustc unavailable")
     def test_diff_tester_catches_odd_tail_bug_and_verifies_fast_simd(self) -> None:
         with tempfile.TemporaryDirectory() as d:
             td = Path(d)
@@ -327,10 +330,11 @@ pub fn xor_transform(inp: &[u8], out: &mut [u8]) -> usize {
     def test_native_runner_host_and_exec_counters(self) -> None:
         st = query_host_status()
         self.assertTrue(st.get("ok"))
-        sample = exec_with_counters(["/usr/bin/true"], label="true_probe")
+        sample = exec_with_counters([shutil.which("true") or "/usr/bin/true"], label="true_probe")
         self.assertEqual(sample.exit_code, 0)
         self.assertGreater(sample.wall_ms, 0.0)
 
+    @unittest.skipUnless(shutil.which("rustc"), "rustc unavailable")
     def test_autotuner_prompt_parser_compile_gate_and_sweep(self) -> None:
         with tempfile.TemporaryDirectory() as d:
             td = Path(d)

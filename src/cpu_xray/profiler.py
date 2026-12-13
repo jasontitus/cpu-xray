@@ -146,6 +146,8 @@ class ExecSample:
     involuntary_ctx_switches: int | None = None
     stdin_redirected: bool = False
     batch: int = 1
+    output_mismatch: bool = False
+    failed_member_index: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -599,9 +601,13 @@ def exec_with_counters(
         finally:
             shutil.rmtree(scratch, ignore_errors=True)
     pin_cpu = normalize_cpu_list(pin_cpu)
+    work_dir = Path(cwd) if cwd is not None else None
     if clean_outputs:
         for out_p in clean_outputs:
-            safe_unlink_regular(out_p)
+            p_obj = Path(out_p)
+            if not p_obj.is_absolute() and work_dir is not None:
+                p_obj = work_dir / p_obj
+            safe_unlink_regular(p_obj)
     try:
         runner = build_cpu_runner()
         cmd = [str(runner), "exec"]
@@ -697,23 +703,110 @@ def round_log_ratios(base: list[ExecSample], cand: list[ExecSample], attribute: 
     return logs
 
 
-def exec_batch(argv: list[str], batch: int, *, label: str, **kwargs: Any) -> ExecSample:
+def _hash_regular_file(path: Path) -> str | None:
+    """Return SHA-256 hex digest of a regular non-symlink file, or None if missing/non-regular."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return None
+    digest = hashlib.sha256()
+    try:
+        with open(path, "rb") as handle:
+            for block in iter(lambda: handle.read(1 << 20), b""):
+                digest.update(block)
+    except OSError:
+        return None
+    return digest.hexdigest()
+
+
+def exec_batch(
+    argv: list[str],
+    batch: int,
+    *,
+    label: str,
+    expected_stdout_sha256: str | None = None,
+    expected_output_files: dict[str | Path, str] | None = None,
+    **kwargs: Any,
+) -> ExecSample:
     """Run `argv` `batch` times back to back and aggregate them into one sample.
 
     Times, cycles, instructions, CPU time, energy and fault/switch counts are
     summed; peak RSS is the maximum; P-core share is cycle-weighted. Any member
-    that fails or times out fails the whole sample. Each member gets the full
-    `timeout_s`, so the batch's total time limit scales with `batch`.
+    that fails, times out, or produces unexpected stdout/output-file bytes fails
+    the whole sample immediately (validation runs outside the recorded process
+    duration of each member). Each member gets the full `timeout_s`, so the
+    batch's total time limit scales with `batch`.
     """
-    if batch == 1:
+    if type(batch) is not int or batch < 1:
+        raise ValueError("batch must be a positive integer")
+    if batch == 1 and expected_stdout_sha256 is None and not expected_output_files:
         return exec_with_counters(argv, label=label, **kwargs)
+    work_dir = Path(kwargs["cwd"]).absolute() if kwargs.get("cwd") is not None else None
+
+    def _resolve_against_cwd(raw_p: str | Path) -> Path:
+        p_obj = Path(raw_p)
+        if not p_obj.is_absolute():
+            return (work_dir / p_obj) if work_dir is not None else p_obj.absolute()
+        return p_obj
+
+    norm_expected_files = (
+        {_resolve_against_cwd(p): str(sha) for p, sha in expected_output_files.items()}
+        if expected_output_files else None
+    )
+    temp_dir: Path | None = None
+    call_kwargs = dict(kwargs)
+    if norm_expected_files:
+        existing_clean = [_resolve_against_cwd(p) for p in (call_kwargs.get("clean_outputs") or [])]
+        merged_clean = list(existing_clean)
+        seen_clean = set(existing_clean)
+        for exp_p in norm_expected_files:
+            if exp_p not in seen_clean:
+                merged_clean.append(exp_p)
+                seen_clean.add(exp_p)
+        call_kwargs["clean_outputs"] = merged_clean
+    if expected_stdout_sha256 is not None and call_kwargs.get("stdout_path") is None:
+        temp_dir = Path(tempfile.mkdtemp(prefix="cpu-xray-batch-"))
+        call_kwargs["stdout_path"] = temp_dir / "stdout.bin"
+    eff_stdout_path = (
+        _resolve_against_cwd(call_kwargs["stdout_path"])
+        if call_kwargs.get("stdout_path") is not None else None
+    )
+    if eff_stdout_path is not None:
+        call_kwargs["stdout_path"] = eff_stdout_path
     members: list[ExecSample] = []
-    for index in range(batch):
-        member = exec_with_counters(argv, label=label, **kwargs)
-        if member.exit_code != 0 or member.timed_out or member.error:
-            member.error = f"batch member {index + 1}/{batch}: {member.error or f'exit {member.exit_code}'}"
-            return member
-        members.append(member)
+    try:
+        for index in range(batch):
+            member = exec_with_counters(argv, label=label, **call_kwargs)
+            if member.exit_code != 0 or member.timed_out or member.error:
+                member.failed_member_index = index + 1
+                member.error = f"batch member {index + 1}/{batch}: {member.error or f'exit {member.exit_code}'}"
+                return member
+            if expected_stdout_sha256 is not None:
+                actual_stdout_sha = _hash_regular_file(eff_stdout_path) if eff_stdout_path is not None else None
+                if actual_stdout_sha != expected_stdout_sha256:
+                    member.output_mismatch = True
+                    member.failed_member_index = index + 1
+                    member.error = (
+                        f"batch member {index + 1}/{batch}: stdout of a timed run differs from the frozen baseline output"
+                    )
+                    return member
+            if norm_expected_files:
+                for out_path, exp_sha in norm_expected_files.items():
+                    actual_file_sha = _hash_regular_file(out_path)
+                    if actual_file_sha != exp_sha:
+                        member.output_mismatch = True
+                        member.failed_member_index = index + 1
+                        member.error = (
+                            f"batch member {index + 1}/{batch}: output file {out_path} of a timed run differs "
+                            "from the frozen baseline output"
+                        )
+                        return member
+            members.append(member)
+    finally:
+        if temp_dir is not None:
+            shutil.rmtree(temp_dir, ignore_errors=True)
 
     def total(attribute: str) -> Any:
         values = [getattr(m, attribute) for m in members]
@@ -998,6 +1091,7 @@ def run_abba_comparison(
     batch: int = 1,
     max_rounds: int | None = None,
     expected_stdout_sha256: str | None = None,
+    expected_output_files: dict[str | Path, str] | None = None,
 ) -> ABBAResult:
     """Compare directly executed binaries; fixed_work attests equal iteration/input work, not equal time.
 
@@ -1030,6 +1124,7 @@ def run_abba_comparison(
             clean_outputs=clean_outputs, stdin_path=stdin_path, batch=batch, max_rounds=max_rounds,
             warnings=warnings, controls=controls, stdout_path=scratch / "stdout.bin",
             expected_stdout_sha256=expected_stdout_sha256,
+            expected_output_files=expected_output_files,
         )
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
@@ -1059,23 +1154,25 @@ def _run_abba_comparison_inner(
     controls: list[ABBAResult],
     stdout_path: Path,
     expected_stdout_sha256: str | None = None,
+    expected_output_files: dict[str | Path, str] | None = None,
 ) -> ABBAResult:
+    def _is_candidate_label(label: str) -> bool:
+        return label == candidate_label or label == f"{candidate_label}_warmup"
+
     def measure(argv: list[str], label: str) -> ExecSample:
-        return exec_batch(argv, batch, label=label, cwd=cwd, timeout_s=timeout_s, pin_cpu=pin_cpu, env=env,
-                          clean_outputs=clean_outputs, stdin_path=stdin_path, stdout_path=stdout_path)
+        check_cand = _is_candidate_label(label)
+        return exec_batch(
+            argv, batch, label=label, cwd=cwd, timeout_s=timeout_s, pin_cpu=pin_cpu, env=env,
+            clean_outputs=clean_outputs, stdin_path=stdin_path, stdout_path=stdout_path,
+            expected_stdout_sha256=expected_stdout_sha256 if check_cand else None,
+            expected_output_files=expected_output_files if check_cand else None,
+        )
 
     def stdout_changed(label: str) -> bool:
         """Timed candidate output must equal the frozen output: a candidate must not act differently when timed."""
-        if expected_stdout_sha256 is None or not label.startswith(candidate_label):
+        if expected_stdout_sha256 is None or not _is_candidate_label(label):
             return False
-        digest = hashlib.sha256()
-        try:
-            with open(stdout_path, "rb") as handle:
-                for block in iter(lambda: handle.read(1 << 20), b""):
-                    digest.update(block)
-        except OSError:
-            return True
-        return digest.hexdigest() != expected_stdout_sha256
+        return _hash_regular_file(stdout_path) != expected_stdout_sha256
 
     def failed(samples: list[ExecSample], completed_rounds: int, warning: str,
                verdict: str = "EXEC_FAILED") -> ABBAResult:
@@ -1176,6 +1273,8 @@ def _run_abba_comparison_inner(
         for label, argv in ((baseline_label, baseline_argv), (candidate_label, candidate_argv)):
             sample = measure(argv, f"{label}_warmup")
             warmups.append(sample)
+            if sample.output_mismatch:
+                return failed(warmups, 0, f"{sample.label}: {sample.error}", "TIMED_OUTPUT_CHANGED")
             if sample.exit_code != 0:
                 return failed(warmups, 0, f"{sample.label}: {sample.error or f'exited with code {sample.exit_code}'}")
             if stdout_changed(sample.label):
@@ -1218,6 +1317,8 @@ def _run_abba_comparison_inner(
         for lbl, argv, bucket in order:
             s = measure(argv, lbl)
             samples.append(s)
+            if s.output_mismatch:
+                return failed(samples, r + 1, f"{lbl}: {s.error}", "TIMED_OUTPUT_CHANGED")
             if s.exit_code != 0:
                 return failed(samples, r + 1, f"{lbl}: {s.error or f'exited with code {s.exit_code}'}")
             if stdout_changed(lbl):

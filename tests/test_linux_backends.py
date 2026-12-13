@@ -14,7 +14,9 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+_SRC = str(Path(__file__).resolve().parents[1] / "src")
+if _SRC not in sys.path:
+    sys.path.insert(0, _SRC)
 
 from cpu_xray import cachegrind, cpu_profiles, dependencies as dep, linux_perf, sampled_code  # noqa: E402
 from cpu_xray.profiler import ExecSample, _cpu_time_evidence  # noqa: E402
@@ -363,7 +365,7 @@ class CachegrindTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("valgrind"), "valgrind required")
     def test_live_simulation_and_comparison(self):
-        base = cachegrind.simulate_command(["/bin/true"], top_k=3)
+        base = cachegrind.simulate_command([shutil.which("true") or "/usr/bin/true"], top_k=3)
         self.assertTrue(base.available, base.unavailable_reason)
         self.assertGreater(base.totals["Ir"], 0)
         comparison = cachegrind.compare_simulations(base, base)

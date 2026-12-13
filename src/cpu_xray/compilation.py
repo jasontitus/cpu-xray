@@ -512,9 +512,10 @@ def _demangle_cpp_names(symbols: set[str], timeout: float) -> set[str]:
     demangler = shutil.which("c++filt") or shutil.which("llvm-cxxfilt")
     if not demangler:
         return set()
+    abi_mangled = [s[1:] if s.startswith("__Z") else s for s in mangled]
     try:
         proc = subprocess.run(
-            [demangler], input="\n".join(mangled) + "\n",
+            [demangler, "-n"], input="\n".join(abi_mangled) + "\n",
             capture_output=True, text=True, timeout=timeout, env=_sanitized_env(),
         )
     except (OSError, subprocess.SubprocessError):

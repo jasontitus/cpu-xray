@@ -12,7 +12,9 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+_SRC = str(Path(__file__).resolve().parents[1] / "src")
+if _SRC not in sys.path:
+    sys.path.insert(0, _SRC)
 
 from cpu_xray import cachegrind, linux_perf, profiler  # noqa: E402
 from cpu_xray.cpu_profiles import CPU_PROFILES  # noqa: E402

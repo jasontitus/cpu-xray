@@ -62,7 +62,7 @@ def _decoder(isa: str):
     try:
         import capstone as cs
     except ImportError as error:
-        raise ValueError("Capstone unavailable; install cpu-xray[dependencies]") from error
+        raise ValueError("Capstone unavailable; install metal-xray[dependencies] (or pip install -e '.[dependencies]')") from error
     if cs.__version__.split(".")[0] != "5":
         raise ValueError("Dependency analysis requires supported Capstone 5 metadata")
     if isa == "x86_64":

@@ -371,13 +371,36 @@ class MachOSymbolEvidenceTests(unittest.TestCase):
 
         with patch("cpu_xray.hotspot._find_demangler", return_value="/mock/llvm-cxxfilt"), patch(
             "cpu_xray.hotspot.subprocess.run", side_effect=cxxfilt
-        ):
+        ) as mock_run:
             symbols = analyzer.demangle_symbols([rust, cpp, "_ordinary"])
+            self.assertEqual(mock_run.call_args[0][0], ["/mock/llvm-cxxfilt", "-n"])
             self.assertEqual(symbols[rust], "lz4r_core::hc::compress_hc")
             self.assertEqual(symbols[cpp], "codec::decode(int)")
             self.assertEqual(symbols["_ordinary"], "_ordinary")
             self.assertEqual(analyzer._select_best_symbol([rust, cpp], "lz4r_core::hc::compress_hc"), rust)
             self.assertEqual(analyzer._select_best_symbol([rust, cpp], "codec::decode"), cpp)
+
+    def test_rustfilt_chains_remaining_cpp_symbols_to_cxxfilt_with_no_strip_underscore(self):
+        rust = "_RNvCs123_7kernels13simd_tile_xor"
+        cpp_internal = "_ZL4worki"
+
+        def fake_run(command, *, input, **kwargs):
+            lines = input.splitlines()
+            if command == ["/mock/rustfilt"]:
+                out = ["kernels::simd_tile_xor" if s == rust else s for s in lines]
+                return subprocess.CompletedProcess(command, 0, "\n".join(out) + "\n", "")
+            if command == ["/mock/c++filt", "-n"]:
+                out = ["work(int)" if s == cpp_internal else s for s in lines]
+                return subprocess.CompletedProcess(command, 0, "\n".join(out) + "\n", "")
+            raise AssertionError(f"unexpected command: {command}")
+
+        with patch("cpu_xray.hotspot._find_demangler", return_value="/mock/rustfilt"), patch(
+            "cpu_xray.hotspot._find_cxx_demangler", return_value="/mock/c++filt"
+        ), patch("cpu_xray.hotspot.subprocess.run", side_effect=fake_run):
+            symbols = analyzer.demangle_symbols([rust, cpp_internal, "_plain"])
+            self.assertEqual(symbols[rust], "kernels::simd_tile_xor")
+            self.assertEqual(symbols[cpp_internal], "work(int)")
+            self.assertEqual(symbols["_plain"], "_plain")
 
 
 if __name__ == "__main__":

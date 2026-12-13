@@ -751,28 +751,58 @@ class FieldTrialFixTests(unittest.TestCase):
         if shutil.which("clang"):  # the extractor preprocesses with clang; without it the error differs
             self.assertTrue(any("bear -- make" in note for note in target["notes"]), target["notes"])
 
-    @unittest.skipUnless(shutil.which("gcc") and shutil.which("clang"), "needs gcc and clang")
     def test_gcc_compile_database_uses_clang_for_ir(self):
         import json
         from cpu_xray.ir_asm_analyzer import compile_source_to_ir_and_asm
+        if not shutil.which("clang"):
+            self.skipTest("needs clang")
+        gnu_gcc = None
+        for cand_name in ("gcc", "gcc-15", "gcc-14", "gcc-13", "gcc-12"):
+            cand = shutil.which(cand_name)
+            if not cand:
+                continue
+            ver = subprocess.run([cand, "--version"], capture_output=True, text=True, timeout=5)
+            if ver.returncode == 0 and "clang" not in ver.stdout.lower():
+                gnu_gcc = cand
+                break
+        if gnu_gcc is None:
+            self.skipTest("needs real GNU gcc (not Apple clang shim) and clang")
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             (root / "inc").mkdir()
             (root / "inc" / "cfg.h").write_text("#define SCALE 3\n")
             src = root / "work.c"
             # GCC's own intrinsic headers do not compile with clang: preprocessing must use clang too.
-            src.write_text('#include "cfg.h"\n#include <emmintrin.h>\nint work(const int *a, int n) {\n'
-                           "  int s = 0;\n  for (int i = 0; i < n; i++) s += a[i] * SCALE;\n"
-                           "  __m128i v = _mm_set1_epi32(s);\n  return _mm_cvtsi128_si32(v);\n}\n")
+            src.write_text(
+                '#include "cfg.h"\n'
+                '#if defined(__x86_64__) || defined(__i386__)\n'
+                '#include <emmintrin.h>\n'
+                '#elif defined(__aarch64__) || defined(__arm64__)\n'
+                '#include <arm_neon.h>\n'
+                '#endif\n'
+                'int work(const int *a, int n) {\n'
+                '  int s = 0;\n'
+                '  for (int i = 0; i < n; i++) s += a[i] * SCALE;\n'
+                '#if defined(__x86_64__) || defined(__i386__)\n'
+                '  __m128i v = _mm_set1_epi32(s);\n'
+                '  return _mm_cvtsi128_si32(v);\n'
+                '#elif defined(__aarch64__) || defined(__arm64__)\n'
+                '  int32x4_t v = vdupq_n_s32(s);\n'
+                '  return vgetq_lane_s32(v, 0);\n'
+                '#else\n'
+                '  return s;\n'
+                '#endif\n'
+                '}\n'
+            )
             (root / "compile_commands.json").write_text(json.dumps([{
                 "directory": str(root), "file": str(src),
-                "arguments": [shutil.which("gcc"), "-O2", "-Iinc", "-c", str(src), "-o", "work.o"]}]))
+                "arguments": [gnu_gcc, "-O2", "-Iinc", "-c", str(src), "-o", "work.o"]}]))
             provenance: dict = {}
             ir, _, _, _ = compile_source_to_ir_and_asm(src, cpu="local", retain_symbol="work", provenance=provenance,
                                                        compile_commands=root / "compile_commands.json")
         self.assertIn("define", ir)
         self.assertIn("clang", Path(provenance["compiler"]).name)
-        self.assertTrue(provenance["compiler_substituted_for"].endswith("gcc"))
+        self.assertIn("gcc", Path(provenance["compiler_substituted_for"]).name)
 
 
 DEVNULL_PROBE = ("import os, sys; open(sys.argv[1], 'w').write("
