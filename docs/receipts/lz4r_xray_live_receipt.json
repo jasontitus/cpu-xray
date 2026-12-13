@@ -524,7 +524,7 @@
     "hc_hotspot": {
       "chunk_meta": {
         "target_function": "compress_hc",
-        "file_path": "/Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/hc.rs",
+        "file_path": "/path/to/experiments/lz4r/crates/lz4r-core/src/hc.rs",
         "lines": "435-615",
         "forbid_unsafe": true,
         "msrv": "1.74",
@@ -597,10 +597,10 @@
             "note: /opt/homebrew/Cellar/rust/1.100.1/lib/rustlib/src/rust/library/core/src/slice/iter/macros.rs:279:24 loop-vectorize (success): vectorized loop (vectorization width: 2, interleaved count: 4)"
           ],
           "missed_vectorize_remarks": [
-            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/hc.rs:185:12 loop-vectorize (analysis): loop not vectorized: Cannot vectorize early exit loop with strided fault-only-first load",
-            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/hc.rs:185:12 loop-vectorize (missed): loop not vectorized",
-            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/hc.rs:296:17 loop-vectorize (analysis): loop not vectorized: unsafe dependent memory operations in loop. Use #pragma clang loop distribute(enable) to allow loop distribution to attempt to isolate the offending operations into a separate loop",
-            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/hc.rs:867:15 loop-vectorize (analysis): loop not vectorized: Cannot vectorize early exit loop with strided fault-only-first load"
+            "note: /path/to/experiments/lz4r/crates/lz4r-core/src/hc.rs:185:12 loop-vectorize (analysis): loop not vectorized: Cannot vectorize early exit loop with strided fault-only-first load",
+            "note: /path/to/experiments/lz4r/crates/lz4r-core/src/hc.rs:185:12 loop-vectorize (missed): loop not vectorized",
+            "note: /path/to/experiments/lz4r/crates/lz4r-core/src/hc.rs:296:17 loop-vectorize (analysis): loop not vectorized: unsafe dependent memory operations in loop. Use #pragma clang loop distribute(enable) to allow loop distribution to attempt to isolate the offending operations into a separate loop",
+            "note: /path/to/experiments/lz4r/crates/lz4r-core/src/hc.rs:867:15 loop-vectorize (analysis): loop not vectorized: Cannot vectorize early exit loop with strided fault-only-first load"
           ],
           "mca": {
             "available": true,
@@ -687,10 +687,10 @@
             "note: /opt/homebrew/Cellar/rust/1.100.1/lib/rustlib/src/rust/library/core/src/slice/iter/macros.rs:279:24 loop-vectorize (success): vectorized loop (vectorization width: 2, interleaved count: 4)"
           ],
           "missed_vectorize_remarks": [
-            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/hc.rs:185:12 loop-vectorize (analysis): loop not vectorized: Cannot vectorize early exit loop with strided fault-only-first load",
-            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/hc.rs:185:12 loop-vectorize (missed): loop not vectorized",
-            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/hc.rs:296:17 loop-vectorize (analysis): loop not vectorized: unsafe dependent memory operations in loop. Use #pragma clang loop distribute(enable) to allow loop distribution to attempt to isolate the offending operations into a separate loop",
-            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/hc.rs:867:15 loop-vectorize (analysis): loop not vectorized: Cannot vectorize early exit loop with strided fault-only-first load"
+            "note: /path/to/experiments/lz4r/crates/lz4r-core/src/hc.rs:185:12 loop-vectorize (analysis): loop not vectorized: Cannot vectorize early exit loop with strided fault-only-first load",
+            "note: /path/to/experiments/lz4r/crates/lz4r-core/src/hc.rs:185:12 loop-vectorize (missed): loop not vectorized",
+            "note: /path/to/experiments/lz4r/crates/lz4r-core/src/hc.rs:296:17 loop-vectorize (analysis): loop not vectorized: unsafe dependent memory operations in loop. Use #pragma clang loop distribute(enable) to allow loop distribution to attempt to isolate the offending operations into a separate loop",
+            "note: /path/to/experiments/lz4r/crates/lz4r-core/src/hc.rs:867:15 loop-vectorize (analysis): loop not vectorized: Cannot vectorize early exit loop with strided fault-only-first load"
           ],
           "mca": {
             "available": true,
@@ -720,7 +720,7 @@
     "decode_hotspot": {
       "chunk_meta": {
         "target_function": "decode_core",
-        "file_path": "/Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/block.rs",
+        "file_path": "/path/to/experiments/lz4r/crates/lz4r-core/src/block.rs",
         "lines": "496-893",
         "forbid_unsafe": true,
         "msrv": "1.74",
@@ -786,16 +786,16 @@
           "asm_csel_cmov_insns": 13,
           "asm_stack_spill_ops": 190,
           "vectorized_remarks": [
-            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/block.rs:111:9 loop-vectorize (success): vectorized loop (vectorization width: 16, interleaved count: 4)",
-            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/block.rs:914:66 loop-vectorize (success): vectorized loop (vectorization width: 16, interleaved count: 4)",
-            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/block.rs:117:15 loop-vectorize (success): vectorized loop (vectorization width: 16, interleaved count: 2)",
-            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/block.rs:117:15 loop-vectorize (success): vectorized loop (vectorization width: 16, interleaved count: 4)"
+            "note: /path/to/experiments/lz4r/crates/lz4r-core/src/block.rs:111:9 loop-vectorize (success): vectorized loop (vectorization width: 16, interleaved count: 4)",
+            "note: /path/to/experiments/lz4r/crates/lz4r-core/src/block.rs:914:66 loop-vectorize (success): vectorized loop (vectorization width: 16, interleaved count: 4)",
+            "note: /path/to/experiments/lz4r/crates/lz4r-core/src/block.rs:117:15 loop-vectorize (success): vectorized loop (vectorization width: 16, interleaved count: 2)",
+            "note: /path/to/experiments/lz4r/crates/lz4r-core/src/block.rs:117:15 loop-vectorize (success): vectorized loop (vectorization width: 16, interleaved count: 4)"
           ],
           "missed_vectorize_remarks": [
-            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/block.rs:253:16 loop-vectorize (missed): the cost-model indicates that vectorization is not beneficial",
-            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/block.rs:253:16 loop-vectorize (missed): the cost-model indicates that interleaving is not beneficial",
-            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/block.rs:309:11 loop-vectorize (missed): loop not vectorized",
-            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/block.rs:250:15 loop-vectorize (analysis): loop not vectorized: value that could not be identified as reduction is used outside the loop"
+            "note: /path/to/experiments/lz4r/crates/lz4r-core/src/block.rs:253:16 loop-vectorize (missed): the cost-model indicates that vectorization is not beneficial",
+            "note: /path/to/experiments/lz4r/crates/lz4r-core/src/block.rs:253:16 loop-vectorize (missed): the cost-model indicates that interleaving is not beneficial",
+            "note: /path/to/experiments/lz4r/crates/lz4r-core/src/block.rs:309:11 loop-vectorize (missed): loop not vectorized",
+            "note: /path/to/experiments/lz4r/crates/lz4r-core/src/block.rs:250:15 loop-vectorize (analysis): loop not vectorized: value that could not be identified as reduction is used outside the loop"
           ],
           "mca": {
             "available": true,
@@ -873,16 +873,16 @@
           "asm_csel_cmov_insns": 13,
           "asm_stack_spill_ops": 190,
           "vectorized_remarks": [
-            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/block.rs:111:9 loop-vectorize (success): vectorized loop (vectorization width: 16, interleaved count: 4)",
-            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/block.rs:914:66 loop-vectorize (success): vectorized loop (vectorization width: 16, interleaved count: 4)",
-            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/block.rs:117:15 loop-vectorize (success): vectorized loop (vectorization width: 16, interleaved count: 2)",
-            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/block.rs:117:15 loop-vectorize (success): vectorized loop (vectorization width: 16, interleaved count: 4)"
+            "note: /path/to/experiments/lz4r/crates/lz4r-core/src/block.rs:111:9 loop-vectorize (success): vectorized loop (vectorization width: 16, interleaved count: 4)",
+            "note: /path/to/experiments/lz4r/crates/lz4r-core/src/block.rs:914:66 loop-vectorize (success): vectorized loop (vectorization width: 16, interleaved count: 4)",
+            "note: /path/to/experiments/lz4r/crates/lz4r-core/src/block.rs:117:15 loop-vectorize (success): vectorized loop (vectorization width: 16, interleaved count: 2)",
+            "note: /path/to/experiments/lz4r/crates/lz4r-core/src/block.rs:117:15 loop-vectorize (success): vectorized loop (vectorization width: 16, interleaved count: 4)"
           ],
           "missed_vectorize_remarks": [
-            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/block.rs:253:16 loop-vectorize (missed): the cost-model indicates that vectorization is not beneficial",
-            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/block.rs:253:16 loop-vectorize (missed): the cost-model indicates that interleaving is not beneficial",
-            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/block.rs:309:11 loop-vectorize (missed): loop not vectorized",
-            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/block.rs:250:15 loop-vectorize (analysis): loop not vectorized: value that could not be identified as reduction is used outside the loop"
+            "note: /path/to/experiments/lz4r/crates/lz4r-core/src/block.rs:253:16 loop-vectorize (missed): the cost-model indicates that vectorization is not beneficial",
+            "note: /path/to/experiments/lz4r/crates/lz4r-core/src/block.rs:253:16 loop-vectorize (missed): the cost-model indicates that interleaving is not beneficial",
+            "note: /path/to/experiments/lz4r/crates/lz4r-core/src/block.rs:309:11 loop-vectorize (missed): loop not vectorized",
+            "note: /path/to/experiments/lz4r/crates/lz4r-core/src/block.rs:250:15 loop-vectorize (analysis): loop not vectorized: value that could not be identified as reduction is used outside the loop"
           ],
           "mca": {
             "available": true,
@@ -910,7 +910,7 @@
     "simd_interleave8": {
       "chunk_meta": {
         "target_function": "interleave8",
-        "file_path": "/Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/simd.rs",
+        "file_path": "/path/to/experiments/lz4r/crates/lz4r-core/src/simd.rs",
         "lines": "6-56",
         "forbid_unsafe": true,
         "msrv": "1.74",
@@ -966,13 +966,13 @@
           "asm_csel_cmov_insns": 1,
           "asm_stack_spill_ops": 12,
           "vectorized_remarks": [
-            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/simd.rs:139:18 loop-vectorize (success): vectorized loop (vectorization width: 8, interleaved count: 1)"
+            "note: /path/to/experiments/lz4r/crates/lz4r-core/src/simd.rs:139:18 loop-vectorize (success): vectorized loop (vectorization width: 8, interleaved count: 1)"
           ],
           "missed_vectorize_remarks": [
-            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/simd.rs:47:18 loop-vectorize (analysis): loop not vectorized: runtime pointer checks needed. Enable vectorization of this loop with '#pragma clang loop vectorize(enable)' when compiling with -Os/-Oz",
-            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/simd.rs:47:18 loop-vectorize (missed): the cost-model indicates that vectorization is not beneficial",
-            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/simd.rs:47:18 loop-vectorize (missed): the cost-model indicates that interleaving is not beneficial",
-            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/simd.rs:177:9 loop-vectorize (analysis): loop not vectorized: cannot prove it is safe to reorder memory operations"
+            "note: /path/to/experiments/lz4r/crates/lz4r-core/src/simd.rs:47:18 loop-vectorize (analysis): loop not vectorized: runtime pointer checks needed. Enable vectorization of this loop with '#pragma clang loop vectorize(enable)' when compiling with -Os/-Oz",
+            "note: /path/to/experiments/lz4r/crates/lz4r-core/src/simd.rs:47:18 loop-vectorize (missed): the cost-model indicates that vectorization is not beneficial",
+            "note: /path/to/experiments/lz4r/crates/lz4r-core/src/simd.rs:47:18 loop-vectorize (missed): the cost-model indicates that interleaving is not beneficial",
+            "note: /path/to/experiments/lz4r/crates/lz4r-core/src/simd.rs:177:9 loop-vectorize (analysis): loop not vectorized: cannot prove it is safe to reorder memory operations"
           ],
           "mca": {
             "available": true,
@@ -1058,13 +1058,13 @@
           "asm_csel_cmov_insns": 1,
           "asm_stack_spill_ops": 12,
           "vectorized_remarks": [
-            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/simd.rs:139:18 loop-vectorize (success): vectorized loop (vectorization width: 8, interleaved count: 1)"
+            "note: /path/to/experiments/lz4r/crates/lz4r-core/src/simd.rs:139:18 loop-vectorize (success): vectorized loop (vectorization width: 8, interleaved count: 1)"
           ],
           "missed_vectorize_remarks": [
-            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/simd.rs:47:18 loop-vectorize (analysis): loop not vectorized: runtime pointer checks needed. Enable vectorization of this loop with '#pragma clang loop vectorize(enable)' when compiling with -Os/-Oz",
-            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/simd.rs:47:18 loop-vectorize (missed): the cost-model indicates that vectorization is not beneficial",
-            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/simd.rs:47:18 loop-vectorize (missed): the cost-model indicates that interleaving is not beneficial",
-            "note: /Users/jasontitus/experiments/lz4r/crates/lz4r-core/src/simd.rs:177:9 loop-vectorize (analysis): loop not vectorized: cannot prove it is safe to reorder memory operations"
+            "note: /path/to/experiments/lz4r/crates/lz4r-core/src/simd.rs:47:18 loop-vectorize (analysis): loop not vectorized: runtime pointer checks needed. Enable vectorization of this loop with '#pragma clang loop vectorize(enable)' when compiling with -Os/-Oz",
+            "note: /path/to/experiments/lz4r/crates/lz4r-core/src/simd.rs:47:18 loop-vectorize (missed): the cost-model indicates that vectorization is not beneficial",
+            "note: /path/to/experiments/lz4r/crates/lz4r-core/src/simd.rs:47:18 loop-vectorize (missed): the cost-model indicates that interleaving is not beneficial",
+            "note: /path/to/experiments/lz4r/crates/lz4r-core/src/simd.rs:177:9 loop-vectorize (analysis): loop not vectorized: cannot prove it is safe to reorder memory operations"
           ],
           "mca": {
             "available": true,

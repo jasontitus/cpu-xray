@@ -769,7 +769,7 @@ M5 Max uses `apple-m5` compiler identity and 18 performance-class cores
 
 | Profile ID | Aliases | ISA | Width / SIMD | Cache Hierarchy (`L1D` / `L2` / `L3 or SLC`) | MSHRs |
 |---|---|---|---|---|---:|
-| `m1` | `m1_mini`, `192.168.70.62` | `aarch64` | 8-wide, `4x 128b` NEON | `128 KiB` / `12 MiB` / `8 MiB` SLC | 28 |
+| `m1` | `m1_mini`, `m1-mini.local` | `aarch64` | 8-wide, `4x 128b` NEON | `128 KiB` / `12 MiB` / `8 MiB` SLC | 28 |
 | `m1_ultra` | `macstudio-2` | `aarch64` | 8-wide, `4x 128b` NEON | `128 KiB` / `12 MiB` / `96 MiB` SLC | 28 |
 | `m2_max` | `m2`, `jason-m2` | `aarch64` | 8-wide, `4x 128b` NEON+BF16+I8MM | `128 KiB` / `16 MiB` / `48 MiB` SLC | 32 |
 | `m4_pro` | `m4`, `opentestimony-mini` | `aarch64` | 10-wide, `4x 128b` NEON+SME2 | `128 KiB` / `16 MiB` / `24 MiB` SLC | 36 |
