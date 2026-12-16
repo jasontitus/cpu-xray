@@ -278,7 +278,7 @@ def compile_source_to_ir_and_asm(
     substituted_from = None
     if not is_rust and "clang" not in version.stdout.lower():
         # LLVM IR needs clang: a GCC build (from compile_commands.json) keeps its flags, swaps the driver.
-        clang = _find_llvm_tool("clang++" if c_context.language == "cpp" else "clang")
+        clang = _find_llvm_tool("clang++" if c_context.language in ("cpp", "objcpp") else "clang")
         if not clang:
             raise RuntimeError(f"{Path(tool).name} cannot emit LLVM IR and clang is unavailable")
         substituted_from, tool = tool, str(Path(clang).absolute())
@@ -410,9 +410,15 @@ def compile_source_to_ir_and_asm(
                 # never the first raw #if branch or a relocated source include tree.
                 inst_c = _instrument_c_target_for_retention(pp_text, retain_symbol)
                 if inst_c != pp_text:
-                    compile_input = Path(tmpd) / ("retained.ii" if c_context.language == "cpp" else "retained.i")
+                    pp_map = {
+                        "cpp": ("retained.ii", "c++-cpp-output"),
+                        "objcpp": ("retained.mii", "objective-c++-cpp-output"),
+                        "objc": ("retained.mi", "objective-c-cpp-output"),
+                    }
+                    pp_name, pp_lang = pp_map.get(c_context.language, ("retained.i", "cpp-output"))
+                    compile_input = Path(tmpd) / pp_name
                     compile_input.write_text(inst_c)
-                    input_flags = ["-x", "c++-cpp-output" if c_context.language == "cpp" else "cpp-output"]
+                    input_flags = ["-x", pp_lang]
             ll_out, s_out = Path(tmpd) / "out.ll", Path(tmpd) / "out.s"
             p_ir = subprocess.run(
                 [tool, *flags, *input_flags, "-S", "-emit-llvm", str(compile_input), "-o", str(ll_out)],
@@ -1329,6 +1335,56 @@ def analyze_source_function(
             if artifact_isa != prof.isa:
                 raise RuntimeError(f"Artifact ISA {artifact_isa} does not match requested {prof.isa}")
             ir_info, remarks, backend = {}, [], f"artifact_{artifact_isa}"
+        elif src.suffix in (".s", ".S"):
+            if span is not None:
+                raise RuntimeError("Source-span selection requires compiler IR debug metadata")
+            if compile_commands is not None or translation_unit is not None:
+                raise ValueError("compile_commands and translation_unit are unsupported for standalone assembly files")
+            if not prof.llvm_mtriple or not prof.llvm_mcpu or prof.isa not in {"aarch64", "x86_64"}:
+                raise ValueError(f"Missing or unsupported requested CPU target: {prof.cpu_id}")
+            from .c_context import _clean_flags, _requested_target_flags, _retarget_flags
+
+            clang = _find_llvm_tool("clang")
+            if not clang:
+                raise RuntimeError("Assembler unavailable: clang not found")
+            defs = dict(extra_defines or {})
+            raw_extra = [*(f"-D{k}={v}" for k, v in defs.items()), *(extra_cflags or [])]
+            cleaned = _clean_flags(raw_extra, src, Path.cwd())
+            # Reject explicit -x overrides that hijack assembly compilation into C/C++/IR.
+            it_chk = iter(cleaned)
+            for flg in it_chk:
+                lang_ov = next(it_chk, "") if flg == "-x" else (flg[2:] if flg.startswith("-x") else None)
+                if lang_ov is not None and lang_ov not in ("assembler", "assembler-with-cpp", "none"):
+                    raise ValueError(f"Unsupported language override for standalone assembly: {lang_ov}")
+            sanitized, removed_flags = _retarget_flags(cleaned)
+            target_flags, effective_triple = _requested_target_flags(clang, prof)
+            asm_flags = ["-I", str(src.parent), *sanitized, *target_flags]
+            provenance = {
+                "kind": "synthetic_standalone_asm",
+                "production_equivalent": False,
+                "compiler": clang,
+                "flags": asm_flags,
+                "removed_flags": removed_flags,
+                "source": str(src),
+                "requested_cpu": prof.cpu_id,
+                "effective_triple": effective_triple,
+                "effective_mcpu": [prof.llvm_mcpu],
+                "limitations": "Standalone assembled object disassembly; no LLVM IR CFG metrics.",
+            }
+            with tempfile.TemporaryDirectory() as tmpd:
+                obj_out = Path(tmpd) / "assembled.o"
+                proc = subprocess.run(
+                    [clang, *asm_flags, "-c", str(src), "-o", str(obj_out)],
+                    capture_output=True, text=True, timeout=30,
+                )
+                if proc.returncode or _unsupported_cpu_diagnostic(proc.stderr):
+                    raise RuntimeError(f"clang assembly failed for {prof.cpu_id}: {proc.stderr[-600:]}")
+                matched_asm_sym, asm_lines, artifact_isa = disassemble_binary_symbol(obj_out, target_fn)
+            if not matched_asm_sym or not asm_lines:
+                raise RuntimeError("Requested function identity absent or ambiguous in assembled object")
+            if artifact_isa != prof.isa:
+                raise RuntimeError(f"Assembled object ISA {artifact_isa} does not match requested {prof.isa}")
+            ir_info, remarks, backend = {}, [], f"clang_asm_{prof.isa}"
         else:
             ir_txt, asm_txt, remarks, backend = compile_source_to_ir_and_asm(
                 src, cpu=prof, extra_defines=extra_defines, retain_symbol=target_fn, provenance=provenance,

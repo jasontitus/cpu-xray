@@ -14,9 +14,11 @@ import shutil
 from .source_edit import source_digest
 
 
-_SOURCE_SUFFIXES = {".toml", ".rs", ".c", ".h", ".cpp", ".hpp", ".cc", ".cxx",
-                    ".hxx", ".inc", ".lock", ".py", ".sh", ".cmake", ".mk"}
-_SOURCE_NAMES = {"Makefile", "makefile", "CMakeLists.txt", "config"}
+_SOURCE_SUFFIXES = {".toml", ".rs", ".c", ".h", ".hh", ".cpp", ".hpp", ".cc", ".cxx",
+                    ".hxx", ".inc", ".m", ".mm", ".s", ".S", ".go", ".mod", ".sum",
+                    ".zig", ".zon", ".metal", ".lock", ".py", ".sh", ".cmake", ".mk"}
+_SOURCE_NAMES = {"Makefile", "makefile", "CMakeLists.txt", "config",
+                 "go.mod", "go.sum", "go.work", "build.zig", "build.zig.zon"}
 _BUILD_SUFFIXES = {".o", ".obj", ".pch", ".gch", ".a", ".lib", ".so", ".dylib",
                    ".dll", ".rlib", ".rmeta", ".bc", ".d"}
 
@@ -113,7 +115,7 @@ class ProjectCopy:
                 continue
             copied = self.path(source)
             self.snapshot[str(source)] = source_digest(copied)
-            if source.suffix not in (".toml", ".rs", ".c", ".h", ".cpp", ".hpp", ".cc", ".cxx", ".hxx", ".inc") and source.name != "config":
+            if source.suffix not in (".toml", ".rs", ".c", ".h", ".hh", ".cpp", ".hpp", ".cc", ".cxx", ".hxx", ".inc", ".m", ".mm") and source.name != "config":
                 continue
             text = copied.read_bytes().decode("utf-8")
             relocated = self.rewrite_source(source, text)
@@ -135,7 +137,7 @@ class ProjectCopy:
                 references.append((*match.span(group), match.group(group)))
         else:
             references = [(m.start(1), m.end(1), m.group(1)) for m in
-                          re.finditer(r'(?m)^\s*#\s*include\s*"([^"\n]+)"', text)]
+                          re.finditer(r'(?m)^\s*#\s*(?:include|import)\s*"([^"\n]+)"', text)]
         edits = []
         for start, end, reference in references:
             dependency = source.parent / reference
@@ -181,15 +183,31 @@ class ProjectCopy:
         result["PWD"] = str(self.cwd)
         return result
 
+    def _resolve_in_roots(self, path: Path) -> Path | None:
+        """Match absolute paths after symlink & `..` resolution without hijacking external host binaries."""
+        if not path.is_absolute():
+            return None
+        resolved = path.resolve()
+        dir_roots = [r for r in (*self.roots, *self.output_roots) if not r.is_file()]
+        if any(resolved == root or root in resolved.parents for root in dir_roots):
+            return resolved
+        norm_lexical = Path(os.path.normpath(str(path)))
+        norm_parent = (path.parent.resolve() / path.name) if path.name and path.name not in (".", "..") else norm_lexical
+        file_roots = [r for r in self.roots if r.is_file()]
+        for root in file_roots:
+            if resolved == root and (norm_lexical == root or norm_parent == root):
+                return resolved
+        return None
+
     def command(self, argv: list[str]) -> list[str]:
         """Relocate absolute project paths, including --option=/absolute/path."""
         result = []
         for token in argv:
             prefix, separator, value = token.partition("=")
             candidate = value if separator else token
-            path = Path(candidate)
-            if path.is_absolute() and any(path == root or root in path.parents for root in (*self.roots, *self.output_roots)):
-                candidate = str(self.path(path))
+            matched = self._resolve_in_roots(Path(candidate))
+            if matched is not None:
+                candidate = str(self.path(matched))
                 token = prefix + separator + candidate if separator else candidate
             result.append(token)
         if result and not Path(result[0]).is_absolute() and (self.original / result[0]).is_file():

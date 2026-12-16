@@ -408,7 +408,7 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     forbid_unsafe = False
     target_file = src
     sampled_profile = getattr(args, "sampled_profile", None)
-    if sampled_profile is None:
+    if sampled_profile is None and not (src.is_file() and src.suffix in (".s", ".S")):
         chunk_root = src.parent if src.is_file() and src.suffix == ".rs" else src
         chunk = extract_optimization_chunk(chunk_root, args.function, cpu=args.cpu, **_c_build_options(args))
         target_file = Path(chunk.preprocessing_provenance.get("entry", chunk.file_path))

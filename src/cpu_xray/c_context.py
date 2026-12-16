@@ -14,8 +14,8 @@ from typing import Any
 
 from .cpu_profiles import CPUProfile, resolve_cpu_profile
 
-C_SUFFIXES = {".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".hh"}
-TU_SUFFIXES = {".c", ".cc", ".cpp", ".cxx"}
+C_SUFFIXES = {".c", ".cc", ".cpp", ".cxx", ".m", ".mm", ".h", ".hpp", ".hh", ".hxx"}
+TU_SUFFIXES = {".c", ".cc", ".cpp", ".cxx", ".m", ".mm"}
 
 # Target selectors are replaced, not appended: forwarded cc1 options can take
 # precedence over driver options even when the requested driver flags come last.
@@ -91,9 +91,17 @@ class CContext:
             return "c"
         if explicit in ("c++", "c++-header", "c++-cpp-output"):
             return "cpp"
+        if explicit in ("objective-c", "objective-c-header", "objective-c-cpp-output"):
+            return "objc"
+        if explicit in ("objective-c++", "objective-c++-header", "objective-c++-cpp-output"):
+            return "objcpp"
         if explicit not in (None, "none"):
             raise CPreprocessingError(f"Unsupported extraction language: {explicit}")
-        return "cpp" if driver_cpp or self.entry.suffix in (".cc", ".cpp", ".cxx", ".hpp", ".ii") else "c"
+        if self.entry.suffix in (".mm", ".mii"):
+            return "objcpp"
+        if self.entry.suffix in (".m", ".mi"):
+            return "objc"
+        return "cpp" if driver_cpp or self.entry.suffix in (".cc", ".cpp", ".cxx", ".hpp", ".hxx", ".hh", ".ii") else "c"
 
     def provenance(self) -> dict[str, Any]:
         return {
@@ -309,7 +317,7 @@ def resolve_c_context(source: str | Path, *, cpu=None, compile_commands=None,
             else:
                 raise ValueError("C/C++ header extraction requires an explicit translation_unit")
         cwd = Path.cwd()
-        cpp = entry.suffix in {".cc", ".cpp", ".cxx"}
+        cpp = entry.suffix in {".cc", ".cpp", ".cxx", ".mm"}
         compiler = _find_llvm_tool("clang++" if cpp else "clang")
         if not compiler:
             raise ValueError("C/C++ compiler unavailable")
@@ -330,7 +338,7 @@ def resolve_c_context(source: str | Path, *, cpu=None, compile_commands=None,
                            "triple": effective_triple, "mcpu": prof.llvm_mcpu, "isa": prof.isa,
                            "flags": target_flags, "removed_flags": removed_flags,
                        })
-    if context.language == "cpp" and kind == "synthetic_standalone" and not any(arg == "-std" or arg.startswith("-std=") for arg in flags):
+    if context.language in ("cpp", "objcpp") and kind == "synthetic_standalone" and not any(arg == "-std" or arg.startswith("-std=") for arg in flags):
         flags.append("-std=c++17")
     return context
 
