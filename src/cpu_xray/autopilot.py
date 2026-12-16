@@ -851,7 +851,17 @@ def _infer_build_cmd(repo: Path, exe_path: Path) -> tuple[str | None, str]:
         return cmd, "auto_detected"
 
     if (repo / "build.zig").is_file():
-        return "zig build -Doptimize=ReleaseFast", "auto_detected"
+        pinned_zig = repo / ".zig-toolchain" / "zig"
+        zig_bin = "./.zig-toolchain/zig" if (pinned_zig.is_file() and os.access(pinned_zig, os.X_OK)) else "zig"
+        strip_flag = ""
+        try:
+            bzig = (repo / "build.zig").read_text(encoding="utf-8", errors="ignore")
+            bzig_nc = re.sub(r"//[^\n]*", "", bzig)
+            if re.search(r'\.\s*option\s*\(\s*bool\s*,\s*"strip"\s*,', bzig_nc):
+                strip_flag = " -Dstrip=false"
+        except OSError:
+            pass
+        return f"{zig_bin} build -Doptimize=ReleaseFast{strip_flag}", "auto_detected"
 
     # Walk upward from exe_path.parent up to repo looking for CMakeCache.txt.
     for cur in (exe_path.parent, *exe_path.parent.parents):
