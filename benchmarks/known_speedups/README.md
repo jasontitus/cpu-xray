@@ -33,7 +33,7 @@ repeated calls itself, which would erase the bottleneck before cpu-xray sees it.
 ## Adding a case
 
 Create a directory with `slow.c`, `fast.c` (same output, byte for byte) and
-`case.json` (`function`, optional `args`, `lesson`). Mark the function
+`case.json` (`function`, `expected_regime`, lowercase `advice_keyword`, `lesson` and optional `args`). Mark the function
 `__attribute__((noinline))` so it keeps its name, and keep one run of
 `slow.c` under about one second so the Valgrind fallback stays affordable.
 A false accept rate is only meaningful over many A/A runs: use `--aa-runs 20`

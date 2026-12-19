@@ -584,6 +584,13 @@ distributions. Exact-returned-capacity probes run only when the baseline support
 that contract; unavailable probes are reported separately from full-capacity
 functional parity. Canary testing is not a general memory-safety proof.
 
+Before timing, standalone C and Rust kernels and single-call C/C++ comparisons
+also check reproducible seeded inputs with varying alignment. The largest
+seeded input is 131071 bytes, or 511 for transforms with explicit output capacity.
+C and C++ comparisons require Clang with AddressSanitizer and UndefinedBehaviorSanitizer
+for separate verification builds. Timings use the original optimized binaries.
+Sealed builds retain their exact flags and skip sanitizer recompilation.
+
 Project autotuning evaluates temporary workspace copies rather than writing
 candidates into the original source tree. Freeze the baseline executable outside
 the candidate build tree. `--apply-winner` requires verified acceptance and checks

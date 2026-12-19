@@ -77,6 +77,17 @@ class HarnessReviewTests(unittest.TestCase):
             )
 
     @unittest.skipUnless(shutil.which("clang"), "clang required")
+    def test_api_rejects_overread_and_large_input_mismatch(self):
+        for bug, category in (("if (n == 3) { volatile uint8_t v = inp[n]; }", "CANDIDATE_SANITIZER_FAILED"),
+                              ("if (n > 100000) out[0] ^= 1;", "VALUE_MISMATCH")):
+            with self.subTest(bug=bug):
+                bad = C_API_COPY.replace("return (long long)n;", bug + " return (long long)n;")
+                result = self.api(candidate=bad)
+                self.assertFalse(result.parity_passed)
+                self.assertEqual(result.bug_category, category, result.error)
+                self.assertIsNone(result.abba_result)
+
+    @unittest.skipUnless(shutil.which("clang"), "clang required")
     def test_api_exact_capacity_catches_sentinel_write(self):
         bad = C_API_COPY.replace("return (long long)n;", "out[n] = 17; return (long long)n;")
         result = self.api(candidate=bad)
@@ -225,7 +236,9 @@ pub fn kernel(inp: &[u8], out: &mut [u8]) -> usize {
 
         def capture(*args, **kwargs):
             result = real_probe(*args, **kwargs)
-            if args[1] in (["verify"], ["verify_bench"]):
+            # Compare the optimized binaries. C additionally checks a separate
+            # instrumented build against those same records.
+            if args[0].name == "harness" and args[1] in (["verify"], ["stress"], ["verify_bench"]):
                 observed.append(result[0])
             return result
 
@@ -236,6 +249,7 @@ pub fn kernel(inp: &[u8], out: &mut [u8]) -> usize {
                 result = self.diff(source, source, extension, run_abba_on_pass=True)
                 self.assertTrue(result.parity_passed, result.diagnostic_summary)
                 reports.append(list(observed))
+        self.assertEqual(len(reports[0]), 6)
         self.assertEqual(reports[0], reports[1])
         self.assertEqual([(r["case"], r["in"]) for r in reports[0][0]], REGIMES)
         mixed = bytes.fromhex(reports[0][0][-1]["data"])

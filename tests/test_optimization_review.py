@@ -149,6 +149,8 @@ class EditTests(unittest.TestCase):
             code = "uint64_t f(const uint8_t *p, size_t n) { return n; }"
             base.write_text(code)
             for change, reason in [("volatile uint8_t v = p[n+63]; return n;", "CANDIDATE_SANITIZER_FAILED"),
+                                   ("if (n == 65536) { volatile uint8_t v = p[n+63]; } return n;",
+                                    "CANDIDATE_SANITIZER_FAILED"),
                                    ("return n + (n > 100000);", "VALUE_MISMATCH")]:
                 cand.write_text(code.replace("return n;", change))
                 with patch.object(diff_tester, "run_abba_comparison") as timing:

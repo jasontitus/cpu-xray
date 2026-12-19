@@ -1,5 +1,7 @@
 # CPU X-Ray — Review: how good is it at optimizing code, and how to make it better
 
+[Implementation follow-up and reproduction steps](OPTIMIZATION_EFFECTIVENESS_FOLLOWUP.md)
+
 **Date:** 2026-12-18
 **Reviewed tree:** `c2352de`
 **Host:** Apple M1 Ultra, macOS (Darwin arm64), Homebrew LLVM at `/opt/homebrew/opt/llvm/bin` (not on `PATH`), no Valgrind. The machine was shared with other work during the review, which matters for the timing results below.

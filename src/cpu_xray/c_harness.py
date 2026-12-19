@@ -25,7 +25,7 @@ from .hotspot import HotspotReport, discover_hotspots_live
 from .profiler import ABBAResult, _exec_runner, run_abba_comparison
 from .diff_tester import (
     _capacity_provenance, _c_case_declarations, _edge_corpora,
-    _exact_capacity_checks, _probe,
+    _exact_capacity_checks, _probe, _stress_lengths, _c_stress_mode, _SANITIZER_FLAGS,
 )
 
 
@@ -71,6 +71,9 @@ def _render_c_api_driver(
         for h in headers
     )
     capacity_expr = str(output_capacity) if output_capacity is not None else "IN_LEN * 2 + 4096"
+    stress_cap = str(output_capacity) if output_capacity is not None else "n * 2 + 4096"
+    stress = _c_stress_mode("byte_transform", output_capacity,
+                            f"run_single_case(name, inp, n, stdout, {stress_cap}, (uint8_t)seed)")
     verify_block = ""
     if verify_call_expr:
         verify_block = f"""
@@ -200,6 +203,7 @@ int main(int argc, char **argv) {{
     const char *corpus_path = (argc >= 3) ? argv[2] : "";
     double param = (argc >= 4) ? atof(argv[3]) : 1.0;
 
+{stress}
     if (strcmp(mode, "verify") == 0) {{
         for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {{
             if (argc > 4 && strcmp(argv[4], cases[i].name)) continue;
@@ -307,6 +311,7 @@ def _compile_driver(
     sealed_manifest: dict[str, Any] | None = None,
     sealed_replacements: dict[str, Path] | None = None,
     driver_defines: list[str] | None = None,
+    sanitize: bool = False,
     timeout: float = 45.0,
 ) -> tuple[bool, str]:
     """Compile one generated driver plus implementation sources into a binary.
@@ -330,6 +335,8 @@ def _compile_driver(
 
     compile_timeout = max(1.0, float(timeout))
     if sealed_manifest is not None:
+        if sanitize:
+            raise ValueError("Cannot change the flags of a sealed compilation")
         if sealed_manifest.get("mode") != "objects":
             raise ValueError("driver-linked c-harness/sequence requires an objects-mode sealed compilation (mode='objects')")
         if extra_cflags:
@@ -459,6 +466,10 @@ def _compile_driver(
         *(driver_defines or []),
         *inc_flags,
     ]
+    if sanitize:
+        lib_flags.extend(_SANITIZER_FLAGS)
+        driver_flags.extend(_SANITIZER_FLAGS)
+        link_flags = [*(link_flags or []), "-fsanitize=address,undefined"]
     env = _sanitized_env(environment) if environment is not None else None
 
     # Compile via `.o` object files in `out_bin.parent` so macOS `atos -i` / `sample` retain full DWARF inline info!
@@ -499,6 +510,7 @@ def _compile_harness_binary(
     *,
     sealed_manifest: dict[str, Any] | None = None,
     sealed_replacements: dict[str, Path] | None = None,
+    sanitize: bool = False,
     timeout: float = 45.0,
 ) -> tuple[bool, str]:
     return _compile_driver(
@@ -508,7 +520,7 @@ def _compile_harness_binary(
         ),
         out_bin.name, sources, include_dirs, out_bin, extra_cflags=extra_cflags,
         sealed_manifest=sealed_manifest, sealed_replacements=sealed_replacements,
-        timeout=timeout,
+        timeout=timeout, sanitize=sanitize,
     )
 
 def run_c_api_harness(
@@ -755,6 +767,41 @@ def run_c_api_harness(
             return failure("CANDIDATE_BENCHMARK_" + (category or "EXEC_FAILED"), error or "Missing benchmark verification")
         if not verify_call_expr and bench_base != bench_cand:
             return failure("VALUE_MISMATCH", "Outputs differ on the benchmark corpus.")
+
+        expected_stress = [f"seeded_{n}" for n in _stress_lengths("byte_transform", output_capacity)]
+        reference = None
+        capacity_prov["sanitizers"] = [] if sealed_manifest else ["address", "undefined"]
+        for role, binary, inputs, edges, bench in (
+            ("BASELINE", base_bin, src_list, d_base, bench_base),
+            ("CANDIDATE", cand_bin, cand_list, d_cand, bench_cand),
+        ):
+            stress, category, error = _probe(binary, ["stress"], timeout_seconds, env=run_env)
+            if category or [row["case"] for row in stress] != expected_stress:
+                return failure(role + "_" + (category or "EXEC_FAILED"), error or "Incomplete seeded cases")
+            if reference is None:
+                reference = stress
+            elif not verify_call_expr and stress != reference:
+                case = next(r["case"] for r, actual in zip(reference, stress) if r != actual)
+                return failure("VALUE_MISMATCH", f"Outputs differ on {case}")
+            # Sealed comparisons must retain their exact compiler and flags.
+            if sealed_manifest is not None:
+                continue
+            instrumented = td / (binary.name + "_sanitized")
+            try:
+                built, detail = _compile_harness_binary(
+                    inputs, inc_list, hdrs, call_expr, verify_call_expr, instrumented,
+                    extra_cflags, output_capacity, sanitize=True, timeout=timeout_seconds,
+                )
+            except (OSError, UnicodeError, subprocess.TimeoutExpired) as exc:
+                return failure(role + "_SANITIZER_BUILD_FAILED", str(exc))
+            if not built:
+                return failure(role + "_SANITIZER_BUILD_FAILED", detail)
+            for mode, wanted in (("verify", edges), ("stress", stress), ("verify_bench", bench)):
+                checked, category, error = _probe(instrumented, [mode, corpus_str], timeout_seconds)
+                if category or (not verify_call_expr and checked != wanted) or (
+                        [r["case"] for r in checked] != [r["case"] for r in wanted]):
+                    return failure(role + "_SANITIZER_FAILED", error or f"Instrumented {mode} output differs")
+        capacity_prov["seeded_inputs"] = expected_stress
 
         # Calibrate iteration count so each ABBA child takes ~120–250 ms (far above process-spawn overhead)
         corpus_bytes = next((int(r["in"]) for r in d_base if r.get("case") == "corpus"), 262144)

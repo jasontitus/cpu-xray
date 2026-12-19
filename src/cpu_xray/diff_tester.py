@@ -81,6 +81,35 @@ def _stress_lengths(abi: str, capacity: int | None) -> tuple[int, ...]:
     return sizes if capacity is not None and abi == "byte_transform" else sizes + (4097, 131071)
 
 
+_SANITIZER_FLAGS = ("-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-fno-omit-frame-pointer")
+
+
+def _c_stress_mode(abi: str, output_capacity: int | None, probe_call: str) -> str:
+    """Exercise varied alignment with the input ending at the allocation boundary."""
+    return f"""
+    if (!strcmp(mode, "stress")) {{
+        const size_t lengths[] = {{{','.join(map(str, _stress_lengths(abi, output_capacity)))}}};
+        uint32_t seed = 0xbadc0de;
+        for (size_t i = 0; i < sizeof(lengths) / sizeof(*lengths); ++i) {{
+            size_t n = lengths[i], offset = i % 4;
+            uint8_t *raw = (uint8_t *)malloc(n + offset);
+            if (!raw) return 8;
+            uint8_t *inp = raw + offset;
+            for (size_t j = 0; j < n; ++j) {{
+                seed = seed * 1664525u + 1013904223u;
+                inp[j] = (uint8_t)(seed >> 24);
+            }}
+            char name[32];
+            snprintf(name, sizeof(name), "seeded_%zu", n);
+            int rc = {probe_call};
+            free(raw);
+            if (rc) return rc;
+        }}
+        return 0;
+    }}
+"""
+
+
 def _synthesize_c_diff_driver(function_name: str, abi: str, output_capacity: int | None = None) -> str:
     cap = str(output_capacity) if output_capacity is not None else "n * 2 + 4096"
     if abi == "byte_reduce":
@@ -118,26 +147,7 @@ static int probe(const char *name, const uint8_t *inp, size_t n, size_t cap, uin
 }}
 int main(int argc, char **argv) {{
     const char *mode = argc > 1 ? argv[1] : "verify";
-    if (!strcmp(mode, "stress")) {{
-        const size_t lengths[] = {{{','.join(map(str, _stress_lengths(abi, output_capacity)))}}};
-        uint32_t seed = 0xbadc0de;
-        for (size_t i = 0; i < sizeof(lengths) / sizeof(*lengths); ++i) {{
-            size_t n = lengths[i], offset = i % 4;
-            uint8_t *raw = (uint8_t *)malloc(n + offset);
-            if (!raw) return 8;
-            uint8_t *inp = raw + offset;
-            for (size_t j = 0; j < n; ++j) {{
-                seed = seed * 1664525u + 1013904223u;
-                inp[j] = (uint8_t)(seed >> 24);
-            }}
-            char name[32];
-            snprintf(name, sizeof(name), "seeded_%zu", n);
-            int rc = probe(name, inp, n, {cap}, (uint8_t)seed);
-            free(raw);
-            if (rc) return rc;
-        }}
-        return 0;
-    }}
+{_c_stress_mode(abi, output_capacity, f"probe(name, inp, n, {cap}, (uint8_t)seed)")}
     if (!strcmp(mode, "bench") || !strcmp(mode, "verify_bench")) {{
         size_t n = 65536;
         uint8_t *inp = (uint8_t *)malloc(n);
@@ -431,8 +441,7 @@ def run_differential_micro_fuzz(
             if not is_rust:
                 instrumented = binary.with_name("sanitized")
                 process, category, error = _run_process([
-                    shutil.which("clang") or "clang", "-O1", "-fsanitize=address,undefined",
-                    "-fno-sanitize-recover=all", "-fno-omit-frame-pointer",
+                    shutil.which("clang") or "clang", "-O1", *_SANITIZER_FLAGS,
                     str(binary.with_name("main.c")), "-o", str(instrumented)], 30)
                 if category or process.returncode:
                     return failure(role + "_SANITIZER_BUILD_FAILED", error or process.stderr[:600])
@@ -450,6 +459,12 @@ def run_differential_micro_fuzz(
                 expected_bench = ["benchmark"] + ([f"benchmark_offset_{off}" for off in range(1, 4)] if abi == "byte_reduce" else [])
                 if category or [row["case"] for row in records] != expected_bench:
                     return failure(role + "_BENCHMARK_" + (category or "EXEC_FAILED"), error or "Missing benchmark verification")
+                if not is_rust:
+                    # The periodic timing corpus and its offsets exercise paths
+                    # that the seeded and edge inputs may never reach.
+                    checked, category, error = _probe(binary.with_name("sanitized"), ["verify_bench"], timeout_seconds)
+                    if category or checked != records:
+                        return failure(role + "_SANITIZER_FAILED", error or "Instrumented benchmark output differs")
                 bench_rows.append(records)
             if bench_rows[0] != bench_rows[1]:
                 return failure("VALUE_MISMATCH", "Outputs differ on the shared benchmark corpus.")
