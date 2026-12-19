@@ -40,7 +40,7 @@ from cpu_xray.autotuner import (
 )
 from cpu_xray.hotspot import extract_optimization_chunk
 from cpu_xray.cpu_profiles import resolve_cpu_profile
-from cpu_xray.profiler import accepts_optimization
+from cpu_xray.profiler import accepts_autotune_winner
 from cpu_xray.source_edit import apply_source_replacement
 
 
@@ -62,10 +62,7 @@ def _resolve_api_credentials(api_base: str, api_key_env: str) -> tuple[str, str]
             if host == urllib.parse.urlsplit(url).hostname:
                 return api_base, os.environ.get(name) or os.environ.get("API_KEY", "local")
         return api_base, os.environ.get("API_KEY", "local")
-    for name, url in providers:
-        if os.environ.get(name):
-            return url, os.environ[name]
-    return "http://127.0.0.1:8080/v1", os.environ.get("API_KEY", "local")
+    raise ValueError("Select the source recipient explicitly with --api-base or --api-key-env")
 
 
 class ChatCompletionError(RuntimeError):
@@ -152,7 +149,7 @@ def _main() -> int:
     ap.add_argument("source", help="Source file or crate directory")
     ap.add_argument("--function", required=True, help="Target function name or `file.rs:line`")
     ap.add_argument("--model", default="deepseek-ai/DeepSeek-V4.1-Flash-1017", help="Model ID")
-    ap.add_argument("--api-base", default="", help="OpenAI-compatible base URL (auto-detected from env if omitted)")
+    ap.add_argument("--api-base", default="", help="OpenAI-compatible base URL (set this or --api-key-env explicitly)")
     ap.add_argument("--api-key-env", default="", help="Env var holding API key")
     ap.add_argument("--cpus", default="m2_max,intel_kabylake", help="Target CPU profiles")
     ap.add_argument("--family", default="", help="Algorithmic family hint")
@@ -167,7 +164,7 @@ def _main() -> int:
     ap.add_argument("--base-bench", default="", help="Direct baseline binary performing equal fixed work; no shell-wrapper children")
     ap.add_argument("--cand-bench", default="", help="Direct candidate binary performing the same fixed work")
     ap.add_argument("--fixed-work", action="store_true", help="Confirm both benchmarks perform equal fixed work")
-    ap.add_argument("--rounds", type=int, default=3, help="ABBA rounds (default 3, one more than CLI for additional samples at greater cost)")
+    ap.add_argument("--rounds", type=int, default=6, help="Controlled ABBA rounds (default 6, minimum 5)")
     ap.add_argument("--apply-winner", action="store_true")
     ap.add_argument("--out-json", default="", help="Optional path to save full 2-turn JSON receipt")
     args = ap.parse_args()
@@ -182,6 +179,12 @@ def _main() -> int:
         raise ValueError("--output-capacity must be nonnegative")
     if args.turns < 1 or args.rounds < 1:
         raise ValueError("--turns and --rounds must be positive")
+    if args.rounds < 5:
+        raise ValueError("Headless optimization needs at least 5 controlled rounds")
+    if not args.baseline_file and not all((args.project_root, args.test_cmd, args.build_cmd,
+                                           args.base_bench, args.cand_bench, args.fixed_work)):
+        raise ValueError("Provide --baseline-file or configure --project-root, --build-cmd, --test-cmd, "
+                         "--base-bench, --cand-bench and --fixed-work before requesting a model response")
     base_url, api_key = _resolve_api_credentials(args.api_base, args.api_key_env)
 
     turn1_prompt = build_llm_optimization_prompt(
@@ -195,7 +198,7 @@ def _main() -> int:
     messages: list[dict[str, str]] = [
         {
             "role": "system",
-            "content": "You are an expert systems performance engineer specializing in SIMD, cache hierarchy, branchless SWAR, and superscalar CPU optimization.",
+            "content": "You are an expert systems performance engineer who checks algorithms, repeated work, and access order before microarchitecture.",
         },
         {"role": "user", "content": turn1_prompt},
     ]
@@ -251,7 +254,7 @@ def _main() -> int:
             break
         history.append({"turn": turn_idx, "raw_reply": reply, "evaluation": rep.to_dict()})
 
-        accepted = accepts_optimization(rep.abba_result, parity_passed=rep.parity_passed)
+        accepted = accepts_autotune_winner(rep.abba_result, parity_passed=rep.parity_passed)
         if accepted and (best_report is None or rep.abba_result.cycle_reduction_ratio > best_report.abba_result.cycle_reduction_ratio):
             best_report = rep
 
@@ -268,12 +271,12 @@ def _main() -> int:
             messages.append(
                 {
                     "role": "user",
-                    "content": rep.turn2_prompt + "\n\nProduce an improved replacement block and `tuning` array addressing the forensics above.",
+                    "content": rep.turn2_prompt + "\n\nProduce an improved replacement block and optional tuning array addressing the forensics above.",
                 }
             )
 
     if (args.apply_winner and best_report and best_report.winning_code
-            and accepts_optimization(best_report.abba_result, parity_passed=best_report.parity_passed)):
+            and accepts_autotune_winner(best_report.abba_result, parity_passed=best_report.parity_passed)):
         try:
             replacement = splice_candidate_into_file_text(
                 original.decode("utf-8"), chunk.start_line, chunk.end_line, best_report.winning_code,

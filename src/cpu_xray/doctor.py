@@ -65,13 +65,15 @@ def _valgrind_tools(valgrind: str | None) -> dict[str, bool]:
 
 
 def diagnose() -> dict[str, Any]:
+    from .ir_asm_analyzer import _find_llvm_tool
+
     system = platform.system()
     tools: dict[str, Any] = {
         "c_compiler": _first("clang", "cc", "gcc"),
-        "clang": _which("clang"),
-        "llvm_mca": _which("llvm-mca"),
-        "llvm_symbolizer": _which("llvm-symbolizer"),
-        "llvm_objdump": _which("llvm-objdump"),
+        "clang": _find_llvm_tool("clang"),
+        "llvm_mca": _find_llvm_tool("llvm-mca"),
+        "llvm_symbolizer": _find_llvm_tool("llvm-symbolizer"),
+        "llvm_objdump": _find_llvm_tool("llvm-objdump"),
         "rust_demangler": _first("rustfilt", "llvm-cxxfilt"),
         "valgrind": _which("valgrind"),
     }

@@ -71,6 +71,7 @@ typedef struct {
     uint64_t instructions;
     uint64_t p_cycles;
     uint64_t p_instructions;
+    uint64_t child_cpu_ns;
     uint64_t user_ns;
     uint64_t sys_ns;
     uint64_t energy_nj;
@@ -102,6 +103,7 @@ static hw_counters_t read_pid_counters(pid_t pid) {
         out.instructions = ri6.ri_instructions;
         out.p_cycles = ri6.ri_pcycles;
         out.p_instructions = ri6.ri_pinstructions;
+        out.child_cpu_ns = ((ri6.ri_child_user_time + ri6.ri_child_system_time) * tb.numer) / tb.denom;
         out.user_ns = (ri6.ri_user_time * tb.numer) / tb.denom;
         out.sys_ns = (ri6.ri_system_time * tb.numer) / tb.denom;
         out.energy_nj = ri6.ri_energy_nj;
@@ -125,6 +127,7 @@ static hw_counters_t read_pid_counters(pid_t pid) {
         out.ok = ri4.ri_cycles > 0 && ri4.ri_instructions > 0;
         out.cycles = ri4.ri_cycles;
         out.instructions = ri4.ri_instructions;
+        out.child_cpu_ns = ((ri4.ri_child_user_time + ri4.ri_child_system_time) * tb.numer) / tb.denom;
         out.user_ns = (ri4.ri_user_time * tb.numer) / tb.denom;
         out.sys_ns = (ri4.ri_system_time * tb.numer) / tb.denom;
         out.phys_footprint = ri4.ri_lifetime_max_phys_footprint;
@@ -902,7 +905,7 @@ static int cmd_exec(const char *cwd, char **child_argv, const char *stdout_path,
 
     printf(
         "{\"ok\":%s,\"waitid_rc\":%d,\"exit_code\":%d,\"wall_ns\":%" PRIu64
-        ",\"user_ns\":%" PRIu64 ",\"sys_ns\":%" PRIu64
+        ",\"child_cpu_ns\":%" PRIu64 ",\"user_ns\":%" PRIu64 ",\"sys_ns\":%" PRIu64
         ",\"pmu_ok\":%s,\"cycles\":%" PRIu64 ",\"instructions\":%" PRIu64
         ",\"ipc\":%.4f,\"p_cycles\":%" PRIu64 ",\"p_instructions\":%" PRIu64
         ",\"residency_known\":%s,\"pcore_cycle_share\":%s,\"energy_valid\":%s,\"energy_nj\":%s"
@@ -914,6 +917,7 @@ static int cmd_exec(const char *cwd, char **child_argv, const char *stdout_path,
         wrc,
         exit_code,
         (uint64_t)(t1 - t0),
+        hc.child_cpu_ns,
         hc.user_ns,
         hc.sys_ns,
         hc.ok ? "true" : "false",

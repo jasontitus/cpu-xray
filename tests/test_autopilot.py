@@ -318,9 +318,10 @@ class AutopilotTests(unittest.TestCase):
         self.assertTrue(live["build_ok"])
         self.assertTrue(live["parity_ok"])
         self.assertTrue(live["abba"]["ok"])
-        if not os.environ.get("GITHUB_ACTIONS"):
-            # Shared CI runners are too contended for a stable multi-x wall ratio.
-            self.assertGreater(live["wall_speedup"], 1.5)
+        # Timing is host-dependent. A short uncontrolled run must remain a screen.
+        self.assertEqual(len(live["abba"]["samples"]), 8)
+        self.assertGreater(live["wall_speedup"], 0)
+        self.assertFalse(live["accepted"])
         self.assertFalse(self.out_file.exists())  # cleaned after ABBA!
 
         # 10. Status summarizes cleanly

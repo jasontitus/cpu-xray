@@ -38,3 +38,11 @@ Create a directory with `slow.c`, `fast.c` (same output, byte for byte) and
 `slow.c` under about one second so the Valgrind fallback stays affordable.
 A false accept rate is only meaningful over many A/A runs: use `--aa-runs 20`
 or more before quoting one.
+
+## Advice score
+
+Each case declares an expected regime and a keyword for the first recommendation.
+The runner records the actual recommendation and reports `advice_hit_rate` separately
+from timing. A hit requires the expected top hotspot, regime and action. Unit tests
+also compile the slow and optimized sources and check that the same diagnosis
+does not persist after the known fix.

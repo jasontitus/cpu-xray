@@ -14,7 +14,7 @@ into a durable, fail-closed optimization session for an LLM agent or engineer:
      rebuilds, verifies exact output parity + optional ``--verify`` command,
      runs A/A-controlled palindromic hardware ABBA against the current incumbent
      (or original baseline), gates acceptance on ``accepts_optimization`` +
-     95% paired bootstrap ``uncertainty_supports_gain``, logs durable history,
+     controlled paired Student-t bounds and advisory bootstrap ``uncertainty_supports_gain``, logs durable history,
      and emits ``turn2_brief.md``.
   3. ``status`` summarizes all iterations, accepted speedups, and best milestones.
 """
@@ -136,11 +136,15 @@ def _sha256(path: Path) -> str:
 
 
 def _write_text_atomic(path: Path, text: str) -> None:
+    _write_bytes_atomic(path, text.encode("utf-8"))
+
+
+def _write_bytes_atomic(path: Path, data: bytes) -> None:
     fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
     tmp_path = Path(tmp_name)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(text)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
         os.replace(tmp_path, path)
     except BaseException:
         tmp_path.unlink(missing_ok=True)
@@ -987,8 +991,8 @@ def _capture_git_tracked_state(git_root: Path | None) -> dict[str, str] | None:
     try:
         hd = _exec_runner([git, "--no-optional-locks", "rev-parse", "HEAD"], 15, cwd=git_root)
         st = _exec_runner([git, "--no-optional-locks", "status", "--porcelain", "--untracked-files=no"], 15, cwd=git_root)
-        staged = _exec_runner([git, "--no-optional-locks", "diff", "--binary", "--no-color", "--cached", "HEAD"], 15, cwd=git_root)
-        unstaged = _exec_runner([git, "--no-optional-locks", "diff", "--binary", "--no-color"], 15, cwd=git_root)
+        staged = _exec_runner([git, "--no-optional-locks", "diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-color", "--cached", "HEAD"], 15, cwd=git_root, text=False)
+        unstaged = _exec_runner([git, "--no-optional-locks", "diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-color"], 15, cwd=git_root, text=False)
     except (OSError, subprocess.SubprocessError):
         return None
     if any(p.returncode != 0 for p in (hd, st, staged, unstaged)):
@@ -996,8 +1000,8 @@ def _capture_git_tracked_state(git_root: Path | None) -> dict[str, str] | None:
     return {
         "head": hd.stdout.strip(),
         "status_sha256": _sha256_text(st.stdout),
-        "staged_sha256": _sha256_text(staged.stdout),
-        "unstaged_sha256": _sha256_text(unstaged.stdout),
+        "staged_sha256": hashlib.sha256(staged.stdout).hexdigest(),
+        "unstaged_sha256": hashlib.sha256(unstaged.stdout).hexdigest(),
     }
 
 
@@ -1053,23 +1057,42 @@ def _run_verify_oracle(
     return True, None, rec
 
 
-def _git_diff_vs_head(git_root: Path | None) -> tuple[str, list[str], list[str]]:
-    """Return ``(patch_vs_HEAD, changed_tracked_files, current_untracked_files)``."""
+def _git_diff_vs_head(git_root: Path | None) -> tuple[bytes, list[str], list[str]]:
+    """A failed snapshot must never be mistaken for an empty diff."""
     if git_root is None:
-        return "", [], []
+        return b"", [], []
     git = shutil.which("git")
     if not git:
-        return "", [], []
-    try:
-        diff_proc = _exec_runner([git, "diff", "--binary", "--no-color", "HEAD"], 15, cwd=git_root)
-        names_proc = _exec_runner([git, "diff", "--name-only", "--no-renames", "-z", "HEAD"], 15, cwd=git_root)
-        ut_proc = _exec_runner([git, "ls-files", "--others", "--exclude-standard", "-z"], 15, cwd=git_root)
-    except (OSError, subprocess.SubprocessError):
-        return "", [], []
-    patch = diff_proc.stdout if diff_proc.returncode == 0 else ""
-    files = [p for p in names_proc.stdout.split("\0") if p] if names_proc.returncode == 0 else []
-    untracked = [p for p in ut_proc.stdout.split("\0") if p] if ut_proc.returncode == 0 else []
-    return patch, files, untracked
+        raise ValueError("Cannot capture candidate patch: git unavailable")
+
+    def capture(*args: str) -> bytes:
+        try:
+            proc = _exec_runner([git, "--no-optional-locks", *args], 15, cwd=git_root, text=False)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise ValueError(f"Cannot capture candidate patch: {exc}") from exc
+        if proc.returncode:
+            raise ValueError(f"Cannot capture candidate patch: {os.fsdecode(proc.stderr).strip()}")
+        return proc.stdout
+
+    patch = capture("diff", "--binary", "--no-color", "--no-ext-diff", "--no-textconv", "HEAD")
+    names = capture("diff", "--name-only", "--no-renames", "-z", "HEAD")
+    others = capture("ls-files", "--others", "--exclude-standard", "-z")
+    if bool(patch) != bool(names):
+        raise ValueError("Cannot capture candidate patch: changed paths disagree with diff")
+    return patch, os.fsdecode(names).split("\0")[:-1], os.fsdecode(others).split("\0")[:-1]
+
+
+def _validate_candidate_patch(root: Path, patch: Path, expected_sha: str) -> None:
+    if patch.is_symlink() or not patch.is_file() or _sha256(patch) != expected_sha:
+        raise ValueError("candidate.patch missing or modified")
+    if not patch.stat().st_size:
+        raise ValueError("candidate.patch is empty")
+    current, _, _ = _git_diff_vs_head(root)
+    if hashlib.sha256(current).hexdigest() != expected_sha:
+        raise ValueError("tracked working-tree diff changed during iteration")
+    check = _exec_runner(["git", "apply", "--check", "--reverse", str(patch)], 30, cwd=root, text=False)
+    if check.returncode:
+        raise ValueError("candidate.patch failed reverse apply check: " + os.fsdecode(check.stderr).strip()[-200:])
 
 
 def _read_source_snippet(path: Path, line: int, radius: int = 45) -> str:
@@ -1197,6 +1220,7 @@ def _extract_target_brief(
     invoked_name: str | None = None,
     saved_profile: str | None = None,
     extra_locs: dict[str, tuple[str, int]] | None = None,
+    measured: dict[str, float] | None = None,
     compile_commands: Path | None = None,
 ) -> dict[str, Any]:
     actionable = [h for h in hotspots if _is_actionable_hotspot(h)]
@@ -1321,13 +1345,13 @@ def _extract_target_brief(
                 "local", lang=lang, forbid_unsafe=forbid_unsafe, working_set_kb=ws_kb,
                 enable_specializations=False,
             )
-    except Exception:
-        pass
+    except Exception as exc:
+        target["notes"].append(f"CPU guardrails unavailable: {exc}")
 
     if saved_profile:
         try:
             target["forensics"] = render_compact_turn2_digest(
-                src_path, fn_name, "local", working_set_kb=ws_kb or 32.0,
+                src_path, fn_name, "local", working_set_kb=ws_kb,
                 sampled_profile=saved_profile,
             )
         except Exception as exc:
@@ -1337,7 +1361,7 @@ def _extract_target_brief(
             analyze_target = chunk_root if lang == "rust" else src_path
             sprof = analyze_source_function(analyze_target, chunk_fn, cpu="local", **cc_kwargs)
             est = evaluate_cpu_cost(
-                sprof, "local", working_set_kb=ws_kb or 32.0, forbid_unsafe=forbid_unsafe,
+                sprof, "local", working_set_kb=ws_kb, forbid_unsafe=forbid_unsafe, measured=measured,
             )
             if not sprof.available or not est.evidence_available:
                 reason = est.unavailable_reason or sprof.unavailable_reason or "synthetic build failed"
@@ -1353,6 +1377,8 @@ def _extract_target_brief(
                         f"flags: {', '.join(est.bottleneck_flags[:4]) or 'none'} | "
                         f"top advice: {(est.prescriptions or ['n/a'])[0]}"
                     )
+                if sprof.mca.loop_asm_preview:
+                    target["forensics"] += "\nHeuristic assembly preview: " + " ; ".join(sprof.mca.loop_asm_preview)
         except Exception as exc:
             target["notes"].append(
                 f"Synthetic IR/MCA cost analysis unavailable ({exc}); "
@@ -1369,7 +1395,7 @@ def _render_turn1_brief(session: dict[str, Any]) -> str:
     base = session["baseline"]
     target = session["target"]
     # Each batch member is a separate runner launch (~2 ms here), which dominates tiny workloads.
-    est_iter_s = (base["wall_ms"] + RUNNER_LAUNCH_MS) * session.get("batch", 1) * 67.0 / 1000.0
+    est_iter_s = (base["wall_ms"] + RUNNER_LAUNCH_MS) * session.get("batch", 1) * 79.0 / 1000.0
     lines: list[str] = [
         f"# CPU X-Ray Hunt Brief (`{session['session_name']}`)",
         "",
@@ -1383,7 +1409,7 @@ def _render_turn1_brief(session: dict[str, Any]) -> str:
         f"- **Baseline metrics:** wall `{base['wall_ms']:.2f} ms`, cycles `{base['cycles']:,}`, "
         f"instructions `{base['instructions']:,}`, IPC `{base['ipc']:.3f}`, "
         f"P-core `{base['pcore_cycle_share']}`, quiet `{session['host_quiet_at_hunt']}`",
-        f"- **Estimated `iterate --rounds 5 --control` duration:** ~`{est_iter_s:.1f} s` (67 trials)",
+        f"- **Estimated `iterate --rounds 6 --control` duration:** ~`{est_iter_s:.1f} s` (79 trials)",
     ]
     if session.get("stdin"):
         lines.append(f"- **Stdin:** frozen copy `{session['stdin']['path']}` "
@@ -1517,6 +1543,8 @@ def _diagnose_iteration(abba: ABBAResult | None, verdict: str) -> list[str]:
     if not abba.ok:
         msg = f"Measurement did not complete ({abba.verdict}): {'; '.join(abba.warnings) or 'check host load/command'}."
         return [msg]
+    if abba.verdict == "CHILD_CPU_UNACCOUNTED":
+        return ["macOS counters excluded child CPU work. Run the benchmark executable directly."]
     if not abba.pmu_ok:
         line = describe_cpu_time_evidence(abba.cpu_time_evidence)
         notes = [f"Hardware PMU counters unavailable on this host ({abba.verdict})."]
@@ -1532,13 +1560,14 @@ def _diagnose_iteration(abba: ABBAResult | None, verdict: str) -> list[str]:
     if verdict == "SCREENED_FASTER_UNCONFIRMED":
         return [
             f"Promising screening signal (wall {abba.wall_speedup:.4f}x, cycles {abba.cycle_reduction_ratio:.4f}x), "
-            "but NOT confirmed: re-run with default `--control --rounds 5 --promote` to verify and promote."
+            "but NOT confirmed: re-run with default `--control --rounds 6 --promote` to verify and promote."
         ]
+    if abba.verdict == "NOISY_OR_ECORE_DRIFT" or not abba.quiet_for_timing:
+        return [f"Observed {abba.cycle_reduction_ratio:.4f}x cycles and {abba.wall_speedup:.4f}x wall. "
+                "Host load, variance or core migration prevented confirmation. Retry with --wait-quiet-seconds 60."]
     if verdict == "REJECTED_UNCERTAINTY":
-        return [
-            f"Point speedup ({abba.wall_speedup:.4f}x wall, {abba.cycle_reduction_ratio:.4f}x cycles) "
-            "was not supported by the 95% paired bootstrap interval: gain is inside measurement noise."
-        ]
+        return [f"Point estimates ({abba.wall_speedup:.4f}x wall, {abba.cycle_reduction_ratio:.4f}x cycles) "
+                "did not clear the paired interval gate. Repeat with more rounds on a quiet host."]
     if abba.instruction_ratio_cand_over_base < 0.96 and abba.candidate_ipc < abba.baseline_ipc * 0.96:
         return [
             f"Instructions dropped ({abba.instruction_ratio_cand_over_base:.3f}x) but IPC fell "
@@ -1561,6 +1590,9 @@ def _diagnose_iteration(abba: ABBAResult | None, verdict: str) -> list[str]:
             "is memory/dependency latency rather than executed instructions. Shift to data layout, prefetch/MLP, "
             "or algorithmic work reduction."
         ]
+    if abba.cycle_reduction_ratio >= 1:
+        return [f"Cycles improved {abba.cycle_reduction_ratio:.4f}x but the gain was unconfirmed "
+                f"({abba.verdict}, wall {abba.wall_speedup:.4f}x). Check wall time and controls."]
     return [f"Cycle regression ({abba.cycle_reduction_ratio:.4f}x): revert and revise hypothesis."]
 
 
@@ -1766,6 +1798,17 @@ def _render_turn2_brief(session: dict[str, Any], row: dict[str, Any], history: l
             )
         else:
             lines.append(f"- **Hardware ABBA status:** ok=`{a.get('ok')}`, pmu_ok=`{a.get('pmu_ok')}`, verdict=`{a.get('verdict')}`")
+        hardware = a.get("hardware_gate") or {}
+        for metric in ("wall", "cycles"):
+            interval = hardware.get(metric)
+            if interval:
+                bar = hardware[metric + "_required"]
+                lines.append(f"- **{metric} paired Student-t {hardware['confidence']:.1%} interval** "
+                             f"[{interval['lower']:.4f}, {interval['upper']:.4f}]x, required {bar:.4f}x "
+                             f"(margin {interval['lower'] - bar:+.4f}x).")
+        for phase, aa in zip(("before", "after"), a.get("controls", [])):
+            lines.append(f"- A/A {phase} ({aa['verdict']}) wall {aa['wall_speedup']:.4f}x, "
+                         f"cycles {aa['cycle_reduction_ratio']:.4f}x.")
         gate_line = describe_cpu_time_gate(row.get("cpu_time_gate"))
         if gate_line:
             lines.append(f"- **CPU-time gate vs `{row['compared_against']}`:** {gate_line}")
@@ -1775,6 +1818,8 @@ def _render_turn2_brief(session: dict[str, Any], row: dict[str, Any], history: l
             lines.append(f"- **{label} vs `{row['compared_against']}`:** {cpu_line}")
     if row.get("reverted"):
         lines.append("- **Working tree:** reverted rejected tracked edits back to last clean/promoted state.")
+    else:
+        lines.append("- **Working tree** left in place. No automatic revert performed.")
     if row.get("promoted"):
         lines.append("- **Promoted:** recorded as new incumbent champion (`best/` updated).")
     if row.get("coaching"):
@@ -2472,9 +2517,9 @@ def hunt_command(
                 "better when the goal is the steady-state hot path."
             )
         elif sample.wall_ms > 3000.0:
-            est_min = sample.wall_ms * 67.0 / 60000.0
+            est_min = sample.wall_ms * 79.0 / 60000.0
             warnings.append(
-                f"LONG_WORKLOAD({sample.wall_ms:.0f}ms): `iterate --rounds 5 --control` (67 trials) "
+                f"LONG_WORKLOAD({sample.wall_ms:.0f}ms): `iterate --rounds 6 --control` (79 trials) "
                 f"will take ~{est_min:.1f} min. Size the iteration input to ~0.3-2.0s for rapid iteration."
             )
 
@@ -2501,6 +2546,7 @@ def hunt_command(
             hotspots, detected_repo, exe_path, target_function, target_rank,
             invoked_name=invoked_name, saved_profile=saved_profile,
             extra_locs=site_locs, compile_commands=cc_path,
+            measured={"ipc": sample.ipc if sample.pmu_ok else 0, "peak_rss_mb": sample.peak_rss_mb},
         )
 
         # Fill source_location on serialized hotspot rows when sampled_code provided full paths.
@@ -2670,7 +2716,8 @@ def _safe_revert_repo(
     session: dict[str, Any],
     *,
     expected_git_state: dict[str, str] | None = None,
-    require_expected_state: bool = False,
+    candidate_patch: Path,
+    patch_sha: str,
 ) -> tuple[bool, str]:
     """Restore tracked repo files to the last promoted state without discarding concurrent edits."""
     if not session.get("is_git_repo") or not session.get("git_clean_at_start"):
@@ -2682,16 +2729,21 @@ def _safe_revert_repo(
     if hd.returncode != 0 or hd.stdout.strip() != session.get("git_head_at_start"):
         return False, "revert skipped: git HEAD changed since `hunt` started"
 
-    if require_expected_state and expected_git_state is None:
+    if expected_git_state is None:
         return False, "revert skipped: pre-iteration git tracked state snapshot was unavailable"
-    if expected_git_state is not None:
-        current_state = _capture_git_tracked_state(git_root)
-        if current_state is None or current_state != expected_git_state:
-            return (
-                False,
-                "revert skipped: tracked working-tree or index state drifted during iteration "
-                "(concurrent staged or unstaged edit detected; use an isolated `git worktree` for concurrent work)",
-            )
+    # A single diff against HEAD cannot preserve a distinct intermediate
+    # version staged in the index as well as the working-tree contents.
+    status = _exec_runner([git, "status", "--porcelain=v1", "-z", "--untracked-files=no"], 15,
+                          cwd=git_root, text=False)
+    if status.returncode or any(len(row) > 2 and b" " not in row[:2] for row in status.stdout.split(b"\0")):
+        return False, "revert skipped: cannot safely preserve mixed staged and unstaged changes"
+    current_state = _capture_git_tracked_state(git_root)
+    if current_state is None or current_state != expected_git_state:
+        return (
+            False,
+            "revert skipped: tracked working-tree or index state drifted during iteration "
+            "(concurrent staged or unstaged edit detected; use an isolated `git worktree` for concurrent work)",
+        )
 
     ad = _exec_runner(
         [git, "--no-optional-locks", "diff", "--name-only", "--no-renames", "--diff-filter=A", "-z", "HEAD"],
@@ -2704,6 +2756,11 @@ def _safe_revert_repo(
 
     promoted_patch = session_dir / "best" / "promoted.patch"
     has_promoted_patch = promoted_patch.is_file() and not promoted_patch.is_symlink() and promoted_patch.stat().st_size > 0
+    incumbent_patch_sha = session.get("incumbent_patch_sha256")
+    if incumbent_patch_sha and (not has_promoted_patch or _sha256(promoted_patch) != incumbent_patch_sha):
+        return False, "revert skipped: promoted.patch missing or modified"
+    if has_promoted_patch and not incumbent_patch_sha:
+        return False, "revert skipped: unrecorded promoted.patch"
     promoted_added_files: list[str] = []
     incumbent_changed_set = set(session.get("incumbent_changed_files") or [])
     # Preflight the full restoration in a temporary git index BEFORE resetting or checking out any tracked files.
@@ -2741,6 +2798,10 @@ def _safe_revert_repo(
                 except OSError as exc:
                     return False, f"revert skipped: cannot stat `{rel}`: {exc}"
 
+    try:
+        _validate_candidate_patch(git_root, candidate_patch, patch_sha)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        return False, f"revert skipped: {exc}"
     # Reset both staged index and tracked working-tree edits back to initial HEAD, then apply verified promoted.patch.
     rs = _exec_runner([git, "reset", "--quiet", "HEAD"], 30, cwd=git_root)
     if rs.returncode != 0:
@@ -2779,7 +2840,7 @@ def _next_iteration_number(sdir: Path, history: list[dict[str, Any]]) -> int:
     return highest + 1
 
 
-DEFAULT_ABBA_ROUNDS = 5
+DEFAULT_ABBA_ROUNDS = 6
 HELD_OUT_HINT = (
     "Choose `--held-out` inputs that take the slow path: inputs the shortcut cannot decide, small or "
     "cache-resident inputs, other options or locales. In field trials a 1.10x sort change was 0.93x on lines "
@@ -2976,11 +3037,11 @@ def _iterate_session_locked(
 
     recorded_git_state = _capture_git_tracked_state(git_root)
     current_git_head = (recorded_git_state or {}).get("head") or _git_head_sha(git_root)
-    patch_text, changed_files, cur_untracked = _git_diff_vs_head(git_root)
+    patch_bytes, changed_files, cur_untracked = _git_diff_vs_head(git_root)
     init_untracked_set = set(session.get("initial_untracked") or [])
     new_untracked = sorted(u for u in cur_untracked if u not in init_untracked_set)
     patch_path = iter_dir / "candidate.patch"
-    _write_text_atomic(patch_path, patch_text)
+    _write_bytes_atomic(patch_path, patch_bytes)
     patch_sha = _sha256(patch_path)
     tolerance_evidence: dict[str, Any] | None = None
     case_summary: dict[str, Any] | None = None
@@ -3017,7 +3078,8 @@ def _iterate_session_locked(
         promoted = False
         if not ok and revert_on_reject and git_root is not None:
             reverted, revert_note = _safe_revert_repo(
-                git_root, sdir, session, expected_git_state=recorded_git_state, require_expected_state=True
+                git_root, sdir, session, expected_git_state=recorded_git_state,
+                candidate_patch=patch_path, patch_sha=patch_sha,
             )
             if reverted and exe_path.is_file() and not exe_path.is_symlink():
                 try:
@@ -3026,12 +3088,16 @@ def _iterate_session_locked(
                 except OSError:
                     pass
         if ok and promote:
+            if git_root is not None:
+                if recorded_git_state is None or recorded_git_state != _capture_git_tracked_state(git_root):
+                    raise ValueError("Promotion refused: tracked state changed or unavailable")
+                _validate_candidate_patch(git_root, patch_path, patch_sha)
             best_dir = sdir / "best"
             best_dir.mkdir(exist_ok=True)
             best_bin = best_dir / (session.get("invoked_name") or exe_path.name)
             _copy_file_atomic(exe_path, best_bin)
             promoted_patch_path = best_dir / "promoted.patch"
-            _write_text_atomic(promoted_patch_path, patch_text)
+            _write_bytes_atomic(promoted_patch_path, patch_bytes)
             session["best_iteration"] = iter_num
             session["incumbent_iteration"] = iter_num
             session["incumbent_binary"] = str(best_bin)
@@ -3062,6 +3128,8 @@ def _iterate_session_locked(
                 f"wall lower bound {tier_gate['wall']['lower']:.4f}. Run `confirm --evidence cpu-time` before shipping."
             )
         if ok:
+            if not promote:
+                coaching.append("Incumbent unchanged. Future comparisons still use the same reference until --promote.")
             coaching.append(HELD_OUT_ADVICE)
         if ok and build_recipe_changed:
             coaching.append(
@@ -3154,8 +3222,7 @@ def _iterate_session_locked(
         row["brief_path"] = str(iter_dir / "turn2_brief.md")
         return row
 
-    # 1. Build candidate if build_cmd is configured; snapshot pre-build SHA to catch stale rebuilds!
-    pre_build_sha = _sha256(exe_path) if exe_path.is_file() else None
+    # Compare against the prior iteration, since a user may already have built this candidate.
     build_ms = 0.0
     if effective_build:
         # Guard 1-second mtime build tools (e.g. macOS /usr/bin/make GNU Make 3.81) when back-to-back
@@ -3231,8 +3298,8 @@ def _iterate_session_locked(
             )
         if (
             effective_build is not None
-            and pre_build_sha is not None
-            and cand_sha == pre_build_sha
+            and history
+            and cand_sha == history[-1].get("candidate_sha256")
             and last_patch_sha is not None
             and patch_sha != last_patch_sha
         ):
@@ -3760,9 +3827,9 @@ def _confirm_session_locked(
     if use_current_binary:
         confirmed_base_commit = _git_head_sha(git_root) or session.get("git_head_at_start")
         if git_root is not None:
-            cur_patch_text, cur_changed, cur_untracked = _git_diff_vs_head(git_root)
+            cur_patch_bytes, cur_changed, cur_untracked = _git_diff_vs_head(git_root)
             new_untracked = sorted(set(cur_untracked) - set(session.get("initial_untracked") or []))
-            cur_patch_sha = _sha256_text(cur_patch_text)
+            cur_patch_sha = hashlib.sha256(cur_patch_bytes).hexdigest()
             if session.get("incumbent_sha256") == cand_sha and session.get("incumbent_patch_sha256"):
                 if cur_patch_sha != session["incumbent_patch_sha256"]:
                     raise ValueError(
@@ -3822,7 +3889,7 @@ def _confirm_session_locked(
                     )
             if not known_exact_patch:
                 if (
-                    not cur_patch_text.strip()
+                    not cur_patch_bytes.strip()
                     and not new_untracked_sources
                     and confirmed_base_commit == session.get("git_head_at_start")
                 ):
@@ -3864,7 +3931,7 @@ def _confirm_session_locked(
                             f"working-tree file `{rel}` was modified after candidate binary `{cand_exe}` was built; "
                             "rebuild the binary before `--use-current-binary` or confirm a promoted iteration"
                         )
-            _write_text_atomic(confirmed_patch_path, cur_patch_text)
+            _write_bytes_atomic(confirmed_patch_path, cur_patch_bytes)
             confirmed_patch_sha = _sha256(confirmed_patch_path)
         else:
             confirmed_patch_path.unlink(missing_ok=True)
@@ -4333,7 +4400,8 @@ def _confirm_session_locked(
                 ho_abba.ok and ho_abba.pmu_ok and ho_abba.residency_known
                 and ho_abba.quiet_for_timing
                 and ho_abba.min_pcore_share is not None and ho_abba.min_pcore_share >= 0.90
-                and ho_abba.noise_cv_pct <= 8.0
+                and (all((ho_abba.hardware_gate.get(m) or {}).get("lower", 0) >= min_held_out_ratio
+                         for m in ("cycles", "wall")) if ho_abba.hardware_gate else ho_abba.noise_cv_pct <= 8.0)
                 and ho_abba.wall_speedup >= min_held_out_ratio
                 and ho_abba.cycle_reduction_ratio >= min_held_out_ratio
                 and (control and rounds >= 5)

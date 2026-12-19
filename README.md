@@ -47,9 +47,9 @@ Unlike GPU kernels (which are already isolated `kernel void` shaders with explic
   - Uses `waitid(P_PID, pid, &inf, WEXITED | WNOWAIT)` + `proc_pid_rusage(pid, RUSAGE_INFO_V6)` on macOS to capture exact child hardware `cycles`, `instructions`, `IPC`, `pcore_cycle_share` (detecting E-core migration), and `energy_mj` with zero root privileges.
   - Runs a prefetcher-defeating **Sattolo single-cycle pointer-chase ladder** (`16 KiB` -> `96 MiB`) measuring both `ns/load` and hardware `cycles/load`, an `MLP=1` vs. `MLP=8` parallel-chain MSHR probe, streaming read GB/s, and palindromic **ABBA** comparisons.
 - **`diff_tester.py` — Canary-Guarded 7-Regime Differential Micro-Fuzzer:**
-  - Verifies candidate Rust or C functions against a baseline on `empty_0b`, `tiny_1b`, `subvec_15b`, `aligned_64b`, `odd_prime_79b`, `rle_overlap_257b`, and `mixed_text_and_noise_521b` with pre/post guard canaries and poison output buffers. Compiler and execution time depends on the host. Baseline failures are reported separately from candidate failures.
+  - Verifies candidate Rust or C functions against a baseline on `empty_0b`, `tiny_1b`, `subvec_15b`, `aligned_64b`, `odd_prime_79b`, `rle_overlap_257b`, and `mixed_text_and_noise_521b` with pre/post guard canaries and poison output buffers. Additional seeded cases vary size and alignment up to 131071 bytes. An explicit transform capacity limits seeded cases to small inputs. Standalone C verification requires Clang ASan and UBSan support and uses separate uninstrumented binaries for timing. Baseline failures are reported separately from candidate failures.
 - **`autotuner.py` & `benchmarks/run_llm_optimize.py` — Headless LLM Output Parser, Crate Splicer & Specialization Sweeper:**
-  - Emits Turn-1 optimization prompts (`cpu-xray prompt`) instructing an LLM to return a `rust`/`c` replacement block + a ```` ```tuning [...] ``` ```` JSON array of compile-time `const`/`#define` tuples.
+  - Emits Turn-1 optimization prompts (`cpu-xray prompt`) instructing an LLM to return a `rust`/`c` replacement block and an optional ```` ```tuning [...] ``` ```` JSON array of compile-time `const`/`#define` tuples.
   - Parses LLM replies (`<think>`-tolerant), evaluates specializations in isolated workspace copies, and uses project build/test commands when provided. Synthetic target costs are provisional diagnostics, not substitutes for production builds. Only verified acceptance produces winner code; rejected candidates remain diagnostics. Application atomically replaces the source only if its expected contents still match.
 - **`compilation.py` — Sealed C/C++ Compilation Provenance:**
   - Freezes a C/C++ compilation recipe (`objects` mode for library TUs without `main`, or `executable` mode), discovers and freezes only in-tree depfile headers (plus explicit `sources`, `headers`, `link_inputs`), hashes system headers and the compiler binary/`--version`, enforces strict finite compile/link flag allowlists and sanitized environments, and verifies bit-identical double-rebuild determinism (`-fdebug-compilation-dir=.`, `-ffile-prefix-map`, `ZERO_AR_DATE=1`, Darwin `-Wl,-oso_prefix`/`-Wl,-reproducible`).
@@ -59,11 +59,11 @@ Unlike GPU kernels (which are already isolated `kernel void` shaders with explic
   - Generates a compact table-driven driver (sub-second compile and `<8 KiB` `.text` even at 2000 steps), reconstructs state from declared handle `init`/`reset`/`destroy` expressions, tests reset policies across 2 verify passes (at both record and replay time), stages verified inputs once into a private `0700` dir for zero-SHA-dilution calibrated `iters` ABBA under sanitized env, and isolates verify evidence onto a private inherited FD (`>= 3`) with a per-run nonce and completion sentinel.
 - **`autopilot.py` — High-Level One-Command Autonomous Loop (`hunt`, `iterate`, `confirm`, `status`):**
   - Give it a single workload command (`cpu-xray hunt -- ./zstd -19 x.txt -o x.txt.zstd`): checks for local dynamic-library aliasing, freezes the baseline binary (+ `.dSYM`) outside the git repo (`/tmp/cpu-xray-hunts/...`), snapshots and auto-cleans created output files before/after trials (refusing destructive input-deleting or pre-existing overwritten outputs), profiles live hotspots, auto-detects the enclosing git repo & build command (including pinned `./.zig-toolchain/zig` and `-Dstrip=false` when `build.zig` declares a `strip` option so `ReleaseFast` retains DWARF), and emits an LLM-ready `turn1_brief.md`.
-  - `cpu-xray iterate <session> --hypothesis "..." --rounds 5 --revert-on-reject --promote` locks the session, rebuilds via `/bin/sh -c`, rejects stale/no-op builds, verifies output/stdout parity (byte-exact by default; opt-in `--tolerance '{"stdout":{"rtol":1e-5,"max_ulp":1}}'` accepts bounded numeric drift while keeping integers/rowids and non-numeric bytes exact, and records `correctness_mode` + observed error), runs A/A-controlled palindromic hardware ABBA against the current promoted incumbent (requiring `accepts_optimization` + 95% paired bootstrap `uncertainty_supports_gain`), refuses `--promote` when the effective build command differs from the compared binary's recipe unless `--allow-build-change` (recorded as a confound), records durable `history.json` + `turn2_brief.md` coaching, and safely restores rejected tracked edits to the last clean/promoted checkpoint (verifying unchanged git `HEAD`).
+  - `cpu-xray iterate <session> --hypothesis "..." --rounds 5 --revert-on-reject --promote` locks the session, rebuilds via `/bin/sh -c`, rejects stale/no-op builds, verifies output/stdout parity (byte-exact by default; opt-in `--tolerance '{"stdout":{"rtol":1e-5,"max_ulp":1}}'` accepts bounded numeric drift while keeping integers/rowids and non-numeric bytes exact, and records `correctness_mode` + observed error), runs A/A-controlled palindromic hardware ABBA against the current promoted incumbent (see hardware thresholds below), refuses `--promote` when the effective build command differs from the compared binary's recipe unless `--allow-build-change` (recorded as a confound), records durable `history.json` + `turn2_brief.md` coaching, and safely restores rejected tracked edits to the last clean/promoted checkpoint (verifying unchanged git `HEAD`).
   - `cpu-xray confirm <session> --held-out "<args>" --test-cmd "<cmd>"` independently vets a promoted candidate before shipping: fresh cumulative A/A-controlled ABBA vs original frozen baseline (with 95% CI, RSS, energy), parity (byte-exact or the same opt-in `--tolerance`) + `>= 0.98x` non-regression across `--held-out` inputs, build-recipe parity (a drifted command blocks `SHIP_READY` unless re-acknowledged with `--allow-build-change`), and project/differential edge-case `--test-cmd` gates (receiving `$CPU_XRAY_BASELINE_BIN` and `$CPU_XRAY_CANDIDATE_BIN`), emitting a fail-closed `SHIP_READY` / `NEEDS_WORK` report (`confirm/confirm_brief.md`).
   - `cpu-xray report <session> --export-pr <dir>` (or `confirm ... --export-pr <dir>`) writes a read-only PR dossier: `candidate.patch` scoped to the files recorded by iteration history, and `PR_SUMMARY.md` with the verdict, ABBA/held-out/test tables, correctness mode, tolerance evidence, build-recipe status, and limitations. It refuses an existing, symlinked, or session-overlapping output directory, sanitizes absolute paths, and marks stale confirmations.
 - **`skills/cpu-xray/SKILL.md` — Installable Coding-Agent Skill:**
-  - Plug-and-play agent runbook + [5-Regime Playbook](skills/cpu-xray/references/REGIME_PLAYBOOK.md) + zero-install `./scripts/cpu-xray` wrapper for Antigravity, Claude Code, and Codex (`ln -sfn $(pwd)/skills/cpu-xray ~/.agents/skills/cpu-xray`).
+  - [Agent runbook](skills/cpu-xray/SKILL.md) and [optimization playbook](skills/cpu-xray/references/REGIME_PLAYBOOK.md). See installation commands below.
 
 ---
 
@@ -89,7 +89,11 @@ Energy and unavailable memory-probe cycle latencies are nullable: unavailable te
 pip install -e .
 
 # Optional: install the global coding-agent skill (works across any repo without pip install)
+mkdir -p ~/.agents/skills
 ln -sfn "$(pwd)/skills/cpu-xray" ~/.agents/skills/cpu-xray
+# For Claude Code
+mkdir -p ~/.claude/skills
+ln -sfn "$(pwd)/skills/cpu-xray" ~/.claude/skills/cpu-xray
 
 # Run the unit + compiler/live integration tests (runtime depends on host/tools)
 PYTHONPATH=src python3 -m unittest discover -s tests -p "test_*.py" -v
@@ -223,9 +227,30 @@ cpu-xray autotune ../lz4r/crates/lz4r-core/src --function interleave8 --response
   --project-root ../lz4r --test-cmd "cargo test -p lz4r-core --quiet"
 
 # 9. Full 2-Turn OpenAI/DeepInfra/Local-API Optimization Loop
-python3 benchmarks/run_llm_optimize.py ../lz4r/crates/lz4r-core/src --function interleave8 \
-  --model deepseek-ai/DeepSeek-V4.1-Flash-1017 --project-root ../lz4r --test-cmd "cargo test -p lz4r-core --quiet"
+# Build the unmodified release benchmark first and freeze it outside the project.
+(cd ../lz4r && cargo build --release -p lz4r-bench)
+baseline_dir="$(mktemp -d)"
+cp ../lz4r/target/release/lz4r-bench "$baseline_dir/base"
+python3 benchmarks/run_llm_optimize.py ../lz4r/crates/lz4r-core/src \
+  --function interleave8 --api-key-env DEEPINFRA_API_KEY \
+  --model deepseek-ai/DeepSeek-V4.1-Flash-1017 --project-root ../lz4r \
+  --test-cmd "cargo test -p lz4r-core --quiet" \
+  --build-cmd "cargo build --release -p lz4r-bench" \
+  --base-bench "$baseline_dir/base work testdata/silesia/dickens 9 20 0" \
+  --cand-bench "target/release/lz4r-bench work testdata/silesia/dickens 9 20 0" \
+  --fixed-work --rounds 6 --turns 2
 ```
+
+### Hardware thresholds
+
+Controlled comparisons with at least five rounds use paired Student-t intervals on log ratios.
+The default for iterate, confirm and autotune is six rounds. The cycle lower bound must reach 1.02×
+and the wall lower bound 1.01×. Both must also clear 1 plus the largest distance from 1
+to either end of the before and after A/A intervals, across both metrics.
+Resolution above 25% blocks acceptance. The quiet-host, core residency, fixed-work and
+correctness gates still apply. With sequential stopping the intervals use the corrected
+confidence level. The bootstrap summary remains available for diagnostics.
+On macOS, detected child CPU activity invalidates process-only counters.
 
 ### Durable experiments and release diagnostics
 

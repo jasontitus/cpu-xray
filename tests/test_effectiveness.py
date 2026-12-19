@@ -872,7 +872,7 @@ class WorkloadEnvTests(unittest.TestCase):
         # failed the 6-round minimum on every gate although each interval cleared its bar.
         from cpu_xray import autopilot
         from cpu_xray.cli import build_parser
-        self.assertEqual(autopilot._resolve_rounds(None, "hardware"), 5)
+        self.assertEqual(autopilot._resolve_rounds(None, "hardware"), 6)
         self.assertEqual(autopilot._resolve_rounds(None, "cpu-time"), profiler.CPU_TIME_TIER_MIN_ROUNDS)
         self.assertEqual(autopilot._resolve_rounds(3, "hardware"), 3)
         self.assertEqual(autopilot._resolve_rounds(9, "cpu-time"), 9)

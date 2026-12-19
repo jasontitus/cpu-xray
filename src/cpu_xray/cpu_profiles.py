@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, fields, replace
 import os
 import platform
+import re
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -610,6 +611,9 @@ def detect_local_cpu_id() -> str:
         }
         if brand in apple_products:
             return apple_products[brand]
+        match = re.fullmatch(r"apple (m[1-5])(?: (pro|max|ultra))?", brand)
+        if match:
+            return brand.removeprefix("apple ").replace(" ", "_")
     elif sysname == "linux":
         try:
             cpuinfo = _linux_cpuinfo()
@@ -634,8 +638,34 @@ def detect_local_cpu_id() -> str:
     raise ValueError(f"Unsupported local CPU {brand or 'unknown'!r}; select an explicit CPU model")
 
 
+def _apple_family_profile(cpu_id: str) -> CPUProfile:
+    """Use host topology for unlisted variants, keeping estimates separate from exact SKUs."""
+    family = cpu_id.split("_")[0]
+    template = CPU_PROFILES[{"m1": "m1", "m2": "m2_max", "m3": "m2_max",
+                             "m4": "m4_pro", "m5": "m5_max"}[family]]
+    topology = {}
+    for key, name in (("p_cores", "perflevel0.physicalcpu"), ("e_cores", "perflevel1.physicalcpu"),
+                      ("l1d_kb", "perflevel0.l1dcachesize"), ("l1i_kb", "perflevel0.l1icachesize"),
+                      ("l2_kb", "perflevel0.l2cachesize"), ("cache_line_bytes", "cachelinesize")):
+        try:
+            value = int(subprocess.check_output(["sysctl", "-n", "hw." + name], text=True,
+                                                stderr=subprocess.DEVNULL, timeout=3))
+        except (ValueError, OSError, subprocess.SubprocessError):
+            continue
+        if value > 0:
+            topology[key] = value // 1024 if key.endswith("_kb") else value
+    if not {"p_cores", "l1d_kb", "l2_kb"} <= topology.keys():
+        raise ValueError(f"Unsupported local CPU {cpu_id}: cannot verify Apple performance-core topology")
+    return replace(template, **topology, cpu_id=cpu_id, display_name="Apple " + cpu_id.replace("_", " ").title(),
+                   uarch_family="apple_" + family, llvm_mcpu="apple-" + family,
+                   specification_fields=(), sources=(), host_measured_fields=tuple(sorted(topology)),
+                   model_notes=(f"Local topology from sysctl. Other parameters estimated using {template.cpu_id}.",))
+
+
 def _local_profile() -> CPUProfile:
     cpu_id = detect_local_cpu_id()
+    if cpu_id not in CPU_PROFILES and platform.system().lower() == "darwin":
+        return _apple_family_profile(cpu_id)
     profile = CPU_PROFILES[cpu_id]
     if cpu_id in _UARCH_LEVEL_PROFILES and platform.system().lower() == "linux":
         profile = _overlay_host_topology(profile)
@@ -737,6 +767,8 @@ def render_cpu_idiom_sheet(
         ),
     ]
 
+    if cpu.llvm_mcpu.startswith("apple-"):
+        lines.append("- LLVM may use a shared Cyclone scheduling model. Check dispatch width and resources before interpreting MCA cycle estimates.")
     is_rust = lang.lower() in ("rust", "rs")
     if is_rust and forbid_unsafe:
         lines.append(
@@ -750,7 +782,7 @@ def render_cpu_idiom_sheet(
         if cpu.isa == "aarch64":
             lines.append(
                 "- Rust AArch64 NEON Idioms: Prefer `chunks_exact` autovectorization first; when explicit SIMD is needed, use `core::arch::aarch64` "
-                "(`vld1q_u8`, `vcmeqq_u8` + `vshrn_n_u16` nibble bitmask instead of missing x86 movemask, `vqtbl1q_u8` 16B LUT shuffle). "
+                "(`vld1q_u8`, `vceqq_u8` + `vshrn_n_u16` nibble bitmask instead of missing x86 movemask, `vqtbl1q_u8` 16B LUT shuffle). "
                 "Hoist slice bounds checks outside inner loops so `panic_bounds_check` never blocks LLVM loop-vectorize."
             )
         else:
@@ -762,7 +794,7 @@ def render_cpu_idiom_sheet(
     else:
         if cpu.isa == "aarch64":
             lines.append(
-                "- C/C++ AArch64 NEON Idioms: Use `<arm_neon.h>` (`vld1q_u8`, `vcmeqq_u8` + `vshrn_n_u16` bitmask, `vqtbl1q_u8` byte permute) "
+                "- C/C++ AArch64 NEON Idioms: Use `<arm_neon.h>` (`vld1q_u8`, `vceqq_u8` + `vshrn_n_u16` bitmask, `vqtbl1q_u8` byte permute) "
                 "and `const __restrict__` pointers so Clang vectorizes without alias runtime checks."
             )
         else:
@@ -772,7 +804,7 @@ def render_cpu_idiom_sheet(
             )
 
     fam = family.lower()
-    if any(k in fam for k in ("compress", "lz4", "codec", "parse", "hash", "search")):
+    if "lz4" in fam:
         lines.append(
             "- Codec / Matchfinder Specialization: Distinguish (a) incompressible scanning (skip/step acceleration + branchless tag reject), "
             "(b) hash-chain / match-table probing (bound table footprint to target L1D/L2 or overlap independent probes), and "

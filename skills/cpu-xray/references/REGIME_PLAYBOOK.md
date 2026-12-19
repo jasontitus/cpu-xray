@@ -1,4 +1,4 @@
-# CPU X-Ray 5-Regime Optimization Playbook
+# CPU X-Ray Optimization Playbook
 
 Reference sheet for translating `cpu-xray analyze` / `dossier` regimes into concrete Rust, C, and C++ transformations.
 These signatures generate hypotheses, not measured bottleneck diagnoses. Confirm exact build/symbol provenance and test each transform with equal-work timings. Static capacity tiers do not establish cache-miss rates; calibrated host latencies are separate evidence.
@@ -6,8 +6,13 @@ Function-wide `max_simd_bits` is not loop evidence. Use `loop_max_simd_bits`; a 
 
 ---
 
+Start with repeated work and layout. For pairwise comparisons, test sorting or indexing.
+For invariant call arguments, inspect the caller and check for aliasing, writes and side effects
+before reusing results. A large load index scale suggests loop interchange or blocking.
+Low process IPC warrants more profiling and cannot identify a specific cache miss.
+
 ## 1. `SERIAL_DEPENDENCY_LATENCY_BOUND`
-**Signature:** `has_loop_carried_load_chain == True` or `has_loop_carried_cursor_chain == True` or `mca.dependency_stall_ratio >= 1.65x`, while `cache_residency_tier == "L1D_RESIDENT"`.
+**Signature:** `has_loop_carried_load_chain == True` or `has_loop_carried_cursor_chain == True` or `mca.dependency_stall_ratio >= 1.65x`, or dependent gathers when the cache hypothesis does not take precedence.
 - **Why naive edits fail:** Out-of-order cores (8-wide M2, 10-wide M4, 6-wide Zen 4) have idle ALU pipes waiting on the critical register/load chain. Deleting off-critical-path instructions produces `0%` speedup.
 - **High-leverage transforms:**
   - **Scalar reductions:** Split `acc` into `4` independent accumulators (`acc0, acc1, acc2, acc3`) and combine after the loop.
@@ -28,7 +33,7 @@ Function-wide `max_simd_bits` is not loop evidence. Use `loop_max_simd_bits`; a 
 ---
 
 ## 3. `BRANCH_MISPREDICT_OR_BOUNDS_BOUND`
-**Signature:** `loop_cond_branches >= 4` with low `csel`/`cmov`, or `loop_bounds_check_edges > 0` (`STATIC_LOOP_BOUNDS_CHECKS`).
+**Signature:** At least four internal branches in one loop and more than twice as many as selects, or at least two bounds-check edges (`STATIC_LOOP_BOUNDS_CHECKS`).
 - **High-leverage transforms:**
   - **Eliminate Rust `panic_bounds_check` in loops:**
     - Use `slice.chunks_exact(64)` / `chunks_exact_mut(64)` for fixed-stride loops.
@@ -51,13 +56,13 @@ Function-wide `max_simd_bits` is not loop evidence. Use `loop_max_simd_bits`; a 
     }
     ```
 - **When `unsafe` / C intrinsics are allowed:**
-  - **AArch64 NEON:** `vld1q_u8`, `vcmeqq_u8` + `vshrn_n_u16` (`4`-bit per byte bitmask in a `u64` — faster than horizontal reductions!), `vqtbl1q_u8` (`16B` register LUT).
+  - **AArch64 NEON:** `vld1q_u8`, `vceqq_u8` + `vshrn_n_u16` (`4`-bit per byte bitmask in a `u64` — faster than horizontal reductions!), `vqtbl1q_u8` (`16B` register LUT).
   - **x86-64 AVX2:** `_mm256_loadu_si256`, `_mm256_cmpeq_epi8` + `_mm256_movemask_epi8` + `_tzcnt_u32`, `_mm256_shuffle_epi8`.
 
 ---
 
 ## 5. `SIMD_OR_MEMORY_BANDWIDTH_BOUND`
-**Signature:** `loop_max_simd_bits >= 128`, `dep_stall_ratio <= 1.25x`, `loop_bounds_check_edges == 0`.
+**Signature:** `loop_max_simd_bits >= 128` when higher-priority findings do not apply.
 - **High-leverage transforms:**
   - **Fuse multi-pass traversals:** Never write an intermediate plane/tile buffer to DRAM/L2 only to re-read it in the next pass; fuse classify + shuffle or checksum + copy in `32–64 KiB` L1D-sized chunks.
   - **Eliminate stack spills (`STACK_FRAME_TRAFFIC_OR_SPILLS`):** Move large stack arrays (`[u16; 1024]`) or cold fallback setup across an `#[inline(never)]` call boundary so register allocation in the hot loop stays spill-free.

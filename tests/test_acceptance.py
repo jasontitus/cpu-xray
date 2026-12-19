@@ -28,6 +28,10 @@ def evidence(**changes):
     return replace(result, **changes)
 
 
+def controlled(**changes):
+    return evidence(rounds=6, controls=[{}, {}], hardware_gate={"passed": True}, **changes)
+
+
 def sample(label, cycles, wall=100, **changes):
     result = profiler.ExecSample(label, 0, wall, cycles, cycles * 2, 2, 0.95, 0, 1,
                                  pmu_ok=True, residency_known=True)
@@ -198,7 +202,7 @@ class TestSelectedCandidate(unittest.TestCase):
     def test_noisy_apparent_winner_cannot_displace_accepted_variant(self):
         bad = diff_tester.DiffTestVerdict(ok=True, parity_passed=True, bug_category="NONE", diagnostic_summary="ok",
                                         abba_result=evidence(cycle_reduction_ratio=2, noise_cv_pct=10))
-        good = replace(bad, abba_result=evidence(cycle_reduction_ratio=1.2))
+        good = replace(bad, abba_result=controlled(cycle_reduction_ratio=1.2))
         with patch.object(autotuner, "run_differential_micro_fuzz", side_effect=[bad, good]):
             result = self.sweep(baseline_standalone_file=self.source)
         self.assertEqual(result.winning_label, "second")
@@ -210,7 +214,7 @@ class TestSelectedCandidate(unittest.TestCase):
     def test_selected_failing_candidate_cannot_inherit_other_parity(self):
         failed = diff_tester.DiffTestVerdict(ok=False, parity_passed=False, bug_category="PANIC_OR_CRASH", diagnostic_summary="crash")
         passing = diff_tester.DiffTestVerdict(ok=True, parity_passed=True, bug_category="NONE", diagnostic_summary="ok",
-                                           abba_result=evidence(verdict="NEAR_PARITY"))
+                                           abba_result=controlled(verdict="NEAR_PARITY"))
         with patch.object(autotuner, "run_differential_micro_fuzz", side_effect=[failed, passing]):
             result = self.sweep(baseline_standalone_file=self.source)
         self.assertIsNone(result.winning_label)
@@ -230,7 +234,7 @@ class TestSelectedCandidate(unittest.TestCase):
 
     def test_build_only_cannot_prove_correctness(self):
         with patch.object(autotuner, "_run_project_command", side_effect=self.build_candidate), patch.object(
-            autotuner, "run_abba_comparison", return_value=evidence()
+            autotuner, "run_abba_comparison", return_value=controlled()
         ):
             result = self.sweep(build_cmd="build", baseline_bench_cmd="base", candidate_bench_cmd="cand", fixed_work=True)
         self.assertFalse(result.parity_passed)
@@ -239,7 +243,7 @@ class TestSelectedCandidate(unittest.TestCase):
 
     def test_project_selection_filters_acceptance_without_touching_source(self):
         with patch.object(autotuner, "_run_project_command", side_effect=self.build_candidate), patch.object(
-            autotuner, "run_abba_comparison", side_effect=[evidence(cycle_reduction_ratio=3, min_pcore_share=0.88), evidence()]
+            autotuner, "run_abba_comparison", side_effect=[controlled(cycle_reduction_ratio=3, min_pcore_share=0.88), controlled()]
         ):
             result = self.sweep(test_cmd="test", build_cmd="build", baseline_bench_cmd="base", candidate_bench_cmd="cand", fixed_work=True)
         self.assertEqual(result.winning_label, "second")
@@ -249,7 +253,7 @@ class TestSelectedCandidate(unittest.TestCase):
 
     def test_repeated_variant_labels_keep_evidence_with_exact_code(self):
         self.response = self.response.replace('"second"', '"default"')
-        passed = diff_tester.DiffTestVerdict(ok=True, parity_passed=True, bug_category="NONE", diagnostic_summary="ok", abba_result=evidence())
+        passed = diff_tester.DiffTestVerdict(ok=True, parity_passed=True, bug_category="NONE", diagnostic_summary="ok", abba_result=controlled())
         failed = replace(passed, parity_passed=False, abba_result=None)
         with patch.object(autotuner, "run_differential_micro_fuzz", side_effect=[passed, failed]):
             result = self.sweep(baseline_standalone_file=self.source)
@@ -267,13 +271,13 @@ class TestApplicationPaths(unittest.TestCase):
         spec.loader.exec_module(cls.driver)
 
     def test_cli_and_llm_only_apply_fully_accepted_candidate(self):
-        cases = [None, evidence(verdict="NEAR_PARITY"), evidence(min_pcore_share=0.89),
-                 evidence(noise_cv_pct=9), evidence(pmu_ok=False), evidence(residency_known=False),
-                 evidence(quiet_for_timing=False), evidence(fixed_work=False), evidence(ok=False), evidence()]
+        cases = [None, evidence(), controlled(verdict="NEAR_PARITY"), controlled(min_pcore_share=0.89),
+                 controlled(noise_cv_pct=9), controlled(pmu_ok=False), controlled(residency_known=False),
+                 controlled(quiet_for_timing=False), controlled(fixed_work=False), controlled(ok=False), controlled()]
         for entry in ("cli", "llm"):
             for measurement in cases:
                 for parity in (False, True):
-                    accepted = profiler.accepts_optimization(measurement, parity_passed=parity)
+                    accepted = profiler.accepts_autotune_winner(measurement, parity_passed=parity)
                     with self.subTest(entry=entry, measurement=measurement, parity=parity), tempfile.TemporaryDirectory() as td, ExitStack() as stack:
                         source = Path(td) / "lib.rs"
                         source.write_text("old\n")
@@ -293,7 +297,7 @@ class TestApplicationPaths(unittest.TestCase):
                         else:
                             stack.enter_context(patch.object(module, "build_llm_optimization_prompt", return_value="prompt"))
                             stack.enter_context(patch.object(module, "call_chat_completions", return_value="reply"))
-                            stack.enter_context(patch.object(sys, "argv", ["driver", str(source), "--function", "f", "--turns", "1", "--apply-winner"]))
+                            stack.enter_context(patch.object(sys, "argv", ["driver", str(source), "--function", "f", "--turns", "1", "--apply-winner", "--baseline-file", str(source), "--api-base", "http://localhost:8080"]))
                             rc = module.main()
                         self.assertEqual(source.read_text(), "new\n" if accepted else "old\n")
                         self.assertEqual(rc, 0 if accepted else 2)

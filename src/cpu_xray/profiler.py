@@ -148,6 +148,7 @@ class ExecSample:
     batch: int = 1
     output_mismatch: bool = False
     failed_member_index: int | None = None
+    child_cpu_ms: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -190,6 +191,7 @@ class ABBAResult:
     # Sequential-stopping record when max_rounds is set; acceptance then also
     # requires its Bonferroni-corrected decision to be "gain".
     sequential: dict[str, Any] | None = None
+    hardware_gate: dict[str, Any] = field(default_factory=dict)
 
     def compute_uncertainty(self) -> dict[str, Any]:
         """Refresh paired-round diagnostics without changing the existing acceptance gates.
@@ -354,7 +356,8 @@ def cpu_time_nonregression_gate(result: ABBAResult | None, *, hunt_saw_pmu: bool
 
 
 def accepts_optimization(result: ABBAResult | None, *, parity_passed: bool) -> bool:
-    """Single fail-closed gate for applying the selected, correctness-checked candidate."""
+    """Check the hardware result. Uncontrolled runs are point-estimate screens only."""
+    gate = getattr(result, "hardware_gate", None)
     return bool(
         parity_passed is True
         and result is not None
@@ -365,9 +368,17 @@ def accepts_optimization(result: ABBAResult | None, *, parity_passed: bool) -> b
         and result.residency_known
         and result.min_pcore_share is not None
         and 0.90 <= result.min_pcore_share <= 1.0
-        and 0.0 <= result.noise_cv_pct <= 8.0
+        and math.isfinite(result.noise_cv_pct) and result.noise_cv_pct >= 0
+        and (gate.get("passed") is True if gate else result.noise_cv_pct <= 8.0)
         and result.quiet_for_timing
     )
+
+
+def accepts_autotune_winner(result: ABBAResult | None, *, parity_passed: bool) -> bool:
+    """Never expose or apply code from an uncontrolled point-estimate screen."""
+    return bool(accepts_optimization(result, parity_passed=parity_passed)
+                and result.rounds >= 5 and len(result.controls) == 2
+                and result.hardware_gate.get("passed") is True)
 
 
 def _positive_finite(value: Any) -> bool:
@@ -509,10 +520,10 @@ def uncertainty_supports_gain(result: ABBAResult) -> bool:
 
 
 def _exec_runner(cmd: list[str], timeout_s: float, *, cwd: str | Path | None = None,
-                 env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+                 env: dict[str, str] | None = None, text: bool = True) -> subprocess.CompletedProcess:
     """Own and clean the workload group on completion, timeout, or interruption."""
     with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          text=True, start_new_session=True, cwd=cwd, env=env) as proc:
+                          text=text, start_new_session=True, cwd=cwd, env=env) as proc:
         try:
             stdout, stderr = proc.communicate(timeout=timeout_s)
         finally:
@@ -657,7 +668,8 @@ def exec_with_counters(
         energy_mj=(round(float(raw["energy_nj"]) / 1e6, 3)
                    if raw.get("energy_valid") is True and raw.get("energy_nj") is not None else None),
         peak_rss_mb=round(float(raw.get("peak_phys_footprint_bytes", 0)) / (1024.0 * 1024.0), 2),
-        pmu_ok=raw.get("pmu_ok") is True,
+        child_cpu_ms=float(raw.get("child_cpu_ns", 0)) / 1e6,
+        pmu_ok=raw.get("pmu_ok") is True and not raw.get("child_cpu_ns"),
         residency_known=raw.get("residency_known") is True,
         task_clock_ms=(float(raw["task_clock_ns"]) / 1e6
                        if isinstance(raw.get("task_clock_ns"), (int, float)) and raw["task_clock_ns"] > 0 else None),
@@ -829,7 +841,7 @@ def exec_batch(
         minor_faults=total("minor_faults"), major_faults=total("major_faults"),
         voluntary_ctx_switches=total("voluntary_ctx_switches"),
         involuntary_ctx_switches=total("involuntary_ctx_switches"),
-        stdin_redirected=first.stdin_redirected, batch=batch,
+        stdin_redirected=first.stdin_redirected, batch=batch, child_cpu_ms=total("child_cpu_ms"),
     )
 
 
@@ -1028,6 +1040,49 @@ def sequential_look_schedule(min_rounds: int, max_rounds: int) -> list[int]:
     return sorted(set(looks))
 
 
+def _hardware_intervals(base: list[ExecSample], cand: list[ExecSample], confidence: float = 0.95) -> dict[str, Any]:
+    intervals = {}
+    for name, attr in (("cycles", "cycles"), ("wall", "wall_ms")):
+        logs = round_log_ratios(base, cand, attr)
+        interval = t_interval_on_logs(logs, confidence) if len(logs) * 2 == len(base) == len(cand) else None
+        if not interval or not all(_positive_finite(interval[key]) for key in ("lower", "upper", "ratio")):
+            return {}
+        intervals[name] = interval
+    return intervals
+
+
+def _aa_resolution(result: ABBAResult) -> float | None:
+    if not result.uncertainty.get("available"):
+        return None
+    base, cand = [], []
+    for i, sample in enumerate(result.samples):
+        arm = base if (i % 4 in (0, 3)) == (i // 4 % 2 == 0) else cand
+        arm.append(sample)
+    intervals = _hardware_intervals(base, cand)
+    return max((max(1 - v["lower"], v["upper"] - 1) for v in intervals.values()), default=None)
+
+
+def _hardware_gate(result: ABBAResult, base: list[ExecSample], cand: list[ExecSample],
+                   threshold: float) -> dict[str, Any]:
+    """Charge the worse of both A/A windows and both metrics to the required gain."""
+    confidence = (result.sequential or {}).get("per_look_confidence", 0.95)
+    intervals = _hardware_intervals(base, cand, confidence)
+    resolutions = [_aa_resolution(c) for c in result.controls]
+    resolution = max(resolutions) if len(resolutions) == 2 and None not in resolutions else None
+    required = max(threshold, 1 + (resolution or 0))
+    wall_required = max(1.01, 1 + (resolution or 0))
+    valid_controls = resolution is not None and resolution <= 0.25 and all(
+        c.ok and c.fixed_work and c.pmu_ok and c.residency_known and c.quiet_for_timing
+        and c.min_pcore_share is not None and 0.9 <= c.min_pcore_share <= 1
+        for c in result.controls)
+    passed = bool(valid_controls and result.ok and result.verdict == "VERIFIED_FASTER"
+                  and result.uncertainty.get("available") and intervals
+                  and intervals["cycles"]["lower"] >= required and intervals["wall"]["lower"] >= wall_required
+                  and (not result.sequential or result.sequential["decision"] == "gain"))
+    return dict(intervals, confidence=confidence, aa_resolution=resolution, controls_valid=valid_controls,
+                cycles_required=required, wall_required=wall_required, passed=passed)
+
+
 def _sequential_decision(base: list[ExecSample], cand: list[ExecSample], samples: list[ExecSample], *,
                          confidence: float, threshold: float, aa_resolution: float | None = None,
                          min_wall_point: float = 1.01, steal: float | None = None) -> dict[str, Any]:
@@ -1045,8 +1100,9 @@ def _sequential_decision(base: list[ExecSample], cand: list[ExecSample], samples
     pmu = all(sample.pmu_ok and sample.cycles > 0 for sample in samples)
     primary = "cycles" if pmu else "task_clock_ms"
     # Without a PMU the CPU-time gate also scales its bar for hypervisor steal; so must the look.
-    bar = threshold if pmu else max(threshold, 1.0 + (aa_resolution or 0.0)) * steal_bar_factor(steal)
-    metrics = {primary: bar, "wall_ms": 1.0}
+    bar = max(threshold, 1.0 + (aa_resolution or 0.0)) * (1 if pmu else steal_bar_factor(steal))
+    metrics = {primary: bar, "wall_ms": max(min_wall_point, 1 + aa_resolution)
+               if pmu and aa_resolution is not None else 1.0}
     intervals: dict[str, Any] = {}
     for attribute in metrics:
         logs = round_log_ratios(base, cand, attribute)
@@ -1219,9 +1275,13 @@ def _run_abba_comparison_inner(
             baseline_argv, baseline_argv, rounds=rounds, warmup=warmup, cwd=cwd,
             baseline_label=f"{phase}_baseline_A", candidate_label=f"{phase}_baseline_B",
             fixed_work=True, timeout_s=timeout_s, pin_cpu=pin_cpu, env=env,
-            clean_outputs=clean_outputs, stdin_path=stdin_path, batch=batch,
+            clean_outputs=clean_outputs, stdin_path=stdin_path, batch=batch, wait_quiet_s=wait_quiet_s,
         )
         controls.append(result)
+        # With complete hardware rounds, retain the candidate's interval even
+        # when drift is too large for acceptance. Short screens use legacy limits.
+        if rounds >= 5 and result.ok and result.pmu_ok:
+            return True
         passed = (
             result.ok and result.pmu_ok and result.residency_known
             and result.quiet_for_timing and result.min_pcore_share is not None
@@ -1266,6 +1326,9 @@ def _run_abba_comparison_inner(
         return passed
 
     if control and not run_control("before"):
+        if controls[0].verdict == "CHILD_CPU_UNACCOUNTED":
+            return failed([], 0, "macOS counters exclude child work. Run the executable directly.",
+                          "CHILD_CPU_UNACCOUNTED")
         return failed([], 0, "Candidate was not measured: baseline A/A control failed", "CONTROL_FAILED")
 
     if warmup:
@@ -1334,7 +1397,8 @@ def _run_abba_comparison_inner(
             look = _sequential_decision(base_samples, cand_samples, samples,
                                         confidence=sequential["per_look_confidence"],
                                         threshold=min_meaningful_speedup,
-                                        aa_resolution=(cpu_controls.get("before") or {}).get("t_resolution"),
+                                        aa_resolution=(_aa_resolution(controls[0]) if controls and not cpu_controls
+                                                       else (cpu_controls.get("before") or {}).get("t_resolution")),
                                         steal=look_steal)
             look["rounds"] = r
             sequential["looks"].append(look)
@@ -1395,9 +1459,13 @@ def _run_abba_comparison_inner(
     if not fixed_work:
         verdict = "FIXED_WORK_UNCONFIRMED"
         warnings.append("Equal fixed work must be confirmed; fixed-duration workloads are not comparable.")
+    elif any(sample.child_cpu_ms > 0 for sample in samples):
+        pmu_ok = False
+        verdict = "CHILD_CPU_UNACCOUNTED"
+        warnings.append("macOS process counters exclude child CPU work. Benchmark the executable directly.")
     elif not pmu_ok or not residency_known:
         verdict = "HARDWARE_EVIDENCE_UNAVAILABLE"
-    elif not quiet or min_pcore < 0.90 or cv_pct > 8.0:
+    elif not quiet or min_pcore < 0.90 or (cv_pct > 8.0 and not (control and rounds >= 5)):
         verdict = "NOISY_OR_ECORE_DRIFT"
     elif eff_speedup >= min_meaningful_speedup and wall_speedup >= 1.01:
         verdict = "VERIFIED_FASTER"
@@ -1469,4 +1537,14 @@ def _run_abba_comparison_inner(
                                  and interval["upper"] > 1.0 - resolution)):
                 result.cpu_time_evidence["verdict"] = "CPU_TIME_WITHIN_CONTROL_NOISE"
     result.compute_uncertainty()
+    if control and rounds >= 5 and result.ok and result.pmu_ok:
+        gate = _hardware_gate(result, base_samples, cand_samples, min_meaningful_speedup)
+        result.hardware_gate = gate
+        if not gate["controls_valid"]:
+            result.ok = False
+            result.verdict = "CONTROL_FAILED"
+            result.warnings.append("A/A controls lack valid quiet hardware evidence or paired drift exceeds 25%.")
+        elif result.verdict == "VERIFIED_FASTER" and not gate["passed"]:
+            result.verdict = "UNCERTAINTY"
+            result.warnings.append("Paired Student-t lower bounds did not clear the required gain.")
     return result
