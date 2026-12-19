@@ -83,6 +83,14 @@ def main():
     # CPython >=3.12 cProfile uses interpreter-wide monitoring; thread_time
     # cannot be combined across callbacks running on different threads.
     use_cprofile = sys.implementation.name == "cpython" and sys.version_info < (3, 12)
+    if not use_cprofile:
+        # Python 3.15 deprecates profile, but profiling.tracing has the same
+        # thread scope as cProfile. Limit the exception to our own import.
+        import warnings
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message="^The profile module is deprecated",
+                                    category=DeprecationWarning)
+            import profile
     provenance = {"interpreter": sys.executable,
                   "python_version": ".".join(map(str, sys.version_info[:3])),
                   "implementation": sys.implementation.name, "backend": "cProfile" if use_cprofile else "profile",
@@ -109,7 +117,6 @@ def main():
     if use_cprofile:
         profiler = cProfile.Profile(timer=time.thread_time)
     else:
-        import profile
         # Public runcall installs sys.setprofile only on the calling thread.
         profiler = profile.Profile(timer=time.thread_time, bias=0)
     try:
