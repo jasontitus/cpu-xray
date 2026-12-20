@@ -1,1 +1,7 @@
-{"function": "sum_matrix", "args": [], "lesson": "cache-hostile traversal; instruction counts barely change"}
+{
+  "function": "sum_matrix",
+  "args": [],
+  "lesson": "cache-hostile traversal; instruction counts barely change",
+  "expected_regime": "STRIDED_ACCESS_LAYOUT",
+  "advice_keyword": "loop interchange"
+}

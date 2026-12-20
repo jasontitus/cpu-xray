@@ -25,7 +25,7 @@ from .hotspot import HotspotReport, discover_hotspots_live
 from .profiler import ABBAResult, _exec_runner, run_abba_comparison
 from .diff_tester import (
     _capacity_provenance, _c_case_declarations, _edge_corpora,
-    _exact_capacity_checks, _probe,
+    _exact_capacity_checks, _probe, _stress_lengths, _c_stress_mode, _SANITIZER_FLAGS,
 )
 
 
@@ -71,6 +71,9 @@ def _render_c_api_driver(
         for h in headers
     )
     capacity_expr = str(output_capacity) if output_capacity is not None else "IN_LEN * 2 + 4096"
+    stress_cap = str(output_capacity) if output_capacity is not None else "n * 2 + 4096"
+    stress = _c_stress_mode("byte_transform", output_capacity,
+                            f"run_single_case_ex(name, inp, n, stdout, {stress_cap}, (uint8_t)seed, offset, 0, NULL, NULL, NULL)")
     verify_block = ""
     if verify_call_expr:
         verify_block = f"""
@@ -130,14 +133,22 @@ static int run_single_case_ex(const char *name, const uint8_t *RAW_IN, size_t IN
                               size_t OUT_CAP, uint8_t fill, size_t in_off, size_t out_off,
                               uint8_t **saved_out, int64_t *saved_ret, uint64_t *saved_fnv) {{
     if (in_off > 15 || out_off > 15 || OUT_CAP > SIZE_MAX - 128 || IN_LEN > SIZE_MAX - 128) return 8;
-    uint8_t *in_backing = (uint8_t *)malloc(IN_LEN + 96);
+    size_t in_pre = 32u + in_off;
+    uint8_t *in_backing = (uint8_t *)malloc(in_pre + IN_LEN);
     uint8_t *backing = (uint8_t *)malloc(OUT_CAP + 96);
     if (!in_backing || !backing) {{ free(in_backing); free(backing); return 2; }}
-    size_t in_pad = (16u - (size_t)(((uintptr_t)in_backing + 32u) & 15u)) & 15u;
-    size_t in_pre = 32u + in_pad + in_off;
+    int exact_in_end = 1;
+    if ((((uintptr_t)in_backing + in_pre) & 15u) != in_off) {{
+        free(in_backing);
+        in_backing = (uint8_t *)malloc(IN_LEN + 96);
+        if (!in_backing) {{ free(backing); return 2; }}
+        size_t in_pad = (16u - (size_t)(((uintptr_t)in_backing + 32u) & 15u)) & 15u;
+        in_pre = 32u + in_pad + in_off;
+        exact_in_end = 0;
+    }}
     memset(in_backing, 0xDE, in_pre);
     if (IN_LEN) memcpy(in_backing + in_pre, RAW_IN, IN_LEN);
-    memset(in_backing + in_pre + IN_LEN, 0xEF, 32);
+    if (!exact_in_end) memset(in_backing + in_pre + IN_LEN, 0xEF, 32);
     const uint8_t *IN = in_backing + in_pre;
 
     size_t out_pad = (16u - (size_t)(((uintptr_t)backing + 32u) & 15u)) & 15u;
@@ -154,10 +165,12 @@ static int run_single_case_ex(const char *name, const uint8_t *RAW_IN, size_t IN
             free(in_backing); free(backing); return 4;
         }}
     }}
-    for (size_t i = 0; i < 32; i++) {{
-        if (in_backing[in_pre + IN_LEN + i] != 0xEF) {{
-            fprintf(stderr, "CANARY_OOB case=%s stage=input_post len=%zu\\n", name, IN_LEN);
-            free(in_backing); free(backing); return 4;
+    if (!exact_in_end) {{
+        for (size_t i = 0; i < 32; i++) {{
+            if (in_backing[in_pre + IN_LEN + i] != 0xEF) {{
+                fprintf(stderr, "CANARY_OOB case=%s stage=input_post len=%zu\\n", name, IN_LEN);
+                free(in_backing); free(backing); return 4;
+            }}
         }}
     }}
     if (IN_LEN && memcmp(IN, RAW_IN, IN_LEN) != 0) {{
@@ -296,7 +309,7 @@ int main(int argc, char **argv) {{
         }}
         return 0;
     }}
-
+{stress}
     if (strcmp(mode, "verify") == 0) {{
         for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {{
             if (argc > 4 && strcmp(argv[4], cases[i].name)) continue;
@@ -404,6 +417,7 @@ def _compile_driver(
     sealed_manifest: dict[str, Any] | None = None,
     sealed_replacements: dict[str, Path] | None = None,
     driver_defines: list[str] | None = None,
+    sanitize: bool = False,
     timeout: float = 45.0,
 ) -> tuple[bool, str]:
     """Compile one generated driver plus implementation sources into a binary.
@@ -427,6 +441,8 @@ def _compile_driver(
 
     compile_timeout = max(1.0, float(timeout))
     if sealed_manifest is not None:
+        if sanitize:
+            raise ValueError("Cannot change the flags of a sealed compilation")
         if sealed_manifest.get("mode") != "objects":
             raise ValueError("driver-linked c-harness/sequence requires an objects-mode sealed compilation (mode='objects')")
         if extra_cflags:
@@ -556,6 +572,10 @@ def _compile_driver(
         *(driver_defines or []),
         *inc_flags,
     ]
+    if sanitize:
+        lib_flags.extend(_SANITIZER_FLAGS)
+        driver_flags.extend(_SANITIZER_FLAGS)
+        link_flags = [*(link_flags or []), "-fsanitize=address,undefined"]
     env = _sanitized_env(environment) if environment is not None else None
 
     # Compile via `.o` object files in `out_bin.parent` so macOS `atos -i` / `sample` retain full DWARF inline info!
@@ -596,6 +616,7 @@ def _compile_harness_binary(
     *,
     sealed_manifest: dict[str, Any] | None = None,
     sealed_replacements: dict[str, Path] | None = None,
+    sanitize: bool = False,
     timeout: float = 45.0,
 ) -> tuple[bool, str]:
     return _compile_driver(
@@ -605,7 +626,7 @@ def _compile_harness_binary(
         ),
         out_bin.name, sources, include_dirs, out_bin, extra_cflags=extra_cflags,
         sealed_manifest=sealed_manifest, sealed_replacements=sealed_replacements,
-        timeout=timeout,
+        timeout=timeout, sanitize=sanitize,
     )
 
 def run_c_api_harness(
@@ -891,6 +912,44 @@ def run_c_api_harness(
             return failure("CANDIDATE_BENCHMARK_" + (category or "EXEC_FAILED"), error or "Missing benchmark verification")
         if not verify_call_expr and bench_base != bench_cand:
             return failure("VALUE_MISMATCH", "Outputs differ on the benchmark corpus.")
+
+        expected_stress = [f"seeded_{n}" for n in _stress_lengths("byte_transform", output_capacity)]
+        reference = None
+        capacity_prov["sanitizers"] = [] if sealed_manifest else ["address", "undefined"]
+        for role, binary, inputs, edges, bench in (
+            ("BASELINE", base_bin, src_list, d_base, bench_base),
+            ("CANDIDATE", cand_bin, cand_list, d_cand, bench_cand),
+        ):
+            stress, category, error = _probe(binary, ["stress"], timeout_seconds, env=run_env)
+            if category or [row["case"] for row in stress] != expected_stress:
+                return failure(role + "_" + (category or "EXEC_FAILED"), error or "Incomplete seeded cases")
+            if reference is None:
+                reference = stress
+            elif not verify_call_expr and stress != reference:
+                case = next(r["case"] for r, actual in zip(reference, stress) if r != actual)
+                return failure("VALUE_MISMATCH", f"Outputs differ on {case}")
+            # Sealed comparisons must retain their exact compiler and flags.
+            if sealed_manifest is not None:
+                continue
+            instrumented = td / (binary.name + "_sanitized")
+            try:
+                built, detail = _compile_harness_binary(
+                    inputs, inc_list, hdrs, call_expr, verify_call_expr, instrumented,
+                    extra_cflags, output_capacity, sanitize=True, timeout=timeout_seconds,
+                )
+            except (OSError, UnicodeError, subprocess.TimeoutExpired) as exc:
+                return failure(role + "_SANITIZER_BUILD_FAILED", str(exc))
+            if not built:
+                return failure(role + "_SANITIZER_BUILD_FAILED", detail)
+            san_checks: list[tuple[str, list[dict[str, Any]]]] = [("verify", edges), ("stress", stress), ("verify_bench", bench)]
+            if check_unaligned:
+                san_checks.append(("verify_unaligned", u_base if role == "BASELINE" else u_cand))
+            for mode, wanted in san_checks:
+                checked, category, error = _probe(instrumented, [mode, corpus_str], timeout_seconds)
+                if category or (not verify_call_expr and checked != wanted) or (
+                        [r["case"] for r in checked] != [r["case"] for r in wanted]):
+                    return failure(role + "_SANITIZER_FAILED", error or f"Instrumented {mode} output differs")
+        capacity_prov["seeded_inputs"] = expected_stress
 
         # Calibrate iteration count so each ABBA child takes ~120–250 ms (far above process-spawn overhead)
         corpus_bytes = next((int(r["in"]) for r in d_base if r.get("case") == "corpus"), 262144)

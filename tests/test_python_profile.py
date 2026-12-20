@@ -191,6 +191,11 @@ class TestPythonProfileExecution(unittest.TestCase):
         if sys.version_info >= (3, 11):
             self.profile(["-P", "-c", "import sys; assert sys.flags.safe_path; assert '' not in sys.path"])
 
+    def test_target_deprecation_still_fails_under_werror(self):
+        code = "import warnings; warnings.warn('The profile module is deprecated by target', DeprecationWarning)"
+        with self.assertRaisesRegex(RuntimeError, "DeprecationWarning: The profile module is deprecated by target"):
+            self.profile(["-Werror", "-c", code])
+
     def test_environment_and_safe_path_flags(self):
         with TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()

@@ -75,6 +75,41 @@ def _c_case_declarations() -> str:
     return "\n".join(declarations) + "\nstatic const struct { const char *name; const uint8_t *ptr; size_t len; } cases[] = {\n" + ",\n".join(entries) + "\n};"
 
 
+def _stress_lengths(abi: str, capacity: int | None) -> tuple[int, ...]:
+    # An explicit transform capacity may only cover the original small inputs.
+    sizes = (1, 16, 31, 65, 127, 511)
+    return sizes if capacity is not None and abi == "byte_transform" else sizes + (4097, 131071)
+
+
+_SANITIZER_FLAGS = ("-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-fno-omit-frame-pointer")
+
+
+def _c_stress_mode(abi: str, output_capacity: int | None, probe_call: str) -> str:
+    """Exercise varied alignment with the input ending at the allocation boundary."""
+    return f"""
+    if (!strcmp(mode, "stress")) {{
+        const size_t lengths[] = {{{','.join(map(str, _stress_lengths(abi, output_capacity)))}}};
+        uint32_t seed = 0xbadc0de;
+        for (size_t i = 0; i < sizeof(lengths) / sizeof(*lengths); ++i) {{
+            size_t n = lengths[i], offset = i % 4;
+            uint8_t *raw = (uint8_t *)malloc(n + offset);
+            if (!raw) return 8;
+            uint8_t *inp = raw + offset;
+            for (size_t j = 0; j < n; ++j) {{
+                seed = seed * 1664525u + 1013904223u;
+                inp[j] = (uint8_t)(seed >> 24);
+            }}
+            char name[32];
+            snprintf(name, sizeof(name), "seeded_%zu", n);
+            int rc = {probe_call};
+            free(raw);
+            if (rc) return rc;
+        }}
+        return 0;
+    }}
+"""
+
+
 def _synthesize_c_diff_driver(function_name: str, abi: str, output_capacity: int | None = None) -> str:
     cap = str(output_capacity) if output_capacity is not None else "n * 2 + 4096"
     if abi == "byte_reduce":
@@ -95,14 +130,22 @@ def _synthesize_c_diff_driver(function_name: str, abi: str, output_capacity: int
 static int probe_ex(const char *name, const uint8_t *raw_inp, size_t n, size_t cap, uint8_t fill,
                     size_t in_off, size_t out_off, int emit, uint8_t **saved_out, size_t *saved_ret, uint64_t *saved_val) {{
     if (in_off > 15 || out_off > 15 || cap > SIZE_MAX - 128 || n > SIZE_MAX - 128) return 8;
-    uint8_t *in_backing = (uint8_t *)malloc(n + 96);
+    size_t in_pre = 32u + in_off;
+    uint8_t *in_backing = (uint8_t *)malloc(in_pre + n);
     uint8_t *buf = (uint8_t *)malloc(cap + 96);
     if (!in_backing || !buf) {{ free(in_backing); free(buf); return 8; }}
-    size_t in_pad = (16u - (size_t)(((uintptr_t)in_backing + 32u) & 15u)) & 15u;
-    size_t in_pre = 32u + in_pad + in_off;
+    int exact_in_end = 1;
+    if ((((uintptr_t)in_backing + in_pre) & 15u) != in_off) {{
+        free(in_backing);
+        in_backing = (uint8_t *)malloc(n + 96);
+        if (!in_backing) {{ free(buf); return 8; }}
+        size_t in_pad = (16u - (size_t)(((uintptr_t)in_backing + 32u) & 15u)) & 15u;
+        in_pre = 32u + in_pad + in_off;
+        exact_in_end = 0;
+    }}
     memset(in_backing, 0xDE, in_pre);
     if (n) memcpy(in_backing + in_pre, raw_inp, n);
-    memset(in_backing + in_pre + n, 0xEF, 32);
+    if (!exact_in_end) memset(in_backing + in_pre + n, 0xEF, 32);
     const uint8_t *inp = in_backing + in_pre;
 
     size_t out_pad = (16u - (size_t)(((uintptr_t)buf + 32u) & 15u)) & 15u;
@@ -118,10 +161,12 @@ static int probe_ex(const char *name, const uint8_t *raw_inp, size_t n, size_t c
             free(in_backing); free(buf); return 4;
         }}
     }}
-    for (size_t i = 0; i < 32; i++) {{
-        if (in_backing[in_pre + n + i] != 0xEF) {{
-            fprintf(stderr, "CANARY_OOB case=%s stage=input_post cap=%zu\\n", name, cap);
-            free(in_backing); free(buf); return 4;
+    if (!exact_in_end) {{
+        for (size_t i = 0; i < 32; i++) {{
+            if (in_backing[in_pre + n + i] != 0xEF) {{
+                fprintf(stderr, "CANARY_OOB case=%s stage=input_post cap=%zu\\n", name, cap);
+                free(in_backing); free(buf); return 4;
+            }}
         }}
     }}
     if (n && memcmp(inp, raw_inp, n) != 0) {{
@@ -196,6 +241,7 @@ int main(int argc, char **argv) {{
         }}
         return 0;
     }}
+{_c_stress_mode(abi, output_capacity, f"probe_ex(name, inp, n, {cap}, (uint8_t)seed, offset, 0, 1, NULL, NULL, NULL)")}
     if (!strcmp(mode, "bench") || !strcmp(mode, "verify_bench")) {{
         size_t n = 65536;
         uint8_t *inp = (uint8_t *)malloc(n);
@@ -309,6 +355,21 @@ fn main() {{
         }}
         return;
     }}
+    if mode == "stress" {{
+        let mut seed = 0xbadc0deu32;
+        for (i, &n) in [{','.join(map(str, _stress_lengths(abi, output_capacity)))}].iter().enumerate() {{
+            let offset = i % 4;
+            let mut raw = vec![0u8; n + offset];
+            for byte in &mut raw[offset..] {{
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                *byte = (seed >> 24) as u8;
+            }}
+            if let Err(e) = probe_ex(&format!("seeded_{{n}}"), &raw[offset..], {cap}, seed as u8, offset, 0, true) {{
+                eprintln!("{{e}}"); std::process::exit(2);
+            }}
+        }}
+        return;
+    }}
     if mode == "bench" || mode == "verify_bench" {{
         let n = 65536usize;
         let inp: Vec<u8> = (0..n).map(|i| CASES[6].1[i % CASES[6].1.len()]).collect();
@@ -377,7 +438,7 @@ def _probe(binary: Path, args: list[str], timeout: float, *,
         # Classify on the whole stderr: with RUST_BACKTRACE set, the backtrace pushes the
         # "panicked at" line out of the truncated tail kept for display.
         full = process.stderr
-        error = full.strip()[-600:] or f"exit={process.returncode}"
+        error = (full.strip()[:600] if "Sanitizer" in full or "runtime error:" in full else full.strip()[-600:]) or f"exit={process.returncode}"
         category = ("CANARY_OOB_OVERWRITE" if "CANARY_OOB" in full else
                     "INPUT_MUTATED" if "INPUT_MUTATED" in full else
                     "UNWRITTEN_OUTPUT_POISON" if "UNWRITTEN_POISON" in full else
@@ -547,6 +608,34 @@ def run_differential_micro_fuzz(
                     exact_capacity_available=all(p["available"] for p in probes) if probes else None,
                     exact_capacity_probes=probes,
                 )
+        # Verify the optimized builds too. Sanitizer binaries are never timed.
+        expected_stress = [f"seeded_{n}" for n in _stress_lengths(abi, output_capacity)]
+        reference = None
+        for role, binary, edge_rows in zip(("BASELINE", "CANDIDATE"), binaries, rows):
+            stress, category, error = _probe(binary, ["stress"], timeout_seconds)
+            if category or [r["case"] for r in stress] != expected_stress:
+                return failure(role + "_" + (category or "EXEC_FAILED"), error or "Incomplete seeded cases")
+            if reference is None:
+                reference = stress
+            for base, actual in zip(reference, stress):
+                if base != actual:
+                    return failure("VALUE_MISMATCH", f"Outputs differ on {base['case']}")
+            if not is_rust:
+                instrumented = binary.with_name("sanitized")
+                process, category, error = _run_process([
+                    shutil.which("clang") or "clang", "-O1", *_SANITIZER_FLAGS,
+                    str(binary.with_name("main.c")), "-o", str(instrumented)], 30)
+                if category or process.returncode:
+                    return failure(role + "_SANITIZER_BUILD_FAILED", error or process.stderr[:600])
+                san_modes: list[tuple[str, list[dict[str, Any]]]] = [("edges", edge_rows), ("stress", stress)]
+                if check_unaligned:
+                    san_modes.append(("verify_unaligned", u_base if role == "BASELINE" else u_cand))
+                for mode, expected_rows in san_modes:
+                    checked, category, error = _probe(instrumented, [mode], timeout_seconds)
+                    if category or checked != expected_rows:
+                        return failure(role + "_SANITIZER_FAILED", error or f"Instrumented {mode} output differs")
+        provenance["seeded_inputs"] = expected_stress
+        provenance["sanitizers"] = [] if is_rust else ["address", "undefined"]
         abba = None
         if run_abba_on_pass:
             bench_rows = []
@@ -555,13 +644,19 @@ def run_differential_micro_fuzz(
                 expected_bench = ["benchmark"] + ([f"benchmark_offset_{off}" for off in range(1, 4)] if abi == "byte_reduce" else [])
                 if category or [row["case"] for row in records] != expected_bench:
                     return failure(role + "_BENCHMARK_" + (category or "EXEC_FAILED"), error or "Missing benchmark verification")
+                if not is_rust:
+                    # The periodic timing corpus and its offsets exercise paths
+                    # that the seeded and edge inputs may never reach.
+                    checked, category, error = _probe(binary.with_name("sanitized"), ["verify_bench"], timeout_seconds)
+                    if category or checked != records:
+                        return failure(role + "_SANITIZER_FAILED", error or "Instrumented benchmark output differs")
                 bench_rows.append(records)
             if bench_rows[0] != bench_rows[1]:
                 return failure("VALUE_MISMATCH", "Outputs differ on the shared benchmark corpus.")
             try:
                 abba = run_abba_comparison([str(binaries[0]), "bench"], [str(binaries[1]), "bench"],
                                            rounds=abba_rounds, baseline_label="baseline", candidate_label="candidate",
-                                           fixed_work=True, timeout_s=timeout_seconds)
+                                           fixed_work=True, control=abba_rounds >= 5, timeout_s=timeout_seconds)
             except (OSError, subprocess.SubprocessError) as exc:
                 result = failure("BENCHMARK_TIMEOUT" if isinstance(exc, subprocess.TimeoutExpired) else "BENCHMARK_EXEC_FAILED", str(exc))
                 result.parity_passed = True

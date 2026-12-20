@@ -1129,14 +1129,14 @@ def index_source_tree(source_root: str | Path) -> list[SourceItem]:
     header_context_files: list[Path] = []
     if root.is_file():
         files = [root]
-        if root.suffix in (".c", ".cc", ".cpp"):
+        if root.suffix in (".c", ".cc", ".cpp", ".cxx", ".m", ".mm"):
             # Include sibling headers in the same directory so `#define` table sizes & structs resolve!
-            for h_ext in ("*.h", "*.hpp"):
+            for h_ext in ("*.h", "*.hpp", "*.hh", "*.hxx"):
                 for hp in sorted(root.parent.glob(h_ext)):
                     if hp != root:
                         header_context_files.append(hp)
     else:
-        for ext in ("*.rs", "*.c", "*.cc", "*.cpp", "*.h", "*.hpp", "*.zig"):
+        for ext in ("*.rs", "*.c", "*.cc", "*.cpp", "*.cxx", "*.m", "*.mm", "*.h", "*.hpp", "*.hh", "*.hxx", "*.zig"):
             for fp in sorted(root.rglob(ext)):
                 parts = set(fp.parts)
                 if any(skip in parts for skip in ("target", "target-stats", ".git", ".zig-cache", ".zig-toolchain", "zig-out", "node_modules", "tests", "examples", "programs", "ossfuzz")):
@@ -1278,15 +1278,16 @@ def index_source_tree(source_root: str | Path) -> list[SourceItem]:
                     )
                 )
 
-            # Functions (skip `#[cfg(test)] mod tests` tail!)
-            test_mod_match = re.search(r"^[ \t]*#\[cfg\(test\)\]", txt, flags=re.MULTILINE)
-            code_limit = test_mod_match.start() if test_mod_match else len(txt)
-
+            # A test-only import or an inline test module can precede production code.
+            test_modules = [
+                (m.start(), _find_matching_brace(masked, m.end() - 1))
+                for m in re.finditer(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]\s*(?:pub\s+)?mod\s+\w+\s*\{", masked)
+            ]
             for fm in _RUST_FN_RE.finditer(masked):
-                if fm.start() >= code_limit:
-                    break
+                if any(start <= fm.start() <= end for start, end in test_modules):
+                    continue
                 # Array types may contain `<<`/`>>`, not generic delimiters.
-                brace_pos = _find_rust_body_start(masked, fm.end(), code_limit)
+                brace_pos = _find_rust_body_start(masked, fm.end(), len(masked))
                 if brace_pos < 0:
                     continue
                 end_pos = _find_matching_brace(masked, brace_pos)
@@ -1810,7 +1811,7 @@ def extract_optimization_chunk(
         blocks.append("// --- Referenced Structs ---\n" + "\n\n".join(ref_structs))
     if inlined_helpers:
         h_text = "\n\n".join(f"// Helper `{h['name']}` ({h['file']}:{h['lines']})\n{h['source']}" for h in inlined_helpers)
-        blocks.append("// --- Hot Inlined Helpers ---\n" + h_text)
+        blocks.append("// --- Referenced Helpers (hotness and inlining unverified) ---\n" + h_text)
     blocks.append(f"// --- Target Function ({fp.name}:{chosen.start_line}-{chosen.end_line}) ---\n{chosen.source}")
 
     return ExtractedChunk(

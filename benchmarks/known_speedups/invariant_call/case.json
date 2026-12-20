@@ -1,1 +1,7 @@
-{"function": "checksum", "args": [], "lesson": "redundant recomputation the compiler cannot remove"}
+{
+  "function": "checksum",
+  "args": [],
+  "lesson": "redundant recomputation the compiler cannot remove",
+  "expected_regime": "CALLER_INVARIANT_ARGUMENTS",
+  "advice_keyword": "cache"
+}

@@ -127,7 +127,8 @@ class TestCLIReview(unittest.TestCase):
             snapshot = {str(dependency.resolve()): hashlib.sha256(dependency.read_bytes()).hexdigest()}
             abba = SimpleNamespace(ok=True, fixed_work=True, verdict='VERIFIED_FASTER',
                                    pmu_ok=True, residency_known=True, min_pcore_share=0.95,
-                                   noise_cv_pct=1.0, quiet_for_timing=True)
+                                   noise_cv_pct=1.0, quiet_for_timing=True, rounds=6,
+                                   controls=[{}, {}], hardware_gate={"passed": True})
 
             def evaluate(*args, **kwargs):
                 dependency.write_text('pub const VALUE: u32 = 2;\n')

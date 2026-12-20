@@ -120,6 +120,13 @@ class StaticCodeProfile:
     loop_select_branchless_ops: int = 0
     loop_bounds_check_edges: int = 0
     loop_calls: int = 0
+    loop_callees: list[str] = field(default_factory=list)
+    invariant_callees: list[str] = field(default_factory=list)
+    repeated_callers: list[str] = field(default_factory=list)
+    invariant_callers: list[str] = field(default_factory=list)
+    loop_metrics: list[dict[str, Any]] = field(default_factory=list)
+    pairwise_scan: bool = False
+    load_index_scales: list[int] = field(default_factory=list)
     loop_dependent_gather_loads: int = 0
     has_loop_carried_load_chain: bool = False
     has_loop_carried_cursor_chain: bool = False
@@ -1644,37 +1651,7 @@ def _analyze_ir_alignment_and_nan_forensics(
     return unaligned_out, sorted(nan_ops_seen)
 
 
-def analyze_ir_function(
-    ir_txt: str, target_fn: str, *, file_stem_hint: str = "",
-    source_span: tuple[Path, int, int] | None = None,
-    c_param_aligns: dict[int | str, int] | None = None,
-) -> dict[str, Any]:
-    """Analyze the matching LLVM IR function for loops, SIMD width, bounds-checks, and load-to-addr chains."""
-    funcs_with_sig = _extract_ir_functions_with_sig(ir_txt)
-    if source_span is not None:
-        allowed = _ir_symbols_in_source_span(ir_txt, *source_span)
-        funcs_with_sig = [(symbol, sig, body) for symbol, sig, body in funcs_with_sig if symbol in allowed]
-    matches = _matching_symbols([f[0] for f in funcs_with_sig], target_fn, file_stem_hint=file_stem_hint)
-    names = demangle_symbols(matches)
-    selection = {
-        "requested": target_fn,
-        "candidates": [{"symbol": raw, "demangled": names.get(raw, raw)} for raw in matches],
-        "selected_symbol": matches[0] if len(matches) == 1 else None,
-    }
-    if source_span is not None:
-        selection["source_span"] = [str(source_span[0]), *source_span[1:]]
-    if not matches:
-        mangled = [symbol for symbol, _, _ in funcs_with_sig if symbol.startswith(("_R", "__R"))]
-        demangled = demangle_symbols(mangled)
-        selection["demangling_incomplete"] = any(
-            demangled.get(symbol, symbol) in (symbol, symbol.lstrip("_"))
-            for symbol in mangled
-        )
-    if len(matches) != 1:
-        return {"found": False, "function_selection": selection}
-    matched = matches[0]
-    sig_str, body_lines = next((sig, b) for s, sig, b in funcs_with_sig if s == matched)
-
+def _ir_cfg(body_lines: list[str]):
     # Parse basic blocks and terminator edges
     blocks: list[str] = []
     block_insns: dict[str, list[str]] = {}
@@ -1719,6 +1696,116 @@ def analyze_ir_function(
         if term_start is not None:
             succs[b] = list(dict.fromkeys(target_lbl_re.findall(" ".join(insns[term_start:]))))
 
+    return blocks, block_insns, succs, panic_blocks
+
+
+_REGISTER = re.compile(r"%[\w.$]+")
+_DIRECT_CALL = re.compile(r'\b(?:call|invoke)\b[^@]*@([\w.$]+)\((.*)\)')
+
+
+def _caller_hints(functions, target):
+    """Identical SSA arguments are a lead only. Pointees and global state may change."""
+    repeated, invariant = [], []
+    for caller, body in functions:
+        if caller == target or not any("@" + target + "(" in line for line in body):
+            continue
+        blocks, instructions, edges, _ = _ir_cfg(body)
+        sites = []
+        for block in blocks:
+            for line in instructions[block]:
+                match = _DIRECT_CALL.search(line)
+                if match and match[1] == target and line.startswith("%"):
+                    sites.append((block, match[2]))
+        if not sites:
+            continue
+        if len(set(args for _, args in sites)) < len(sites):
+            repeated.append(caller)
+        for _, _, nodes in _compute_natural_loops(blocks, edges)[3]:
+            local = {line.split()[0] for b in nodes for line in instructions[b] if line.startswith("%")}
+            if any(line.startswith("store ") for b in nodes for line in instructions[b]):
+                continue
+            if any(b in nodes and not local.intersection(_REGISTER.findall(args)) for b, args in sites):
+                invariant.append(caller)
+                break
+    return repeated, invariant
+
+
+def _load_patterns(ssa, loops, header_phis):
+    """Recognize simple integer GEP scales and nested comparisons of two array elements.
+
+    Report bytes per index unit, not bytes per unrolled iteration. Ignore complex GEPs.
+    """
+    induction = {}
+    for h, _, _ in loops:
+        for var, rhs in header_phis.get(h, []):
+            if any(re.match(r"add .*?" + re.escape(var) + r", -?\d+\b", ssa.get(reg, ""))
+                   for reg in _REGISTER.findall(rhs)):
+                induction[var] = h
+    loads = {}
+    scales = set()
+    for dest, rhs in ssa.items():
+        address = re.match(r"load [^,]+, ptr (%[\w.$]+)", rhs)
+        if not address:
+            continue
+        gep = re.match(r"getelementptr (?:\w+ )*?(?:\[(\d+) x i8\]|i(\d+)), ptr (%[\w.$]+), i\d+ (%[\w.$]+)(?:, !|$)",
+                       ssa.get(address[1], ""))
+        if not gep:
+            continue
+        scale = int(gep[1]) if gep[1] else int(gep[2]) // 8
+        index = gep[4]
+        factor = re.match(r"(mul|shl) .*?(%[\w.$]+), (\d+)\b", ssa.get(index, ""))
+        if factor and int(factor[3]) < 2**63:
+            if factor[1] == "shl" and int(factor[3]) >= 64:
+                continue
+            scale *= 1 << int(factor[3]) if factor[1] == "shl" else int(factor[3])
+            index = factor[2]
+        if index in induction:
+            scales.add(scale)
+            loads[dest] = (gep[3], induction[index])
+    regions = {h: nodes for h, _, nodes in loops}
+    for rhs in ssa.values():
+        if rhs.startswith(("icmp eq ", "icmp ne ")):
+            pair = [loads[r] for r in _REGISTER.findall(rhs) if r in loads]
+            if len(pair) == 2 and pair[0][0] == pair[1][0]:
+                x, y = (regions[h] for _, h in pair)
+                if x < y or y < x:
+                    return sorted(scales), True
+    return sorted(scales), False
+
+
+def analyze_ir_function(
+    ir_txt: str, target_fn: str, *, file_stem_hint: str = "",
+    source_span: tuple[Path, int, int] | None = None,
+    c_param_aligns: dict[int | str, int] | None = None,
+) -> dict[str, Any]:
+    """Analyze the matching LLVM IR function for loops, SIMD width, bounds-checks, and load-to-addr chains."""
+    all_funcs_with_sig = funcs_with_sig = _extract_ir_functions_with_sig(ir_txt)
+    all_funcs = [(symbol, body) for symbol, _, body in all_funcs_with_sig]
+    if source_span is not None:
+        allowed = _ir_symbols_in_source_span(ir_txt, *source_span)
+        funcs_with_sig = [(symbol, sig, body) for symbol, sig, body in funcs_with_sig if symbol in allowed]
+    matches = _matching_symbols([f[0] for f in funcs_with_sig], target_fn, file_stem_hint=file_stem_hint)
+    names = demangle_symbols(matches)
+    selection = {
+        "requested": target_fn,
+        "candidates": [{"symbol": raw, "demangled": names.get(raw, raw)} for raw in matches],
+        "selected_symbol": matches[0] if len(matches) == 1 else None,
+    }
+    if source_span is not None:
+        selection["source_span"] = [str(source_span[0]), *source_span[1:]]
+    if not matches:
+        mangled = [symbol for symbol, _, _ in funcs_with_sig if symbol.startswith(("_R", "__R"))]
+        demangled = demangle_symbols(mangled)
+        selection["demangling_incomplete"] = any(
+            demangled.get(symbol, symbol) in (symbol, symbol.lstrip("_"))
+            for symbol in mangled
+        )
+    if len(matches) != 1:
+        return {"found": False, "function_selection": selection}
+    matched = matches[0]
+    sig_str, body_lines = next((sig, b) for s, sig, b in funcs_with_sig if s == matched)
+
+    blocks, block_insns, succs, panic_blocks = _ir_cfg(body_lines)
     num_loops, max_depth, b_depth, loops = _compute_natural_loops(blocks, succs)
 
     max_simd = loop_max_simd = 0
@@ -1773,7 +1860,7 @@ def analyze_ir_function(
                 select_ops += 1
             if op_txt.startswith("br i1 "):
                 cond_br += 1
-                for tgt in target_lbl_re.findall(op_txt):
+                for tgt in succs[b]:
                     if tgt in panic_blocks:
                         bounds_edges += 1
             if ("call " in op_txt) and ("llvm." not in op_txt):
@@ -1784,6 +1871,35 @@ def analyze_ir_function(
                 pm = re.match(r"^(%[A-Za-z0-9_$.]+)\s*=\s*phi\s+(.+)$", ins)
                 if pm:
                     header_phis.setdefault(b, []).append((pm.group(1), pm.group(2)))
+
+    callees, invariant = set(), set()
+    metrics = []
+    for h, _, nodes in loops:
+        # Attribute each instruction to its innermost loop. Exclude latch and exit tests.
+        owned = [b for b in blocks if b in nodes and b_depth[b] == b_depth[h]]
+        local = {line.split()[0] for b in nodes for line in block_insns[b] if line.startswith("%")}
+        lines = [line for b in owned for line in block_insns[b]]
+        metrics.append({
+            "header": h, "depth": b_depth[h],
+            "data_branches": sum(len(succs[b]) == 2 and h not in succs[b] and set(succs[b]) <= nodes
+                                 for b in owned),
+            "selects": sum(" = select " in line for line in lines),
+            "simd_bits": max((_vec_bits(line) for line in lines), default=0),
+        })
+        for line in lines:
+            call = _DIRECT_CALL.search(line)
+            if not call:
+                continue
+            name = call[1]
+            if name.startswith(("llvm.memcpy.", "llvm.memmove.", "llvm.memset.")):
+                name = name.split(".")[1]
+            elif name.startswith("llvm."):
+                continue
+            callees.add(name)
+            if not local.intersection(_REGISTER.findall(call[2])):
+                invariant.add(name)
+    scales, pairwise = _load_patterns(ssa_rhs, loops, header_phis)
+    repeated, invariant_callers = _caller_hints(all_funcs, matched)
 
     # Detect loop-carried memory chain (`phi` -> `gep` -> `load` -> back into `phi`)
     # vs loop-carried variable-step cursor chain (`phi` -> `load` (token/len) -> `add` -> `phi`)
@@ -1863,6 +1979,13 @@ def analyze_ir_function(
         "loop_select_branchless_ops": select_ops,
         "loop_bounds_check_edges": bounds_edges,
         "loop_calls": loop_calls,
+        "loop_callees": sorted(callees),
+        "invariant_callees": sorted(invariant),
+        "invariant_callers": invariant_callers,
+        "repeated_callers": repeated,
+        "load_index_scales": scales,
+        "loop_metrics": metrics,
+        "pairwise_scan": pairwise,
         "loop_dependent_gather_loads": dep_gather_loads,
         "has_loop_carried_load_chain": has_load_chain,
         "has_loop_carried_cursor_chain": has_cursor_chain,
@@ -2097,7 +2220,10 @@ def _extract_innermost_asm_loop(asm_lines: list[str]) -> tuple[list[str], str]:
         if loop_clusters:
             ranked_headers = sorted(
                 loop_clusters.items(),
-                key=lambda kv: _score_asm_loop_cluster([ins for bn in kv[1] for ins in bbs[bb_map[bn]]["insns"]]),
+                key=lambda kv: (
+                    sum(kv[1] < nodes for _, _, nodes in dom_loops),
+                    _score_asm_loop_cluster([ins for bn in kv[1] for ins in bbs[bb_map[bn]]["insns"]]),
+                ),
                 reverse=True,
             )
             for best_hdr, cluster_nodes in ranked_headers:
@@ -2120,7 +2246,9 @@ def _extract_innermost_asm_loop(asm_lines: list[str]) -> tuple[list[str], str]:
                 best_cycle_has_calls = False
                 for cyc in cycles:
                     raw_c = [ins for bn in cyc for ins in bbs[bb_map[bn]]["insns"]]
-                    san_c = _sanitize_mca_insns(raw_c)
+                    # A cycle with calls is preview-only. Preserve the actual calls.
+                    has_calls = any(_asm_control_flow(ins.split()[0].lower()) == "call" for ins in raw_c)
+                    san_c = raw_c if has_calls else _sanitize_mca_insns(raw_c)
                     if 1 <= len(san_c) <= 140:
                         sc = _score_asm_loop_cluster([x.strip() for x in san_c])
                         # Prefer compact cycles (8..64 insns); this is not a measured hot path.
@@ -2129,7 +2257,7 @@ def _extract_innermost_asm_loop(asm_lines: list[str]) -> tuple[list[str], str]:
                         if sc > best_cycle_score:
                             best_cycle_score = sc
                             best_cycle_insns = san_c
-                            best_cycle_has_calls = any(_asm_control_flow(ins.split()[0].lower()) == "call" for ins in raw_c)
+                            best_cycle_has_calls = has_calls
                 if best_cycle_insns:
                     return best_cycle_insns, "cfg_cycle_with_calls" if best_cycle_has_calls else "cfg_cycle"
 
@@ -2443,12 +2571,23 @@ def analyze_source_function(
         if ("[sp" in s or "%rsp)" in s) and mnem.startswith(("ldr", "str", "ldp", "stp", "mov")):
             asm_spills += 1
 
-    # Filter compiler remarks relevant to this file
-    fname_tag = src.name
-    vec_ok = [r for r in remarks if fname_tag in r and ("vectorized loop" in r or "(success)" in r)]
-    vec_miss = [r for r in remarks if fname_tag in r and ("not vectorized" in r or "missed" in r or "cannot" in r)]
-    if not vec_ok and ir_info.get("loop_max_simd_bits", 0) >= 128:
-        vec_ok = [r for r in remarks if "vectorized loop" in r][:2]
+    # Drop unattributable diagnostics, including those for neighboring functions.
+    if remarks and span is None:
+        try:
+            chunk = extract_optimization_chunk(src, target_fn, cpu=prof, compile_commands=compile_commands,
+                                               translation_unit=translation_unit, extra_cflags=extra_cflags)
+            span = (Path(chunk.file_path), chunk.start_line, chunk.end_line)
+        except (ValueError, OSError, RuntimeError):
+            pass
+    relevant = []
+    if span:
+        for remark in remarks:
+            loc = re.search(r"(?:^|\s)([^\s:]+):(\d+):", remark)
+            if loc and Path(loc[1]).name == span[0].name and span[1] <= int(loc[2]) <= span[2]:
+                if not Path(loc[1]).is_absolute() or Path(loc[1]).resolve() == span[0].resolve():
+                    relevant.append(remark)
+    vec_ok = [r for r in relevant if "vectorized loop" in r or "(success)" in r]
+    vec_miss = [r for r in relevant if "not vectorized" in r or "missed" in r or "cannot" in r]
 
     if sampled_region is not None:
         loop_body, selection_method = sampled_region.loop_insns, sampled_region.selection_method
@@ -2467,6 +2606,9 @@ def analyze_source_function(
     else:
         loop_body, selection_method = _extract_innermost_asm_loop(asm_lines)
         mca_res = (
+            MCALoopSimulation(available=False, unavailable_reason="Cycle contains calls with unknown costs",
+                              loop_asm_preview=[line.strip() for line in loop_body[:16]])
+            if selection_method == "cfg_cycle_with_calls" else
             run_llvm_mca_on_loop(loop_body, prof) if release_artifact is None else
             MCALoopSimulation(available=False, unavailable_reason="Artifact lacks verified target CPU/build context and loop CFG")
         )
@@ -2498,6 +2640,13 @@ def analyze_source_function(
         loop_select_branchless_ops=int(ir_info.get("loop_select_branchless_ops", 0)),
         loop_bounds_check_edges=int(ir_info.get("loop_bounds_check_edges", 0)),
         loop_calls=int(ir_info.get("loop_calls", 0)),
+        loop_callees=ir_info.get("loop_callees", []),
+        invariant_callees=ir_info.get("invariant_callees", []),
+        invariant_callers=ir_info.get("invariant_callers", []),
+        repeated_callers=ir_info.get("repeated_callers", []),
+        load_index_scales=ir_info.get("load_index_scales", []),
+        loop_metrics=ir_info.get("loop_metrics", []),
+        pairwise_scan=ir_info.get("pairwise_scan", False),
         loop_dependent_gather_loads=int(ir_info.get("loop_dependent_gather_loads", 0)),
         has_loop_carried_load_chain=bool(ir_info.get("has_loop_carried_load_chain", False)),
         has_loop_carried_cursor_chain=bool(ir_info.get("has_loop_carried_cursor_chain", False)),

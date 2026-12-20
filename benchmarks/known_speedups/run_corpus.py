@@ -85,6 +85,12 @@ def run_case(case_dir: Path, work: Path, *, evidence: str, rounds: int, aa_runs:
     result["top_hotspots"] = names[:3]
     result["hotspot_rank"] = names.index(spec["function"]) + 1 if spec["function"] in names else None
     result["hotspot_hit"] = result["hotspot_rank"] == 1
+    target = data.get("target") or {}
+    result["regime"] = target.get("regime")
+    advice = (target.get("forensics") or "").partition("top advice: ")[2].split("\n")[0]
+    result["advice"] = advice
+    result["advice_hit"] = (result["hotspot_hit"] and result["regime"] == spec["expected_regime"]
+                            and spec["advice_keyword"] in advice.lower())
 
     shutil.copy(case_dir / "fast.c", repo / "prog.c")
     started = time.monotonic()
@@ -161,6 +167,7 @@ def main() -> int:
         "cases": len(results),
         "errors": len(results) - len(scored),
         "hotspot_hit_rate": (sum(r["hotspot_hit"] for r in scored) / len(scored)) if scored else None,
+        "advice_hit_rate": (sum(r["advice_hit"] for r in scored) / len(scored)) if scored else None,
         "fix_accept_rate": (sum(r["fix_accepted"] for r in scored) / len(scored)) if scored else None,
         "aa_false_accepts": sum(r["false_accepts"] for r in scored),
         "aa_runs": aa_total,

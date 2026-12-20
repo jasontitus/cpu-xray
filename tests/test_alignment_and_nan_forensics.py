@@ -447,15 +447,17 @@ size_t xor_copy(const uint8_t *inp, size_t n, uint8_t *out) {
             f_poison.write_text(poison_bug_c, encoding="utf-8")
             f_mutate.write_text(mutate_bug_c, encoding="utf-8")
 
-            # Default `check_unaligned=False` preserves 7-case contract and passes on 16B-aligned buffer
+            # With `origin/main`'s seeded `stress` pass (`in_off = i % 4`), `in_off in 1..3` is caught as `VALUE_MISMATCH`
+            # even when `check_unaligned=False`, whereas `check_unaligned=True` pinpoints `UNALIGNED_SLICE_OFFSET_BUG`
+            # AND catches `out_off != 0` / `in_off in {4, 8}` (`asym_8b_bug_c`) that `stress` never reaches!
             v_default = run_differential_micro_fuzz(
                 f_base, f_unaligned, function_name="xor_copy", abi="byte_transform",
                 run_abba_on_pass=False, check_unaligned=False,
             )
-            self.assertTrue(v_default.parity_passed)
-            self.assertEqual(len(v_default.cases_passed), 7)
+            self.assertFalse(v_default.parity_passed)
+            self.assertEqual(v_default.bug_category, "VALUE_MISMATCH")
 
-            # With `check_unaligned=True`, catches `UNALIGNED_SLICE_OFFSET_BUG`!
+            # With `check_unaligned=True`, catches `UNALIGNED_SLICE_OFFSET_BUG` directly!
             v_unaligned = run_differential_micro_fuzz(
                 f_base, f_unaligned, function_name="xor_copy", abi="byte_transform",
                 run_abba_on_pass=False, check_unaligned=True,
@@ -501,6 +503,13 @@ size_t xor_copy(const uint8_t *inp, size_t n, uint8_t *out) {
 """
             f_asym = td / "asym_8b.c"
             f_asym.write_text(asym_8b_bug_c, encoding="utf-8")
+            v_asym_default = run_differential_micro_fuzz(
+                f_base, f_asym, function_name="xor_copy", abi="byte_transform",
+                run_abba_on_pass=False, check_unaligned=False,
+            )
+            self.assertTrue(v_asym_default.parity_passed)
+            self.assertEqual(len(v_asym_default.cases_passed), 7)
+
             v_asym = run_differential_micro_fuzz(
                 f_base, f_asym, function_name="xor_copy", abi="byte_transform",
                 run_abba_on_pass=False, check_unaligned=True,
@@ -557,16 +566,19 @@ pub fn sum_bytes(inp: &[u8]) -> u64 {
     inp.iter().map(|&b| b as u64).sum()
 }
 """
-        # Broken `align_to` prefix handling: drops unaligned prefix bytes when slice is not 8B-aligned!
+        # Assumes 8B word alignment implies 16B `u128` alignment: drops 8B `align_to::<u128>()` prefix when `in_off == 8`!
         bug_rs = """
 pub fn sum_bytes(inp: &[u8]) -> u64 {
-    let (_prefix, words, suffix) = unsafe { inp.align_to::<u64>() };
-    let mut s = 0u64;
-    for &w in words {
-        for b in w.to_ne_bytes() { s += b as u64; }
+    if inp.len() >= 16 && ((inp.as_ptr() as usize) & 7) == 0 {
+        let (_prefix, vecs, suffix) = unsafe { inp.align_to::<u128>() };
+        let mut s = 0u64;
+        for &v in vecs {
+            for b in v.to_ne_bytes() { s += b as u64; }
+        }
+        for &b in suffix { s += b as u64; }
+        return s;
     }
-    for &b in suffix { s += b as u64; }
-    s
+    inp.iter().map(|&b| b as u64).sum()
 }
 """
         with tempfile.TemporaryDirectory() as tmpd:

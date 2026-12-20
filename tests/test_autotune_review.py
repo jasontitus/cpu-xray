@@ -18,7 +18,7 @@ from cpu_xray.project_copy import ProjectCopy
 
 def accepted_evidence():
     return profiler.ABBAResult(
-        ok=True, rounds=1, baseline_label="baseline", candidate_label="candidate",
+        ok=True, rounds=6, hardware_gate={"passed": True}, controls=[{}, {}], baseline_label="baseline", candidate_label="candidate",
         baseline_median_ms=100, candidate_median_ms=80, wall_speedup=1.25,
         cycle_reduction_ratio=1.25, instruction_ratio_cand_over_base=0.9,
         baseline_ipc=2, candidate_ipc=2, min_pcore_share=0.95, noise_cv_pct=1,

@@ -1,1 +1,7 @@
-{"function": "upcase", "args": [], "lesson": "loop-invariant library call in a loop condition"}
+{
+  "function": "upcase",
+  "args": [],
+  "lesson": "loop-invariant library call in a loop condition",
+  "expected_regime": "INVARIANT_CALL_ARGUMENTS",
+  "advice_keyword": "strlen"
+}

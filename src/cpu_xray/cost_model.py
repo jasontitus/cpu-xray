@@ -31,9 +31,9 @@ class CPUCostEstimate:
     cpu_id: str
     cpu_display_name: str
     function_name: str
-    working_set_kb: float
+    working_set_kb: float | None
     cache_residency_tier: str           # "L1D_RESIDENT", "L2_RESIDENT", "L3_OR_SLC_RESIDENT", "DRAM_SPILL"
-    modeled_random_load_cycles: float
+    modeled_random_load_cycles: float | None
     est_cycles_per_iter: float | None
     est_effective_ipc: float | None
     simd_utilization_ratio: float       # 0.0 (scalar) .. 1.0 (full native vector width)
@@ -119,18 +119,63 @@ def _append_forensic_safety_flags(
         )
 
 
+def _work_hypothesis(code: StaticCodeProfile, cpu: CPUProfile) -> tuple[str, str] | None:
+    """Check for avoidable work before considering instruction scheduling."""
+    scale = max(code.load_index_scales, default=0)
+    if scale > cpu.cache_line_bytes:
+        return "STRIDED_ACCESS_LAYOUT", (
+            f"Load address scales by {scale} bytes per index unit vs {cpu.cache_line_bytes} bytes per cache line. "
+            "Try loop interchange for contiguous traversal or blocking if dependencies allow reordering.")
+    if code.pairwise_scan:
+        return "PAIRWISE_SCAN_ALGORITHM", (
+            "Nested loops compare elements of the same array. Check for quadratic work. "
+            "Try sorting a copy and scanning adjacent values, or use a set if order and memory allow.")
+    calls = set(code.loop_callees)
+    if calls & {"malloc", "calloc", "realloc", "free"}:
+        return "ALLOCATION_IN_LOOP", "Check allocation frequency and reuse scratch storage if lifetimes allow."
+    if calls & {"memcpy", "memmove", "memset"}:
+        return "COPY_IN_LOOP", "Check for redundant copies. Write directly into the destination if aliasing permits."
+    if calls & {"printf", "sprintf", "snprintf", "fprintf"}:
+        return "FORMATTING_IN_LOOP", "Check the cost of formatting. Batch output or reuse invariant formatted values."
+    if code.invariant_callees:
+        return "INVARIANT_CALL_ARGUMENTS", (
+            f"Check whether {', '.join(code.invariant_callees)} can be hoisted out of the loop. "
+            "Verify pointees, side effects and zero-trip behavior before caching results.")
+    if code.loop_calls:
+        return "CALLS_IN_LOOP", (
+            f"Profile {', '.join(code.loop_callees) or 'indirect calls'} inside the loop. "
+            "Consider batching or inlining if call overhead dominates.")
+    if code.repeated_callers:
+        return "REDUNDANT_PASS", (
+            f"Caller {code.repeated_callers[0]} has multiple calls to {code.function_name} with the same arguments. "
+            "Check for a redundant pass and reuse the previous result if inputs and side effects permit.")
+    if code.invariant_callers:
+        return "CALLER_INVARIANT_ARGUMENTS", (
+            f"Caller {code.invariant_callers[0]} passes loop-invariant arguments to {code.function_name}. "
+            "Hoist the call and cache its result only if data and side effects permit, preserving zero-trip behavior.")
+    return None
+
+
+def _capacity_text(est: CPUCostEstimate, cpu: CPUProfile) -> str:
+    if est.working_set_kb is None:
+        return "UNKNOWN (working set unknown)"
+    return (f"{est.cache_residency_tier} (assumed ws={est.working_set_kb:.0f}KiB vs "
+            f"L1D={cpu.l1d_kb}KiB/L2={cpu.l2_kb}KiB, modeled ~{est.modeled_random_load_cycles:.0f}c/load)")
+
+
 def evaluate_cpu_cost(
     static_prof: StaticCodeProfile,
     cpu: CPUProfile | str,
     *,
-    working_set_kb: float = 32.0,
+    working_set_kb: float | None = None,
     forbid_unsafe: bool = False,
     family: str = "",
+    measured: dict[str, float] | None = None,
 ) -> CPUCostEstimate:
     """Evaluate static hypotheses only; mismatched or unsupported evidence is capacity-only."""
     prof = resolve_cpu_profile(cpu) if isinstance(cpu, str) else cpu
-    ws_kb = max(1.0, float(working_set_kb))
-    cache_tier, load_lat_cyc = _classify_cache_tier(ws_kb, prof)
+    ws_kb = max(1.0, float(working_set_kb)) if working_set_kb is not None else None
+    cache_tier, load_lat_cyc = _classify_cache_tier(ws_kb, prof) if ws_kb is not None else ("UNKNOWN", None)
 
     flags: list[str] = []
     prescriptions: list[str] = []
@@ -157,7 +202,7 @@ def evaluate_cpu_cost(
         )
         return CPUCostEstimate(
             cpu_id=prof.cpu_id, cpu_display_name=prof.display_name,
-            function_name=static_prof.function_name, working_set_kb=round(ws_kb, 1),
+            function_name=static_prof.function_name, working_set_kb=round(ws_kb, 1) if ws_kb is not None else None,
             cache_residency_tier=cache_tier, modeled_random_load_cycles=load_lat_cyc,
             est_cycles_per_iter=round(static_prof.mca.mca_cycles_per_iter, 2) if eligible else None,
             est_effective_ipc=round(static_prof.mca.mca_ipc, 2) if eligible else None,
@@ -177,6 +222,18 @@ def evaluate_cpu_cost(
                 "Different selected cycles are not comparable whole-function work units.",
             ],
         )
+    work = _work_hypothesis(static_prof, prof) if codegen_available else None
+    if codegen_available and static_prof.loop_calls:
+        flags.append(f"NON_INLINED_CALLS_IN_LOOP({static_prof.loop_calls})")
+    if codegen_available and static_prof.loop_callees:
+        flags.append(f"CALLS_IN_LOOP({', '.join(static_prof.loop_callees)})")
+    measured = measured or {}
+    ipc = measured.get("ipc") or 0
+    low_ipc = 0 < ipc < 1 and prof.decode_width >= 4
+    if low_ipc:
+        flags.append(f"LOW_PROCESS_IPC({ipc:.3f})")
+    if (measured.get("peak_rss_mb") or 0) * 1024 > prof.l2_kb:
+        flags.append("PROCESS_RSS_EXCEEDS_L2")
     loop_region_matches = (
         static_prof.mca.selection_method == "cfg_cycle" if static_prof.num_loops > 0
         else static_prof.mca.selection_method == "straight_line_function"
@@ -190,17 +247,20 @@ def evaluate_cpu_cost(
             static_prof.mca.unavailable_reason or "Matching requested MCA model unavailable"
         )
         cap_flags: list[str] = []
-        cap_presc: list[str] = []
+        safety_presc: list[str] = []
         if codegen_available:
-            _append_forensic_safety_flags(static_prof, cap_flags, cap_presc)
+            _append_forensic_safety_flags(static_prof, cap_flags, safety_presc)
+        for fl_existing in flags:
+            if fl_existing not in cap_flags:
+                cap_flags.append(fl_existing)
         cap_flags.append("STATIC_CYCLE_ESTIMATE_UNAVAILABLE")
-        cap_presc.append("Capacity hypothesis only; obtain matching function codegen and CPU model before static ranking.")
+        cap_presc = ([work[1], *safety_presc] if work else [*safety_presc, "Capacity hypothesis only; obtain matching function codegen and CPU model before static ranking."])
         return CPUCostEstimate(
             cpu_id=prof.cpu_id, cpu_display_name=prof.display_name,
-            function_name=static_prof.function_name, working_set_kb=round(ws_kb, 1),
+            function_name=static_prof.function_name, working_set_kb=round(ws_kb, 1) if ws_kb is not None else None,
             cache_residency_tier=cache_tier, modeled_random_load_cycles=load_lat_cyc,
             est_cycles_per_iter=None, est_effective_ipc=None, simd_utilization_ratio=0.0,
-            primary_regime="UNRESOLVED_OR_INLINED_SYMBOL" if missing_symbol else "CAPACITY_ONLY_UNAVAILABLE_TARGET_EVIDENCE",
+            primary_regime=work[0] if work else "UNRESOLVED_OR_INLINED_SYMBOL" if missing_symbol else "CAPACITY_ONLY_UNAVAILABLE_TARGET_EVIDENCE",
             bottleneck_flags=cap_flags,
             prescriptions=cap_presc,
             static_profile=static_prof, evidence_available=codegen_available, unavailable_reason=reason,
@@ -209,24 +269,27 @@ def evaluate_cpu_cost(
     # Guard 2: Straight-line dispatcher / helper with zero loops
     if static_prof.num_loops == 0:
         sl_flags: list[str] = []
-        sl_presc: list[str] = []
-        _append_forensic_safety_flags(static_prof, sl_flags, sl_presc)
+        sl_safety_presc: list[str] = []
+        _append_forensic_safety_flags(static_prof, sl_flags, sl_safety_presc)
         sl_flags.append("NO_LOOP_IN_FUNCTION")
-        sl_presc.append(
-            "Function has no natural loops in IR (likely an outer wrapper or straight-line helper); "
-            "inspect its loop-bearing callees instead."
+        sl_presc = (
+            [work[1], *sl_safety_presc] if work else [
+                *sl_safety_presc,
+                "Function has no natural loops in IR (likely an outer wrapper or straight-line helper); "
+                "inspect its loop-bearing callees instead.",
+            ]
         )
         return CPUCostEstimate(
             cpu_id=prof.cpu_id,
             cpu_display_name=prof.display_name,
             function_name=static_prof.function_name,
-            working_set_kb=round(ws_kb, 1),
+            working_set_kb=round(ws_kb, 1) if ws_kb is not None else None,
             cache_residency_tier=cache_tier,
             modeled_random_load_cycles=load_lat_cyc,
             est_cycles_per_iter=round(static_prof.mca.mca_cycles_per_iter, 2),
             est_effective_ipc=round(static_prof.mca.mca_ipc, 2),
             simd_utilization_ratio=min(1.0, float(static_prof.max_simd_bits) / float(max(128, prof.simd_width_bits))),
-            primary_regime="STRAIGHT_LINE_NO_LOOP",
+            primary_regime=work[0] if work else "STRAIGHT_LINE_NO_LOOP",
             bottleneck_flags=sl_flags,
             prescriptions=sl_presc,
             static_profile=static_prof,
@@ -238,8 +301,10 @@ def evaluate_cpu_cost(
     if static_prof.loop_max_simd_bits == 0 and static_prof.swar_ctz_xor_ops > 0:
         simd_ratio = 0.50  # 64-bit SWAR word-at-a-time
 
-    # Correctness / UB hazards come first so Turn-2 `[:5]` never truncates them behind heuristic perf flags
-    _append_forensic_safety_flags(static_prof, flags, prescriptions)
+    # Correctness / UB hazards come first in `bottleneck_flags` so Turn-2 `[:5]` never truncates them behind heuristic perf flags
+    pre_flags: list[str] = []
+    _append_forensic_safety_flags(static_prof, pre_flags, prescriptions)
+    flags = [*pre_flags, *(f for f in flags if f not in pre_flags)]
 
     # Flag microarchitectural hazards
     if static_prof.loop_bounds_check_edges > 0:
@@ -263,21 +328,17 @@ def evaluate_cpu_cost(
             "other replacements must preserve signedness, rounding, overflow, and divide-by-zero behavior."
         )
 
-    if static_prof.loop_calls > 0:
-        flags.append(f"NON_INLINED_CALLS_IN_LOOP({static_prof.loop_calls})")
 
     has_dep_gather = static_prof.loop_dependent_gather_loads > 0
     is_random_or_chained = (
         static_prof.has_loop_carried_load_chain
         or static_prof.has_loop_carried_cursor_chain
         or has_dep_gather
-        or static_prof.loop_mul_hash_ops > 0
-        or (static_prof.mca.available and static_prof.mca.dependency_stall_ratio >= 1.65)
     )
 
-    if cache_tier != "L1D_RESIDENT" and (is_random_or_chained or ws_kb > prof.l1d_kb):
+    if ws_kb is not None and ws_kb > prof.l1d_kb:
         flags.append(f"WORKING_SET_EXCEEDS_L1D({ws_kb:.0f}KiB>{prof.l1d_kb}KiB->{cache_tier})")
-        if cache_tier in ("L3_OR_SLC_RESIDENT", "DRAM_SPILL"):
+        if ws_kb > prof.l2_kb:
             flags.append(f"WORKING_SET_EXCEEDS_L2({ws_kb:.0f}KiB>{prof.l2_kb}KiB)")
 
     if has_dep_gather:
@@ -292,12 +353,11 @@ def evaluate_cpu_cost(
     if static_prof.mca.available and static_prof.mca.dependency_stall_ratio >= 1.65:
         flags.append(f"MCA_DEPENDENCY_STALL({static_prof.mca.dependency_stall_ratio:.2f}x_over_port_floor)")
 
-    high_branchiness = (
-        static_prof.loop_cond_branches >= 4
-        and static_prof.loop_cond_branches > 2 * max(1, static_prof.loop_select_branchless_ops)
-    )
+    data_branches = max((loop["data_branches"] for loop in static_prof.loop_metrics
+                         if loop["data_branches"] > 2 * max(1, loop["selects"])), default=0)
+    high_branchiness = data_branches >= 4
     if high_branchiness:
-        flags.append(f"HIGH_INNER_LOOP_BRANCH_DENSITY({static_prof.loop_cond_branches}_cond_br)")
+        flags.append(f"HIGH_INNER_LOOP_BRANCH_DENSITY({data_branches}_cond_br)")
 
     if static_prof.num_loops > 0 and static_prof.loop_max_simd_bits == 0 and static_prof.swar_ctz_xor_ops == 0 and not is_random_or_chained:
         flags.append("SCALAR_UNVECTORIZED_LOOP")
@@ -309,7 +369,7 @@ def evaluate_cpu_cost(
 
     # `llvm-mca` assumes L1D hit latency (~4 cycles); add excess cache miss latency on random/chained loads!
     extra_mem_cyc = 0.0
-    if is_random_or_chained and load_lat_cyc > prof.l1d_latency_cycles:
+    if is_random_or_chained and load_lat_cyc is not None and load_lat_cyc > prof.l1d_latency_cycles:
         serial_miss_penalty = load_lat_cyc - prof.l1d_latency_cycles
         # Serial chains and 2-stage hash->window gathers pay full dependent load latency unless hoisted/overlapped
         mlp_factor = 1.0 if (static_prof.has_loop_carried_load_chain or has_dep_gather) else 0.35
@@ -318,7 +378,6 @@ def evaluate_cpu_cost(
     extra_br_cyc = 0.0
     if high_branchiness:
         # Model ~12% misprediction rate on data-dependent inner-loop branches beyond loop latch
-        data_branches = max(0, static_prof.loop_cond_branches - max(1, static_prof.num_loops))
         extra_br_cyc = min(4, data_branches) * 0.12 * prof.branch_mispredict_cycles
 
     est_cyc = round(max(0.5, base_mca_cyc + extra_mem_cyc + extra_br_cyc), 2)
@@ -328,25 +387,24 @@ def evaluate_cpu_cost(
     # Determine Primary Regime & Top Prescriptions
     if is_random_or_chained and cache_tier in ("L2_RESIDENT", "L3_OR_SLC_RESIDENT", "DRAM_SPILL") and (extra_mem_cyc >= 0.25 * base_mca_cyc or has_dep_gather):
         regime = "CACHE_OR_DRAM_LATENCY_BOUND"
-        prescriptions.insert(
-            0,
-            f"Load-latency bound on hash/table/window probes ({ws_kb:.0f} KiB > {prof.l1d_kb} KiB L1D -> {cache_tier}, ~{load_lat_cyc:.0f}c/miss): "
-            "hoist independent hash/table lookups ahead of match comparisons so MSHRs overlap misses, shrink table entries (`u32`->`u16` or smaller `HASH_LOG`), or co-locate tags+offsets in one 64B cache line.",
-        )
-    elif static_prof.has_loop_carried_load_chain or has_dep_gather or (static_prof.mca.available and static_prof.mca.dependency_stall_ratio >= 1.65):
+        prescriptions.insert(0, "Check locality of dependent loads. Compact the data or overlap independent traversals.")
+    elif is_random_or_chained or static_prof.mca.dependency_stall_ratio >= 1.65:
         regime = "SERIAL_DEPENDENCY_LATENCY_BOUND"
-        prescriptions.insert(
-            0,
-            "Latency-bound on dependent table/window probes or carried cursor chain (`IPC` is load-to-use / chain-latency capped, NOT bandwidth-bound): "
-            "issue independent hash/bucket loads in parallel before branching (`hash4` alongside `hash8`), prune fruitless comparisons early, or precompute L1-resident cursor transitions.",
-        )
+        if static_prof.has_loop_carried_cursor_chain:
+            advice = "Inspect the data-dependent cursor update and move independent work off the critical path."
+        elif static_prof.has_loop_carried_load_chain:
+            advice = "Check pointer chasing. Improve node locality or interleave independent chains."
+        elif has_dep_gather:
+            advice = "Check dependent gathers. Batch independent indices to overlap loads."
+        else:
+            advice = "Inspect register dependencies. Split reductions into independent accumulators only if reassociation is valid."
+        prescriptions.insert(0, advice)
     elif high_branchiness or static_prof.loop_bounds_check_edges >= 2:
         regime = "BRANCH_MISPREDICT_OR_BOUNDS_BOUND"
-        prescriptions.insert(
-            0,
-            f"Eliminate unpredictable inner-loop branches (~{prof.branch_mispredict_cycles:.0f}c mispredict penalty): separate the common fast path "
-            "(e.g. 16B fixed wildcopy when `lit_len < 15 && match_len < 15` with sufficient slack) from the rare continuation slow path, and use branchless `select`/SWAR.",
-        )
+        prescriptions.insert(0, "Measure branch misses before replacing conditionals. Check for redundant bounds checks.")
+    elif low_ipc:
+        regime = "LOW_PROCESS_IPC"
+        prescriptions.insert(0, "Low whole-process IPC alone cannot locate stalls. Check cache misses, access order and dependencies before SIMD.")
     elif static_prof.loop_max_simd_bits == 0 and static_prof.num_loops > 0:
         regime = "SCALAR_PORT_OR_MISSED_SIMD_BOUND"
         if forbid_unsafe:
@@ -358,7 +416,7 @@ def evaluate_cpu_cost(
         else:
             prescriptions.insert(
                 0,
-                f"Vectorize the scalar loop across {prof.simd_width_bits}-bit SIMD lanes (`chunks_exact` autovectorization or `{simd_target(prof)}` intrinsics) "
+                f"Vectorize the scalar loop across {prof.simd_width_bits}-bit SIMD lanes (autovectorization or `{simd_target(prof)}` intrinsics) "
                 "and unroll 2-4 accumulators to saturate all vector pipes.",
             )
     elif static_prof.loop_max_simd_bits >= 128:
@@ -372,11 +430,14 @@ def evaluate_cpu_cost(
         regime = "UNCLASSIFIED"
         prescriptions.insert(0, "No supported loop regime identified; inspect the loop and workload before prescribing SIMD or bandwidth optimizations.")
 
+    if work:
+        regime, recommendation = work
+        prescriptions = [recommendation]
     return CPUCostEstimate(
         cpu_id=prof.cpu_id,
         cpu_display_name=prof.display_name,
         function_name=static_prof.function_name,
-        working_set_kb=round(ws_kb, 1),
+        working_set_kb=round(ws_kb, 1) if ws_kb is not None else None,
         cache_residency_tier=cache_tier,
         modeled_random_load_cycles=load_lat_cyc,
         est_cycles_per_iter=est_cyc,
@@ -416,9 +477,12 @@ def render_turn1_guardrails(
         if working_set_kb is not None
         else f" Cache budget: `{ch.l1d_kb} KiB L1D` ({ch.l1d_latency_cycles:.0f}c), `{ch.l2_kb} KiB L2` ({ch.l2_latency_cycles:.0f}c)."
     )
+    edge_cases = "valid input ranges, aliasing rules, empty inputs and boundary sizes"
+    if "lz4" in family.lower():
+        edge_cases += ", including overlapping RLE offsets (offset < 16)"
     lines = [
         f"=== CPU X-RAY TURN-1 GUARDRAILS ({ch.display_name} | {ch.decode_width}-wide, SIMD={ch.simd_width_bits}b, L1D={ch.l1d_kb}KiB) ===",
-        f"1. Edge-Case Correctness First: Preserve exact function signature and handle `0`-byte, sub-vector (`1..15`B), non-multiple prime tails, and overlapping RLE offsets (`offset < 16`) cleanly.{ws_note}",
+        f"1. Edge-Case Correctness First: Preserve the exact function signature and respect {edge_cases}.{ws_note}",
         f"2. Codegen & SIMD Rule: {safety_rule}",
     ]
     if enable_specializations:
@@ -428,7 +492,7 @@ def render_turn1_guardrails(
             else "`#ifndef XRAY_TILE\\n#define XRAY_TILE 64\\n#endif`"
         )
         lines.append(
-            f"3. Parametric Tuning Hook: Expose 1-2 named compile-time constants ({knob}) so CPU X-Ray can compile-gate and ABBA-sweep variants across target CPUs."
+            f"3. Parametric Tuning Hook: If useful, expose 1-2 named compile-time constants ({knob}) so CPU X-Ray can compile-gate and ABBA-sweep variants across target CPUs."
         )
     return "\n".join(lines)
 
@@ -438,7 +502,7 @@ def render_compact_turn2_digest(
     function_name: str,
     cpu: CPUProfile | str,
     *,
-    working_set_kb: float = 32.0,
+    working_set_kb: float | None = None,
     forbid_unsafe: bool = False,
     family: str = "",
     abba_result: Any | None = None,
@@ -467,7 +531,7 @@ def render_compact_turn2_digest(
         if not dd.get("parity_passed"):
             lines.append(f"CRITICAL PARITY BUG [{dd.get('bug_category')}]: {dd.get('diagnostic_summary')}")
         else:
-            lines.append("Parity Verifier: PASSED empty, sub-vector (`<16B`), odd-prime tail, RLE-overlap, and canary guard checks.")
+            lines.append("Parity Verifier: PASSED the supplied cases.")
 
     if abba_result is not None:
         ad = abba_result.to_dict() if hasattr(abba_result, "to_dict") else dict(abba_result)
@@ -491,7 +555,7 @@ def render_compact_turn2_digest(
         lines.append(f"Sample-guided release model: {est.primary_regime} | {mca_s}; IR-derived metrics unavailable")
     else:
         lines.append(
-            f"Static regime hypothesis: {est.primary_regime} | capacity hypothesis={est.cache_residency_tier} ({est.working_set_kb:.0f}KiB -> modeled ~{est.modeled_random_load_cycles:.0f}c/load) | "
+            f"Static regime hypothesis: {est.primary_regime} | capacity hypothesis={_capacity_text(est, ch)} | "
             f"loops={sprof.num_loops} (depth={sprof.max_loop_depth}), loop_max_simd={sprof.loop_max_simd_bits}b, function_max_simd={sprof.max_simd_bits}b, "
             f"vec_ld/st={sprof.loop_vec_loads}/{sprof.loop_vec_stores}, scalar_ld={sprof.loop_scalar_loads}, "
             f"swar_ctz={sprof.swar_ctz_xor_ops}, cond_br={sprof.loop_cond_branches}, bounds_panics={sprof.loop_bounds_check_edges} | {mca_s}"
@@ -572,6 +636,8 @@ def _render_static_evidence(sprof: StaticCodeProfile) -> list[str]:
         if sprof.mca.loop_asm_preview:
             lines.append(f"  {label} ASM Preview ({limit}): " + " ; ".join(sprof.mca.loop_asm_preview[:8]))
     else:
+        if sprof.mca.loop_asm_preview:
+            lines.append("  ASM Preview (uncosted): " + " ; ".join(sprof.mca.loop_asm_preview))
         lines.append("llvm-mca unavailable: " + (sprof.mca.unavailable_reason or "No simulation evidence"))
     if sprof.vectorized_remarks:
         lines.append("  Vectorized Remarks: " + " | ".join(sprof.vectorized_remarks[:2]))
@@ -614,7 +680,7 @@ def render_synthesis_dossier(
             f"=== CPU X-RAY SAMPLED RELEASE DOSSIER: `{function_name}` ===",
             "The retained release artifact is analyzed without recompilation; current source contents and build flags are not verified.",
             *(render_compact_turn2_digest(
-                src, function_name, ch, working_set_kb=working_set_kb if working_set_kb is not None else 32.0,
+                src, function_name, ch, working_set_kb=working_set_kb,
                 family=family, sampled_profile=sampled_profile, **context_kwargs,
             ) for ch in cpus),
         ])
@@ -637,11 +703,8 @@ def render_synthesis_dossier(
             *([chunk.assembled_prompt_chunk] if include_extracted_chunk else []),
         ])
     ws_kb = working_set_kb
-    if ws_kb is None:
-        if chunk and chunk.table_footprints:
-            ws_kb = sum(chunk.table_footprints.values()) / 1024.0
-        else:
-            ws_kb = 32.0
+    if ws_kb is None and chunk and chunk.table_footprints:
+        ws_kb = sum(chunk.table_footprints.values()) / 1024.0
 
     forbid_unsafe = chunk.forbid_unsafe if chunk else False
     lang = chunk.language if chunk else ("rust" if src.suffix == ".rs" else "c")
@@ -649,8 +712,9 @@ def render_synthesis_dossier(
 
     lines: list[str] = [
         f"=== CPU X-RAY SYNTHESIS DOSSIER: `{function_name}` ===",
-        f"Working-set assumption: {ws_kb:.1f} KiB "
-        f"({'caller supplied' if working_set_kb is not None else 'static table footprints' if chunk and chunk.table_footprints else 'default assumption'}); not measured cache residency.",
+        ("Working-set assumption: unknown." if ws_kb is None else
+         f"Working-set assumption: {ws_kb:.1f} KiB "
+         f"({'caller supplied' if working_set_kb is not None else 'static table footprints'}); not measured cache residency."),
     ]
     if chunk_error:
         lines.append(f"Source extraction unavailable [{cpus[0].cpu_id}]: {chunk_error}; requested-symbol synthetic codegen only, without extracted source invariants.")
@@ -693,21 +757,19 @@ def render_synthesis_dossier(
                 raise
             except (ValueError, OSError) as exc:
                 target_chunk = None
-                lines.append(f"Source extraction unavailable [{ch.cpu_id}]: {exc}; requested-symbol synthetic codegen only, without extracted source invariants; working-set assumption remains {ws_kb:.1f} KiB.")
+                lines.append(f"Source extraction unavailable [{ch.cpu_id}]: {exc}; requested-symbol synthetic codegen only, without extracted source invariants.")
         analysis_file = Path(target_chunk.preprocessing_provenance.get("entry", target_chunk.file_path)) if target_chunk else target_file
         sprof = analyze_source_function(analysis_file, function_name, cpu=ch, **context_kwargs)
         lines.extend(_render_static_evidence(sprof))
-        target_ws = (
-            sum(target_chunk.table_footprints.values()) / 1024.0
-            if working_set_kb is None and target_chunk and target_chunk.table_footprints else ws_kb
-        )
+        target_ws = working_set_kb
+        if target_ws is None and target_chunk and target_chunk.table_footprints:
+            target_ws = sum(target_chunk.table_footprints.values()) / 1024.0
         est = evaluate_cpu_cost(sprof, ch, working_set_kb=target_ws, forbid_unsafe=forbid_unsafe, family=family)
         cycle_text = "unavailable (capacity-only)" if est.est_cycles_per_iter is None else f"{est.est_cycles_per_iter:.2f}"
         ipc_text = "unavailable" if est.est_effective_ipc is None else f"{est.est_effective_ipc:.2f}"
         lines.append(
             f"[{ch.cpu_id} | {ch.display_name}] regime hypothesis={est.primary_regime} | "
-            f"capacity hypothesis={est.cache_residency_tier} (assumed ws={est.working_set_kb:.0f}KiB vs "
-            f"L1D={ch.l1d_kb}KiB/L2={ch.l2_kb}KiB, modeled ~{est.modeled_random_load_cycles:.0f}c/load) | "
+            f"capacity hypothesis={_capacity_text(est, ch)} | "
             f"est_cyc/iter={cycle_text}, est_ipc={ipc_text}, simd_util={est.simd_utilization_ratio:.2f}"
         )
         lines.append("  Assumptions: " + " ".join(est.assumptions))

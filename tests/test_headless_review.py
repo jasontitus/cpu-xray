@@ -45,7 +45,8 @@ def http_error(status, retry_after=None):
 def report(accepted=False):
     measurement = SimpleNamespace(ok=True, fixed_work=True, verdict="VERIFIED_FASTER", pmu_ok=True,
                                   residency_known=True, min_pcore_share=0.95, noise_cv_pct=1.0,
-                                  quiet_for_timing=True, cycle_reduction_ratio=0.2) if accepted else None
+                                  quiet_for_timing=True, cycle_reduction_ratio=1.2, rounds=6,
+                                  controls=[{}, {}], hardware_gate={"passed": True}) if accepted else None
     return SimpleNamespace(abba_result=measurement, parity_passed=accepted, winning_label="candidate",
                            winning_code="new\n" if accepted else "", compiling_variants_count=1,
                            parsed_variants_count=1, turn2_prompt="revise", application_snapshot={},
@@ -128,6 +129,16 @@ class TestChatFailures(unittest.TestCase):
                 self.assertEqual(request.call_count, 1)
                 sleep.assert_not_called()
 
+    def test_provider_and_timing_are_required_before_sharing_source(self):
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "key"}, clear=True):
+            with self.assertRaisesRegex(ValueError, "explicitly"):
+                driver._resolve_api_credentials("", "")
+        argv = ["driver", "example.c", "--function", "target", "--project-root", ".", "--test-cmd", "make test"]
+        with patch.object(sys, "argv", argv), patch.object(driver, "call_chat_completions") as send, redirect_stderr(io.StringIO()) as stderr:
+            self.assertEqual(driver.main(), 2)
+            self.assertIn("--build-cmd", stderr.getvalue())
+            send.assert_not_called()
+
     def test_explicit_key_environment_selects_its_provider_default(self):
         with patch.dict(os.environ, {"OPENAI_API_KEY": "openai"}, clear=True):
             self.assertEqual(driver._resolve_api_credentials("", "OPENAI_API_KEY"),
@@ -154,7 +165,8 @@ class TestChatFailures(unittest.TestCase):
 
 class TestHeadlessReceipts(unittest.TestCase):
     def setup_driver(self, stack, source, *options):
-        stack.enter_context(patch.object(sys, "argv", ["driver", str(source), "--function", "f", "--cpus", "m2_max", *options]))
+        stack.enter_context(patch.object(sys, "argv", ["driver", str(source), "--function", "f", "--cpus", "m2_max", "--baseline-file", str(source),
+                                                       "--api-base", "http://localhost:8080", *options]))
         stack.enter_context(patch.object(driver, "build_llm_optimization_prompt", return_value="prompt"))
         stack.enter_context(patch.object(driver, "extract_optimization_chunk", return_value=SimpleNamespace(
             file_path=str(source), start_line=1, end_line=1, language="rust")))

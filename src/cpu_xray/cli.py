@@ -43,7 +43,7 @@ from .hotspot import (
 from .trace_instructions import discover_hot_instructions_live
 from .linux_perf import is_perf_data, parse_perf_hotspots, parse_perf_instruction_data
 from .ir_asm_analyzer import analyze_source_function
-from .profiler import (accepts_optimization, describe_cpu_time_evidence, query_host_status,
+from .profiler import (accepts_autotune_winner, describe_cpu_time_evidence, query_host_status,
                        run_abba_comparison, run_memory_hierarchy_probe)
 from .source_edit import apply_source_replacement
 from .sequence import validate_sequence
@@ -424,7 +424,7 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     est = evaluate_cpu_cost(
         sprof,
         cpu,
-        working_set_kb=ws_kb if ws_kb is not None else 32.0,
+        working_set_kb=ws_kb,
         forbid_unsafe=forbid_unsafe,
         family=args.family,
     )
@@ -481,7 +481,7 @@ def cmd_dossier(args: argparse.Namespace) -> int:
                 target_file,
                 args.function,
                 cpus[0],
-                working_set_kb=ws_kb if ws_kb is not None else 32.0,
+                working_set_kb=ws_kb,
                 forbid_unsafe=forbid,
                 family=args.family,
                 **_c_build_options(args),
@@ -722,6 +722,8 @@ def cmd_prompt(args: argparse.Namespace) -> int:
 
 
 def cmd_autotune(args: argparse.Namespace) -> int:
+    if args.apply_winner and args.rounds < 5:
+        raise ValueError("--apply-winner requires at least 5 controlled rounds")
     raw_resp = sys.stdin.read() if args.response == "-" else Path(args.response).read_text(encoding="utf-8")
     cpus = [c.strip() for c in args.cpus.split(",") if c.strip()]
     apply_chunk = None
@@ -754,7 +756,7 @@ def cmd_autotune(args: argparse.Namespace) -> int:
     )
 
     applied_to: str | None = None
-    accepted = accepts_optimization(report.abba_result, parity_passed=report.parity_passed)
+    accepted = accepts_autotune_winner(report.abba_result, parity_passed=report.parity_passed)
     if args.apply_winner and accepted and report.winning_code:
         replacement = splice_candidate_into_file_text(
             original.decode("utf-8"), apply_chunk.start_line, apply_chunk.end_line, report.winning_code,
@@ -1298,7 +1300,7 @@ def build_parser() -> argparse.ArgumentParser:
     pat.add_argument("--base-bench", default="", help="Direct frozen baseline binary command for equal fixed work; no shell-wrapper children")
     pat.add_argument("--cand-bench", default="", help="Direct rebuilt candidate binary command for the same fixed work")
     pat.add_argument("--fixed-work", action="store_true", help="Confirm benchmark commands perform equal fixed work")
-    pat.add_argument("--rounds", type=_positive_int, default=2, help="ABBA rounds per passing specialization")
+    pat.add_argument("--rounds", type=_positive_int, default=6, help="ABBA rounds per passing specialization (default 6, below 5 screens only)")
     pat.add_argument("--output-capacity", type=_nonnegative_int, default=None, help="Output capacity in bytes for --baseline-file verification")
     pat.add_argument("--apply-winner", action="store_true", help="Write winning specialization back to target source file if verified")
     pat.add_argument("--provenance", default="", help="Optional sealed compilation provenance.json; requires target source match and checks for drift")
@@ -1405,7 +1407,7 @@ def build_parser() -> argparse.ArgumentParser:
              "$CPU_XRAY_OUTPUT_FILES, $CPU_XRAY_OUTPUT_FILES_JSON)",
     )
     piter.add_argument("--rounds", type=_positive_int, default=None,
-                       help="Palindromic ABBA rounds (default: 5; 6 with --evidence cpu-time)")
+                       help="Palindromic ABBA rounds (default: 6)")
     piter.add_argument("--control", action="store_true", help="Require before/after baseline A/A controls (enabled by default)")
     piter.add_argument("--no-control", action="store_true", help="Disable A/A controls for fast unverified screening (cannot --promote)")
     piter.add_argument("--against", choices=["incumbent", "baseline"], default="incumbent", help="Compare against promoted incumbent (default) or original frozen baseline")
@@ -1453,7 +1455,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     pconf.add_argument("--allow-different-output", action="store_true", help="Allow byte-different output when --verify proves equivalence")
     pconf.add_argument("--rounds", type=_positive_int, default=None,
-                       help="Palindromic ABBA rounds (default: 5; 6 with --evidence cpu-time)")
+                       help="Palindromic ABBA rounds (default: 6)")
     pconf.add_argument("--no-control", action="store_true", help="Disable A/A controls (cannot reach SHIP_READY)")
     pconf.add_argument("--min-held-out-ratio", type=float, default=0.98, help="Non-regression floor for held-out workloads (default: 0.98)")
     pconf.add_argument("--wait-quiet-seconds", type=_nonnegative_float, default=0.0, help="Wait up to N seconds for a quiet host")

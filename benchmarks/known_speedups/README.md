@@ -33,8 +33,16 @@ repeated calls itself, which would erase the bottleneck before cpu-xray sees it.
 ## Adding a case
 
 Create a directory with `slow.c`, `fast.c` (same output, byte for byte) and
-`case.json` (`function`, optional `args`, `lesson`). Mark the function
+`case.json` (`function`, `expected_regime`, lowercase `advice_keyword`, `lesson` and optional `args`). Mark the function
 `__attribute__((noinline))` so it keeps its name, and keep one run of
 `slow.c` under about one second so the Valgrind fallback stays affordable.
 A false accept rate is only meaningful over many A/A runs: use `--aa-runs 20`
 or more before quoting one.
+
+## Advice score
+
+Each case declares an expected regime and a keyword for the first recommendation.
+The runner records the actual recommendation and reports `advice_hit_rate` separately
+from timing. A hit requires the expected top hotspot, regime and action. Unit tests
+also compile the slow and optimized sources and check that the same diagnosis
+does not persist after the known fix.

@@ -42,7 +42,7 @@ from .c_context import CPreprocessingError
 from .diff_tester import DiffTestVerdict, run_differential_micro_fuzz
 from .hotspot import ExtractedChunk, extract_optimization_chunk
 from .ir_asm_analyzer import analyze_source_function
-from .profiler import ABBAResult, _exec_runner as _run_project_command, accepts_optimization, run_abba_comparison
+from .profiler import ABBAResult, _exec_runner as _run_project_command, accepts_autotune_winner, run_abba_comparison
 from .project_copy import ProjectCopy, baseline_command
 from .source_edit import source_digest, verify_source_snapshot
 
@@ -68,14 +68,14 @@ def build_autotune_contract_footer(lang: str = "rust") -> str:
     if lang == "rust":
         return (
             "=== CPU X-RAY OUTPUT CONTRACT (REQUIRED FORMAT) ===\n"
-            "1. Expose 1-3 compile-time tuning constants at the top of your snippet, e.g.:\n"
+            "1. First rank opportunities to reduce algorithmic work, reuse results, improve layout or use SIMD. Optionally expose 1-3 compile-time tuning constants at the top of your snippet, e.g.:\n"
             "```rust\n"
             "const XRAY_TILE: usize = 64;\n"
             "const XRAY_STEP: usize = 4;\n"
             "```\n"
             "2. Output ONE complete ```rust ... ``` code block containing the drop-in replacement for the target function "
             "(preserving its exact signature and visibility, plus any private helper functions/consts it needs).\n"
-            "3. Immediately after the code block, output ONE ```tuning ... ``` JSON array with 2-4 candidate constant "
+            "3. Only when tuning constants are useful, follow the code with ONE ```tuning ... ``` JSON array with 2-4 candidate constant "
             "specializations spanning cache/tile/unroll tradeoffs (every entry MUST preserve identical outputs):\n"
             "```tuning\n"
             "[\n"
@@ -87,14 +87,14 @@ def build_autotune_contract_footer(lang: str = "rust") -> str:
         )
     return (
         "=== CPU X-RAY OUTPUT CONTRACT (REQUIRED FORMAT) ===\n"
-        "1. Expose 1-3 `#ifndef` tuning macros at the top of your snippet, e.g.:\n"
+        "1. First rank opportunities to reduce algorithmic work, reuse results, improve layout or use SIMD. Optionally expose 1-3 `#ifndef` tuning macros at the top of your snippet, e.g.:\n"
         "```c\n"
         "#ifndef XRAY_TILE\n"
         "#define XRAY_TILE 64\n"
         "#endif\n"
         "```\n"
         "2. Output ONE complete ```c ... ``` code block containing the drop-in replacement function.\n"
-        "3. Immediately after the code block, output ONE ```tuning ... ``` JSON array with 2-4 candidate specializations:\n"
+        "3. Only when tuning constants are useful, follow the code with ONE ```tuning ... ``` JSON array with 2-4 candidate specializations:\n"
         "```tuning\n"
         "[\n"
         "  {\"label\": \"tile32\", \"defines\": {\"XRAY_TILE\": 32}},\n"
@@ -130,7 +130,7 @@ def build_llm_optimization_prompt(
     _autotune_language(chunk.language)
     ws_kb = working_set_kb
     if ws_kb is None:
-        ws_kb = (sum(chunk.table_footprints.values()) / 1024.0) if chunk.table_footprints else 32.0
+        ws_kb = (sum(chunk.table_footprints.values()) / 1024.0) if chunk.table_footprints else None
 
     guardrails = render_turn1_guardrails(
         cpus[0],
@@ -145,7 +145,7 @@ def build_llm_optimization_prompt(
             src,
             function_name,
             cpus,
-            working_set_kb=ws_kb,
+            working_set_kb=working_set_kb,
             family=family,
             include_extracted_chunk=True,
         )
@@ -192,8 +192,10 @@ def parse_llm_optimization_response(raw_text: str, *, default_lang: str = "rust"
                         if defs:
                             lbl = str(item.get("label") or f"spec_{idx}")
                             tuning_specs.append({"label": lbl, "defines": defs})
-        except Exception:
-            pass
+            if not isinstance(parsed, list) or len(tuning_specs) != len(parsed):
+                raise ValueError("expected an array of specializations with nonempty defines")
+        except ValueError as exc:
+            return ParsedLLMResponse(ok=False, code="", language=default_lang, error=f"Invalid tuning JSON: {exc}")
         cleaned_no_tuning = _TUNING_BLOCK_RE.sub("", cleaned).strip()
     else:
         cleaned_no_tuning = cleaned
@@ -208,8 +210,11 @@ def parse_llm_optimization_response(raw_text: str, *, default_lang: str = "rust"
             error="No fenced code block found in LLM response.",
         )
 
-    # Choose the longest code block (in case the model wrote a tiny 2-line example before the main implementation)
-    best_b = max(blocks, key=lambda m: len(m.group("code")))
+    def block_score(block):
+        language = _AUTOTUNE_LANGUAGES.get((block["lang"] or default_lang).lower())
+        return language == default_lang, language is not None, len(block["code"])
+
+    best_b = max(blocks, key=block_score)
     lang = (best_b.group("lang") or default_lang).lower()
     try:
         lang = _autotune_language(lang)
@@ -263,11 +268,17 @@ def apply_const_overrides(code: str, defines: dict[str, Any], *, lang: str = "ru
             out = "\n".join(missing) + "\n" + out
         return out
 
-    # C / C++: insert `#define K V` right after `#include` lines
+    # Rewrite object macros in place. For absent macros, insert `#define K V` right after `#include` lines
     prefix: list[str] = []
     for k, v in defines.items():
         if re.match(r"^[A-Za-z_]\w*$", str(k)) and isinstance(v, (int, float, bool)):
             val_s = ("1" if v else "0") if isinstance(v, bool) else str(v)
+            definition = re.compile(rf"^([ \t]*#[ \t]*define[ \t]+{re.escape(k)})[ \t]+[^\n]*$", re.MULTILINE)
+            if definition.search(code):
+                if any(m[0].rstrip().endswith("\\") for m in definition.finditer(code)):
+                    raise ValueError(f"Cannot specialize multiline macro {k}")
+                code = definition.sub(lambda m: f"{m[1]} {val_s}", code)
+                continue
             prefix.append(f"#undef {k}\n#define {k} {val_s}")
     if not prefix:
         return code
@@ -375,7 +386,7 @@ def evaluate_and_sweep_llm_response(
     build_cmd: str | None = None,
     baseline_bench_cmd: str | None = None,
     candidate_bench_cmd: str | None = None,
-    abba_rounds: int = 2,
+    abba_rounds: int = 6,
     max_live_sweep_variants: int = 3,
     fixed_work: bool = False,
     expected_source: tuple[Path, bytes] | None = None,
@@ -393,7 +404,7 @@ def evaluate_and_sweep_llm_response(
     forbid_unsafe = chunk.forbid_unsafe
     ws_kb = working_set_kb
     if ws_kb is None:
-        ws_kb = sum(chunk.table_footprints.values()) / 1024.0 if chunk.table_footprints else 32.0
+        ws_kb = sum(chunk.table_footprints.values()) / 1024.0 if chunk.table_footprints else None
     parsed = parse_llm_optimization_response(raw_llm_response, default_lang=lang)
     if not parsed.ok:
         return AutotuneSweepReport(
@@ -489,7 +500,7 @@ def evaluate_and_sweep_llm_response(
                 return True
             diagnostic = proc.stdout + "\n" + proc.stderr
         record(ev, DiffTestVerdict(ok=False, parity_passed=False, bug_category=category,
-                                  diagnostic_summary=diagnostic.strip()[-400:]))
+                                  diagnostic_summary=diagnostic.strip()[:1200]))
         return False
 
     # Keep each candidate's build artifacts alive through timing. Neither builds
@@ -665,7 +676,7 @@ def evaluate_and_sweep_llm_response(
                             frozen_baseline,
                             command,
                             rounds=abba_rounds, cwd=copy.cwd, baseline_label="baseline",
-                            candidate_label=ev.label, fixed_work=fixed_work,
+                            candidate_label=ev.label, fixed_work=fixed_work, control=fixed_work and abba_rounds >= 5,
                         )
                         verify_source_snapshot({command[0]: digest, frozen_baseline[0]: frozen_baseline_digest})
                         verify_source_snapshot(copied_inputs[ev.label])
@@ -684,7 +695,7 @@ def evaluate_and_sweep_llm_response(
 
             verify_compilation(provenance)
     accepted = [ev for ev in ordered
-                if accepts_optimization(measurements.get(ev.label), parity_passed=ev.parity_passed is True)]
+                if accepts_autotune_winner(measurements.get(ev.label), parity_passed=ev.parity_passed is True)]
     winner = max(accepted, key=lambda ev: measurements[ev.label].cycle_reduction_ratio) if accepted else None
     # Diagnostics are explicitly separate from an accepted winner.
     diagnostic = winner or next((ev for ev in ordered if ev.label in diffs), None)
@@ -699,6 +710,12 @@ def evaluate_and_sweep_llm_response(
                      f"verdict={ev.abba_verdict}; error={ev.compile_error or ev.bug_category or 'none'}")
         if ev.label in diffs:
             lines.append(diffs[ev.label].diagnostic_summary)
+            if diffs[ev.label].cases_failed:
+                lines.append("First failure: " + str(diffs[ev.label].cases_failed[0])[:400])
+        timing = measurements.get(ev.label)
+        if timing:
+            lines.append(f"Wall {timing.wall_speedup:.4f}x, cycles {timing.cycle_reduction_ratio:.4f}x. "
+                         f"Paired gate: {timing.hardware_gate or 'screen only'}")
         lines.append("Synthetic static evidence: " + json.dumps(ev.per_cpu_cost, sort_keys=True))
     return AutotuneSweepReport(
         ok=True, function_name=target_fn, parsed_variants_count=len(evals), compiling_variants_count=len(compiling),

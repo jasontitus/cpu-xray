@@ -51,6 +51,18 @@ class ProfileIdentityTests(unittest.TestCase):
         ), self.assertRaisesRegex(ValueError, "Unsupported local CPU"):
             cpu_profiles.resolve_cpu_profile("local")
 
+    def test_unlisted_apple_variants_require_host_topology(self):
+        for brand in ("Apple M1 Pro", "Apple M2", "Apple M3 Max", "Apple M4 Max"):
+            with self.subTest(brand=brand), patch.object(cpu_profiles.platform, "system", return_value="Darwin"), patch.object(
+                cpu_profiles.subprocess, "check_output", side_effect=[brand, "8", "4", "131072", "196608", "16777216", "128"]
+            ):
+                profile = cpu_profiles.resolve_cpu_profile("local")
+                self.assertEqual(profile.llvm_mcpu, "apple-" + brand.split()[1].lower())
+                self.assertEqual(profile.display_name, brand)
+                self.assertEqual((profile.p_cores, profile.l1d_kb, profile.l2_kb), (8, 128, 16384))
+                self.assertIn("l2_kb", profile.host_measured_fields)
+                self.assertFalse(profile.specification_fields)
+
     def test_supported_product_detection_is_exact(self):
         with patch.object(cpu_profiles.platform, "system", return_value="Darwin"), patch.object(
             cpu_profiles.subprocess, "check_output", return_value="Apple M5 Max\n"
