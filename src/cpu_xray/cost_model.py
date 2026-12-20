@@ -84,6 +84,41 @@ def _classify_cache_tier(working_set_kb: float, cpu: CPUProfile) -> tuple[str, f
     return "DRAM_SPILL", round(cpu.dram_latency_ns * cpu.peak_ghz, 1)
 
 
+def _append_forensic_safety_flags(
+    static_prof: StaticCodeProfile,
+    flags: list[str],
+    prescriptions: list[str],
+) -> None:
+    """Attach `OVERALIGNED_SLICE_VEC_CAST` and `NAN_SWALLOW_INTRINSIC` flags across all codegen-available paths."""
+    if static_prof.unaligned_vec_accesses:
+        by_param_oa: dict[str, tuple[int, int]] = {}
+        for oa in static_prof.unaligned_vec_accesses:
+            if not isinstance(oa, dict):
+                continue
+            p_nm = str(oa.get("parameter") or "<unknown>")
+            req_a = int(oa.get("required_align") or 16)
+            dec_e = int(oa.get("declared_elem_bytes") or 1)
+            prev_oa = by_param_oa.get(p_nm)
+            by_param_oa[p_nm] = (req_a, dec_e) if prev_oa is None else (max(prev_oa[0], req_a), min(prev_oa[1], dec_e))
+        for p_nm in sorted(by_param_oa):
+            req_a, dec_e = by_param_oa[p_nm]
+            fl = f"OVERALIGNED_SLICE_VEC_CAST({p_nm}:align={req_a}>elem={dec_e}B)"
+            if fl not in flags:
+                flags.append(fl)
+        prescriptions.append(
+            "Replace over-aligned SIMD/word pointer casts with unaligned intrinsics (`vld1q_*` / `_mm256_loadu_*` / "
+            "`std::memcpy` / `ptr::read_unaligned`) or guard with `(uintptr_t(ptr) & (ALIGN - 1)) == 0`; verify with `--check-unaligned`."
+        )
+    if static_prof.nan_swallow_ops:
+        fl_nan = f"NAN_SWALLOW_INTRINSIC({','.join(static_prof.nan_swallow_ops)})"
+        if fl_nan not in flags:
+            flags.append(fl_nan)
+        prescriptions.append(
+            "Kernel uses NaN-absorbing `maxnum`/`minnum` (`fmaxf`/`f32::max`) without a surviving per-operand `isnan` guard "
+            "(note `-ffast-math` deletes `v != v`): verify IEEE `NaN` propagation."
+        )
+
+
 def evaluate_cpu_cost(
     static_prof: StaticCodeProfile,
     cpu: CPUProfile | str,
@@ -154,19 +189,33 @@ def evaluate_cpu_cost(
             + ("a loop CFG cycle" if static_prof.num_loops > 0 else "a complete straight-line function") if not loop_region_matches else
             static_prof.mca.unavailable_reason or "Matching requested MCA model unavailable"
         )
+        cap_flags: list[str] = []
+        cap_presc: list[str] = []
+        if codegen_available:
+            _append_forensic_safety_flags(static_prof, cap_flags, cap_presc)
+        cap_flags.append("STATIC_CYCLE_ESTIMATE_UNAVAILABLE")
+        cap_presc.append("Capacity hypothesis only; obtain matching function codegen and CPU model before static ranking.")
         return CPUCostEstimate(
             cpu_id=prof.cpu_id, cpu_display_name=prof.display_name,
             function_name=static_prof.function_name, working_set_kb=round(ws_kb, 1),
             cache_residency_tier=cache_tier, modeled_random_load_cycles=load_lat_cyc,
             est_cycles_per_iter=None, est_effective_ipc=None, simd_utilization_ratio=0.0,
             primary_regime="UNRESOLVED_OR_INLINED_SYMBOL" if missing_symbol else "CAPACITY_ONLY_UNAVAILABLE_TARGET_EVIDENCE",
-            bottleneck_flags=["STATIC_CYCLE_ESTIMATE_UNAVAILABLE"],
-            prescriptions=["Capacity hypothesis only; obtain matching function codegen and CPU model before static ranking."],
+            bottleneck_flags=cap_flags,
+            prescriptions=cap_presc,
             static_profile=static_prof, evidence_available=codegen_available, unavailable_reason=reason,
         )
 
     # Guard 2: Straight-line dispatcher / helper with zero loops
     if static_prof.num_loops == 0:
+        sl_flags: list[str] = []
+        sl_presc: list[str] = []
+        _append_forensic_safety_flags(static_prof, sl_flags, sl_presc)
+        sl_flags.append("NO_LOOP_IN_FUNCTION")
+        sl_presc.append(
+            "Function has no natural loops in IR (likely an outer wrapper or straight-line helper); "
+            "inspect its loop-bearing callees instead."
+        )
         return CPUCostEstimate(
             cpu_id=prof.cpu_id,
             cpu_display_name=prof.display_name,
@@ -178,11 +227,8 @@ def evaluate_cpu_cost(
             est_effective_ipc=round(static_prof.mca.mca_ipc, 2),
             simd_utilization_ratio=min(1.0, float(static_prof.max_simd_bits) / float(max(128, prof.simd_width_bits))),
             primary_regime="STRAIGHT_LINE_NO_LOOP",
-            bottleneck_flags=["NO_LOOP_IN_FUNCTION"],
-            prescriptions=[
-                "Function has no natural loops in IR (likely an outer wrapper or straight-line helper); "
-                "inspect its loop-bearing callees instead."
-            ],
+            bottleneck_flags=sl_flags,
+            prescriptions=sl_presc,
             static_profile=static_prof,
             evidence_available=True,
             ranking_eligible=True,
@@ -191,6 +237,9 @@ def evaluate_cpu_cost(
     simd_ratio = min(1.0, float(static_prof.loop_max_simd_bits) / float(max(128, prof.simd_width_bits)))
     if static_prof.loop_max_simd_bits == 0 and static_prof.swar_ctz_xor_ops > 0:
         simd_ratio = 0.50  # 64-bit SWAR word-at-a-time
+
+    # Correctness / UB hazards come first so Turn-2 `[:5]` never truncates them behind heuristic perf flags
+    _append_forensic_safety_flags(static_prof, flags, prescriptions)
 
     # Flag microarchitectural hazards
     if static_prof.loop_bounds_check_edges > 0:
@@ -528,6 +577,14 @@ def _render_static_evidence(sprof: StaticCodeProfile) -> list[str]:
         lines.append("  Vectorized Remarks: " + " | ".join(sprof.vectorized_remarks[:2]))
     if sprof.missed_vectorize_remarks:
         lines.append("  Missed-SIMD Remarks: " + " | ".join(sprof.missed_vectorize_remarks[:2]))
+    if sprof.unaligned_vec_accesses:
+        oa_s = ", ".join(
+            f"{u.get('parameter', '?')}:{u.get('op', 'load')}({u.get('ir_type', '?')}, align={u.get('required_align')} > {u.get('declared_elem_bytes')}B)"
+            for u in sprof.unaligned_vec_accesses[:4]
+        )
+        lines.append("  Overaligned Vector Accesses: " + oa_s)
+    if sprof.nan_swallow_ops:
+        lines.append("  NaN-Absorbing Intrinsics: " + ", ".join(sprof.nan_swallow_ops))
     return lines
 
 

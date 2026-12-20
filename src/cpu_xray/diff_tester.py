@@ -92,26 +92,110 @@ def _synthesize_c_diff_driver(function_name: str, abi: str, output_capacity: int
 #include <string.h>
 #include "implementation.c"
 {_c_case_declarations()}
-static int probe(const char *name, const uint8_t *inp, size_t n, size_t cap, uint8_t fill) {{
-    if (cap > SIZE_MAX - 64) return 8;
-    uint8_t *buf = (uint8_t *)malloc(cap + 64);
-    if (!buf) return 8;
-    memset(buf, fill, cap + 64);
-    memset(buf, 0xDE, 32); memset(buf + 32 + cap, 0xEF, 32);
-    uint8_t *out = buf + 32;
+static int probe_ex(const char *name, const uint8_t *raw_inp, size_t n, size_t cap, uint8_t fill,
+                    size_t in_off, size_t out_off, int emit, uint8_t **saved_out, size_t *saved_ret, uint64_t *saved_val) {{
+    if (in_off > 15 || out_off > 15 || cap > SIZE_MAX - 128 || n > SIZE_MAX - 128) return 8;
+    uint8_t *in_backing = (uint8_t *)malloc(n + 96);
+    uint8_t *buf = (uint8_t *)malloc(cap + 96);
+    if (!in_backing || !buf) {{ free(in_backing); free(buf); return 8; }}
+    size_t in_pad = (16u - (size_t)(((uintptr_t)in_backing + 32u) & 15u)) & 15u;
+    size_t in_pre = 32u + in_pad + in_off;
+    memset(in_backing, 0xDE, in_pre);
+    if (n) memcpy(in_backing + in_pre, raw_inp, n);
+    memset(in_backing + in_pre + n, 0xEF, 32);
+    const uint8_t *inp = in_backing + in_pre;
+
+    size_t out_pad = (16u - (size_t)(((uintptr_t)buf + 32u) & 15u)) & 15u;
+    size_t out_pre = 32u + out_pad + out_off;
+    memset(buf, fill, out_pre + cap + 32u);
+    memset(buf, 0xDE, out_pre);
+    memset(buf + out_pre + cap, 0xEF, 32);
+    uint8_t *out = buf + out_pre;
     {call}
-    for (size_t i = 0; i < 32; i++) {{
-        if (buf[i] != 0xDE || buf[32 + cap + i] != 0xEF) {{
-            fprintf(stderr, "CANARY_OOB case=%s cap=%zu\\n", name, cap); free(buf); return 4;
+    for (size_t i = 0; i < in_pre; i++) {{
+        if (in_backing[i] != 0xDE) {{
+            fprintf(stderr, "CANARY_OOB case=%s stage=input_pre cap=%zu\\n", name, cap);
+            free(in_backing); free(buf); return 4;
         }}
     }}
-    if (ret > cap) {{ fprintf(stderr, "BAD_RET case=%s len=%zu ret=%zu cap=%zu\\n", name, n, ret, cap); free(buf); return 5; }}
-    printf("CASE:%s|in=%zu|ret=%zu|value=%llu|data=", name, n, ret, (unsigned long long)value);
-    for (size_t i = 0; i < ret; i++) printf("%02x", out[i]);
-    printf("\\n"); free(buf); return 0;
+    for (size_t i = 0; i < 32; i++) {{
+        if (in_backing[in_pre + n + i] != 0xEF) {{
+            fprintf(stderr, "CANARY_OOB case=%s stage=input_post cap=%zu\\n", name, cap);
+            free(in_backing); free(buf); return 4;
+        }}
+    }}
+    if (n && memcmp(inp, raw_inp, n) != 0) {{
+        fprintf(stderr, "INPUT_MUTATED case=%s len=%zu\\n", name, n);
+        free(in_backing); free(buf); return 7;
+    }}
+    for (size_t i = 0; i < out_pre; i++) {{
+        if (buf[i] != 0xDE) {{
+            fprintf(stderr, "CANARY_OOB case=%s cap=%zu\\n", name, cap);
+            free(in_backing); free(buf); return 4;
+        }}
+    }}
+    for (size_t i = 0; i < 32; i++) {{
+        if (buf[out_pre + cap + i] != 0xEF) {{
+            fprintf(stderr, "CANARY_OOB case=%s cap=%zu\\n", name, cap);
+            free(in_backing); free(buf); return 4;
+        }}
+    }}
+    if (ret > cap) {{
+        fprintf(stderr, "BAD_RET case=%s len=%zu ret=%zu cap=%zu\\n", name, n, ret, cap);
+        free(in_backing); free(buf); return 5;
+    }}
+    if (saved_ret) *saved_ret = ret;
+    if (saved_val) *saved_val = value;
+    if (saved_out) {{
+        *saved_out = (uint8_t *)malloc(ret ? ret : 1);
+        if (!*saved_out) {{ free(in_backing); free(buf); return 8; }}
+        if (ret) memcpy(*saved_out, out, ret);
+    }}
+    if (emit) {{
+        printf("CASE:%s|in=%zu|ret=%zu|value=%llu|data=", name, n, ret, (unsigned long long)value);
+        for (size_t i = 0; i < ret; i++) printf("%02x", out[i]);
+        printf("\\n");
+    }}
+    free(in_backing); free(buf); return 0;
+}}
+static int probe(const char *name, const uint8_t *inp, size_t n, size_t cap, uint8_t fill) {{
+    return probe_ex(name, inp, n, cap, fill, 0, 0, 1, NULL, NULL, NULL);
+}}
+static int probe_unaligned_pair(const char *base_name, const uint8_t *inp, size_t n, size_t cap, size_t in_off, size_t out_off) {{
+    char tag[96];
+    snprintf(tag, sizeof(tag), "%s_unaligned_in%zu_out%zu", base_name, in_off, out_off);
+    uint8_t *out_a = NULL, *out_b = NULL;
+    size_t ret_a = 0, ret_b = 0;
+    uint64_t val_a = 0, val_b = 0;
+    int rc = probe_ex(tag, inp, n, cap, 0xA5, in_off, out_off, 0, &out_a, &ret_a, &val_a);
+    if (rc) {{ free(out_a); return rc; }}
+    rc = probe_ex(tag, inp, n, cap, 0x5A, in_off, out_off, 0, &out_b, &ret_b, &val_b);
+    if (rc) {{ free(out_a); free(out_b); return rc; }}
+    if (ret_a != ret_b || val_a != val_b || (ret_a && memcmp(out_a, out_b, ret_a) != 0)) {{
+        fprintf(stderr, "UNWRITTEN_POISON case=%s len=%zu ret_a=%zu ret_b=%zu\\n", tag, n, ret_a, ret_b);
+        free(out_a); free(out_b); return 6;
+    }}
+    printf("CASE:%s|in=%zu|ret=%zu|value=%llu|data=", tag, n, ret_a, (unsigned long long)val_a);
+    for (size_t i = 0; i < ret_a; i++) printf("%02x", out_a[i]);
+    printf("\\n");
+    free(out_a); free(out_b);
+    return 0;
 }}
 int main(int argc, char **argv) {{
     const char *mode = argc > 1 ? argv[1] : "verify";
+    if (!strcmp(mode, "verify_unaligned")) {{
+        static const struct {{ size_t case_idx; size_t in_off; size_t out_off; }} specs[] = {{
+            {{2, 1, 3}}, {{3, 1, 1}}, {{3, 0, 4}}, {{3, 3, 5}}, {{4, 8, 0}}, {{4, 1, 3}}, {{6, 7, 1}}
+        }};
+        for (size_t si = 0; si < sizeof(specs) / sizeof(specs[0]); si++) {{
+            size_t ci = specs[si].case_idx;
+            size_t n = cases[ci].len;
+            size_t cap = {cap};
+            int rc = probe_unaligned_pair(cases[ci].name, cases[ci].ptr, n, cap, specs[si].in_off, specs[si].out_off);
+            if (rc) return rc;
+        }}
+        return 0;
+    }}
     if (!strcmp(mode, "bench") || !strcmp(mode, "verify_bench")) {{
         size_t n = 65536;
         uint8_t *inp = (uint8_t *)malloc(n);
@@ -155,30 +239,76 @@ def _synthesize_rust_diff_driver(function_name: str, abi: str, output_capacity: 
     cap = str(output_capacity) if output_capacity is not None else "n * 2 + 4096"
     cases = ",\n".join(f'("{name}", &[{",".join(map(str, data))}])' for name, data in _edge_corpora())
     if abi == "byte_reduce":
-        call = f"let value = implementation::{function_name}(inp); let ret = 0usize;"
+        call = f"let value = implementation::{function_name}(inp_slice) as u64; let ret = 0usize;"
         bench = f"sink = sink.wrapping_add(implementation::{function_name}(std::hint::black_box(&inp[(i & 3)..])) as u64);"
     else:
-        call = f"let ret = implementation::{function_name}(inp, &mut buf[32..32 + cap]); let value = 0u64;"
+        call = f"let ret = implementation::{function_name}(inp_slice, &mut buf[out_pre..out_pre + cap]); let value = 0u64;"
         bench = f"sink = sink.wrapping_add(implementation::{function_name}(std::hint::black_box(&inp), std::hint::black_box(&mut out)) as u64);"
     benchmark_cases = 4 if abi == "byte_reduce" else 1
     return f"""
 mod implementation {{ include!("implementation.rs"); }}
 static CASES: &[(&str, &[u8])] = &[{cases}];
-fn probe(name: &str, inp: &[u8], cap: usize, fill: u8) -> Result<(), String> {{
-    let mut buf = vec![fill; cap.checked_add(64).ok_or("CAPACITY_OVERFLOW")?];
-    buf[..32].fill(0xDE); buf[32 + cap..].fill(0xEF);
+fn probe_ex(name: &str, raw_inp: &[u8], cap: usize, fill: u8, in_off: usize, out_off: usize, emit: bool) -> Result<(usize, u64, Vec<u8>), String> {{
+    let mut in_buf = vec![0xDEu8; raw_inp.len().checked_add(96).ok_or("CAPACITY_OVERFLOW")?];
+    let in_pad = (16usize.wrapping_sub((in_buf.as_ptr() as usize).wrapping_add(32) & 15)) & 15;
+    let in_pre = 32 + in_pad + (in_off & 15);
+    in_buf[..in_pre].fill(0xDE);
+    in_buf[in_pre..in_pre + raw_inp.len()].copy_from_slice(raw_inp);
+    in_buf[in_pre + raw_inp.len()..in_pre + raw_inp.len() + 32].fill(0xEF);
+    let inp_slice = &in_buf[in_pre..in_pre + raw_inp.len()];
+
+    let mut buf = vec![fill; cap.checked_add(96).ok_or("CAPACITY_OVERFLOW")?];
+    let out_pad = (16usize.wrapping_sub((buf.as_ptr() as usize).wrapping_add(32) & 15)) & 15;
+    let out_pre = 32 + out_pad + (out_off & 15);
+    buf[..out_pre].fill(0xDE);
+    buf[out_pre + cap..out_pre + cap + 32].fill(0xEF);
     {call}
-    if buf[..32].iter().any(|&v| v != 0xDE) || buf[32 + cap..].iter().any(|&v| v != 0xEF) {{
+    if in_buf[..in_pre].iter().any(|&v| v != 0xDE) || in_buf[in_pre + raw_inp.len()..in_pre + raw_inp.len() + 32].iter().any(|&v| v != 0xEF) {{
+        return Err(format!("CANARY_OOB case={{name}} stage=input cap={{cap}}"));
+    }}
+    if &in_buf[in_pre..in_pre + raw_inp.len()] != raw_inp {{
+        return Err(format!("INPUT_MUTATED case={{name}} len={{}}", raw_inp.len()));
+    }}
+    if buf[..out_pre].iter().any(|&v| v != 0xDE) || buf[out_pre + cap..out_pre + cap + 32].iter().any(|&v| v != 0xEF) {{
         return Err(format!("CANARY_OOB case={{name}} cap={{cap}}"));
     }}
-    if ret > cap {{ return Err(format!("BAD_RET case={{name}} len={{}} ret={{ret}} cap={{cap}}", inp.len())); }}
-    print!("CASE:{{name}}|in={{}}|ret={{ret}}|value={{value}}|data=", inp.len());
-    for v in &buf[32..32 + ret] {{ print!("{{v:02x}}"); }}
-    println!(); Ok(())
+    if ret > cap {{ return Err(format!("BAD_RET case={{name}} len={{}} ret={{ret}} cap={{cap}}", raw_inp.len())); }}
+    let data = buf[out_pre..out_pre + ret].to_vec();
+    if emit {{
+        print!("CASE:{{name}}|in={{}}|ret={{ret}}|value={{value}}|data=", raw_inp.len());
+        for v in &data {{ print!("{{v:02x}}"); }}
+        println!();
+    }}
+    Ok((ret, value, data))
+}}
+fn probe(name: &str, inp: &[u8], cap: usize, fill: u8) -> Result<(), String> {{
+    probe_ex(name, inp, cap, fill, 0, 0, true).map(|_| ())
 }}
 fn main() {{
     let args: Vec<String> = std::env::args().collect();
     let mode = args.get(1).map(String::as_str).unwrap_or("verify");
+    if mode == "verify_unaligned" {{
+        for &(ci, in_off, out_off) in &[(2usize, 1usize, 3usize), (3, 1, 1), (3, 0, 4), (3, 3, 5), (4, 8, 0), (4, 1, 3), (6, 7, 1)] {{
+            let (base_name, inp) = CASES[ci];
+            let n = inp.len();
+            let cap = {cap};
+            let tag = format!("{{base_name}}_unaligned_in{{in_off}}_out{{out_off}}");
+            let a = match probe_ex(&tag, inp, cap, 0xA5, in_off, out_off, false) {{
+                Ok(v) => v, Err(e) => {{ eprintln!("{{e}}"); std::process::exit(2); }}
+            }};
+            let b = match probe_ex(&tag, inp, cap, 0x5A, in_off, out_off, false) {{
+                Ok(v) => v, Err(e) => {{ eprintln!("{{e}}"); std::process::exit(2); }}
+            }};
+            if a != b {{
+                eprintln!("UNWRITTEN_POISON case={{tag}} len={{n}} ret_a={{}} ret_b={{}}", a.0, b.0);
+                std::process::exit(2);
+            }}
+            print!("CASE:{{tag}}|in={{n}}|ret={{}}|value={{}}|data=", a.0, a.1);
+            for v in &a.2 {{ print!("{{v:02x}}"); }}
+            println!();
+        }}
+        return;
+    }}
     if mode == "bench" || mode == "verify_bench" {{
         let n = 65536usize;
         let inp: Vec<u8> = (0..n).map(|i| CASES[6].1[i % CASES[6].1.len()]).collect();
@@ -249,6 +379,8 @@ def _probe(binary: Path, args: list[str], timeout: float, *,
         full = process.stderr
         error = full.strip()[-600:] or f"exit={process.returncode}"
         category = ("CANARY_OOB_OVERWRITE" if "CANARY_OOB" in full else
+                    "INPUT_MUTATED" if "INPUT_MUTATED" in full else
+                    "UNWRITTEN_OUTPUT_POISON" if "UNWRITTEN_POISON" in full else
                     "INVALID_RETURN_LENGTH" if "BAD_RET" in full else
                     "ROUNDTRIP_FAIL" if "ROUNDTRIP_FAIL" in full else
                     "CORPUS_READ_FAILED" if "CORPUS_READ_FAILED" in full else
@@ -312,6 +444,7 @@ def run_differential_micro_fuzz(
     abba_rounds: int = 2,
     output_capacity: int | None = None,
     timeout_seconds: float = 15,
+    check_unaligned: bool = False,
 ) -> DiffTestVerdict:
     """Compare isolated implementations; report invalid reference contracts separately."""
     provenance = _capacity_provenance(output_capacity)
@@ -375,6 +508,45 @@ def run_differential_micro_fuzz(
             probes, category, error = _exact_capacity_checks(*binaries, rows[0], timeout_seconds)
             if category:
                 return failure(category, error)
+        if check_unaligned:
+            u_base, u_cat_b, u_err_b = _probe(binaries[0], ["verify_unaligned"], timeout_seconds)
+            if u_cat_b or len(u_base) != 7:
+                return failure("BASELINE_" + (u_cat_b or "EXEC_FAILED"), u_err_b or "Baseline unaligned slice verification failed")
+            u_cand, u_cat_c, u_err_c = _probe(binaries[1], ["verify_unaligned"], timeout_seconds)
+            if u_cat_c in ("TIMEOUT", "EXEC_FAILED", "CORPUS_READ_FAILED"):
+                return failure("CANDIDATE_" + u_cat_c, u_err_c or "Candidate unaligned slice verification failed")
+            if u_cat_c:
+                cat_u = u_cat_c if u_cat_c in ("CANARY_OOB_OVERWRITE", "UNWRITTEN_OUTPUT_POISON", "INPUT_MUTATED") else "UNALIGNED_SLICE_OFFSET_BUG"
+                return DiffTestVerdict(
+                    True,
+                    False,
+                    cat_u,
+                    f"Failed sub-16B unaligned slice-offset canary ({u_cat_c}): {u_err_c}",
+                    passed,
+                    [{"case": "verify_unaligned", "detail": u_err_c or u_cat_c}],
+                    capacity_provenance=provenance,
+                    exact_capacity_available=all(p["available"] for p in probes) if probes else None,
+                    exact_capacity_probes=probes,
+                )
+            if len(u_cand) != len(u_base):
+                return failure("CANDIDATE_EXEC_FAILED", "Candidate did not emit all unaligned slice verification records")
+            u_failed = [
+                {"case": b_row["case"], "detail": "Output bytes, value or returned length differ on sub-16B unaligned slice offset"}
+                for b_row, c_row in zip(u_base, u_cand) if b_row != c_row
+            ]
+            if u_failed:
+                return DiffTestVerdict(
+                    True,
+                    False,
+                    "UNALIGNED_SLICE_OFFSET_BUG",
+                    f"PASSED 16B-aligned cases, but FAILED sub-16B unaligned slice offsets: {[f['case'] for f in u_failed]}. "
+                    "Inspect over-aligned SIMD/word pointer casts, `align_to` prefix/suffix handling, or `(uintptr_t(ptr) & 15)` alignment peeling.",
+                    passed,
+                    u_failed,
+                    capacity_provenance=provenance,
+                    exact_capacity_available=all(p["available"] for p in probes) if probes else None,
+                    exact_capacity_probes=probes,
+                )
         abba = None
         if run_abba_on_pass:
             bench_rows = []

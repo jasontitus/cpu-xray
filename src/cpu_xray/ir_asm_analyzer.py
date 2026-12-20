@@ -137,6 +137,10 @@ class StaticCodeProfile:
     vectorized_remarks: list[str] = field(default_factory=list)
     missed_vectorize_remarks: list[str] = field(default_factory=list)
 
+    # Slice-offset vector alignment UB & NaN-absorbing FP intrinsic forensics
+    unaligned_vec_accesses: list[dict[str, Any]] = field(default_factory=list)
+    nan_swallow_ops: list[str] = field(default_factory=list)
+
     # Simulation of a heuristic-selected assembly region, not a measured hot loop.
     mca: MCALoopSimulation = field(default_factory=lambda: MCALoopSimulation(available=False))
 
@@ -461,26 +465,55 @@ _IR_DEF_HEADER_RE = re.compile(r"^define\s+[^@]*@(?P<qname>\"[^\"]+\"|[A-Za-z0-9
 _VEC_TYPE_RE = re.compile(r"<\s*(\d+)\s*x\s*(i\d+|float|double|half|bfloat)\s*>")
 
 
-def _extract_ir_functions(ir_txt: str) -> list[tuple[str, list[str]]]:
-    """Extract `(raw_symbol_name, body_lines)` for every `define ... @sym(...) { ... }` in LLVM IR."""
-    out: list[tuple[str, list[str]]] = []
+def _extract_ir_functions_with_sig(ir_txt: str) -> list[tuple[str, str, list[str]]]:
+    """Extract `(raw_symbol_name, param_sig_str, body_lines)` for every `define ... @sym(...) { ... }` in LLVM IR."""
+    out: list[tuple[str, str, list[str]]] = []
     lines = ir_txt.splitlines()
     i = 0
     n = len(lines)
     while i < n:
         ln = lines[i]
         if ln.startswith("define "):
-            m = _IR_DEF_HEADER_RE.match(ln)
+            header_parts = [ln]
+            while not re.sub(r";.*$", "", header_parts[-1]).rstrip().endswith("{") and i + 1 < n:
+                i += 1
+                header_parts.append(lines[i])
+            header_full = " ".join(re.sub(r";.*$", "", s).strip() for s in header_parts)
+            m = _IR_DEF_HEADER_RE.match(header_full)
             sym = m.group("qname").strip('"') if m else "unknown"
+            sig_str = ""
+            if m:
+                open_paren = header_full.find("(", m.end() - 1)
+                if open_paren >= 0:
+                    depth = 0
+                    in_q = False
+                    for ci in range(open_paren, len(header_full)):
+                        ch = header_full[ci]
+                        if ch == '"':
+                            in_q = not in_q
+                            continue
+                        if in_q:
+                            continue
+                        if ch == "(":
+                            depth += 1
+                        elif ch == ")":
+                            depth -= 1
+                            if depth == 0:
+                                sig_str = header_full[open_paren + 1 : ci]
+                                break
             body: list[str] = []
-            # Advance to opening `{` then until matching `^}`
             i += 1
             while i < n and lines[i].strip() != "}":
                 body.append(lines[i])
                 i += 1
-            out.append((sym, body))
+            out.append((sym, sig_str, body))
         i += 1
     return out
+
+
+def _extract_ir_functions(ir_txt: str) -> list[tuple[str, list[str]]]:
+    """Extract `(raw_symbol_name, body_lines)` for every `define ... @sym(...) { ... }` in LLVM IR."""
+    return [(sym, body) for sym, _, body in _extract_ir_functions_with_sig(ir_txt)]
 
 
 def _parse_make_dependencies(text: str) -> list[str]:
@@ -675,16 +708,953 @@ def _ir_symbols_in_source_span(ir_txt: str, source: Path, start: int, end: int) 
     return selected
 
 
+_IR_SCALAR_BYTES = {
+    "i1": 1, "i8": 1, "i16": 2, "half": 2, "bfloat": 2,
+    "i32": 4, "float": 4, "i64": 8, "double": 8, "i128": 16,
+}
+
+_C_SCALAR_ELEM_BYTES = {
+    "char": 1, "signed char": 1, "unsigned char": 1, "int8_t": 1, "uint8_t": 1, "bool": 1, "_Bool": 1, "std::byte": 1,
+    "short": 2, "signed short": 2, "unsigned short": 2, "int16_t": 2, "uint16_t": 2, "_Float16": 2, "__fp16": 2, "__bf16": 2,
+    "int": 4, "signed": 4, "signed int": 4, "unsigned": 4, "unsigned int": 4, "int32_t": 4, "uint32_t": 4, "float": 4, "wchar_t": 4,
+    "long": 8, "signed long": 8, "unsigned long": 8, "long long": 8, "signed long long": 8, "unsigned long long": 8,
+    "int64_t": 8, "uint64_t": 8, "size_t": 8, "ssize_t": 8, "ptrdiff_t": 8, "intptr_t": 8, "uintptr_t": 8, "double": 8,
+    "__int128": 16, "unsigned __int128": 16, "__int128_t": 16, "__uint128_t": 16,
+}
+
+_RUST_SCALAR_ELEM_BYTES = {
+    "u8": 1, "i8": 1, "bool": 1, "c_char": 1, "c_schar": 1, "c_uchar": 1,
+    "u16": 2, "i16": 2, "f16": 2, "bf16": 2, "c_short": 2, "c_ushort": 2,
+    "u32": 4, "i32": 4, "f32": 4, "char": 4, "c_int": 4, "c_uint": 4,
+    "u64": 8, "i64": 8, "f64": 8, "usize": 8, "isize": 8, "c_long": 8, "c_ulong": 8, "c_longlong": 8, "c_ulonglong": 8,
+    "u128": 16, "i128": 16,
+}
+
+
+def _split_top_level_commas_ir(text: str) -> list[str]:
+    if not text.strip():
+        return []
+    parts: list[str] = []
+    depth = 0
+    in_quote = False
+    cur: list[str] = []
+    for ch in text:
+        if ch == '"':
+            in_quote = not in_quote
+            cur.append(ch)
+            continue
+        if not in_quote:
+            if ch in "<([{":
+                depth += 1
+            elif ch in ">)]}":
+                depth -= 1
+            elif ch == "," and depth == 0:
+                parts.append("".join(cur).strip())
+                cur = []
+                continue
+        cur.append(ch)
+    if cur:
+        parts.append("".join(cur).strip())
+    return parts
+
+
+def _ir_type_bytes_and_lanes(ty_str: str) -> tuple[int, int]:
+    t = ty_str.strip()
+    m = _VEC_TYPE_RE.match(t)
+    if m:
+        lanes = int(m.group(1))
+        elem = m.group(2)
+        eb = _IR_SCALAR_BYTES.get(elem, int(elem[1:]) // 8 if elem.startswith("i") and elem[1:].isdigit() else 4)
+        return lanes * eb, lanes
+    if t in _IR_SCALAR_BYTES:
+        return _IR_SCALAR_BYTES[t], 1
+    if t.startswith("i") and t[1:].isdigit():
+        return max(1, (int(t[1:]) + 7) // 8), 1
+    return 4, 1
+
+
+def _ir_type_abi_align(ty_str: str) -> int:
+    t = ty_str.strip()
+    m = _VEC_TYPE_RE.match(t)
+    if m:
+        lanes = int(m.group(1))
+        alloc_lanes = 4 if lanes == 3 else lanes
+        elem = m.group(2)
+        eb = _IR_SCALAR_BYTES.get(elem, int(elem[1:]) // 8 if elem.startswith("i") and elem[1:].isdigit() else 4)
+        return alloc_lanes * eb
+    if t == "i128":
+        return 8  # C/LLVM DataLayout ABI alignment for i128 on x86_64/arm64 is 8..16; conservative 8
+    if t in _IR_SCALAR_BYTES:
+        return _IR_SCALAR_BYTES[t]
+    nb, _ = _ir_type_bytes_and_lanes(t)
+    return nb
+
+
+def _merge_param_align_hint(dst: dict[int | str, int], key: int | str, val: int) -> None:
+    """Merge parameter alignment hints conservatively across overloads/`#ifdef` branches (`0` = excluded non-scalar)."""
+    if key not in dst:
+        dst[key] = val
+    elif dst[key] == 0 or val == 0:
+        dst[key] = 0
+    else:
+        dst[key] = max(dst[key], val)
+
+
+def _extract_c_param_elem_aligns(source_text: str, target_fn: str) -> dict[int | str, int]:
+    """Best-effort map `{param_index_or_name: pointee_elem_bytes}` (`0` = excluded aggregate/vector/aligned pointer)."""
+    leaf_fn = short_symbol_leaf(target_fn.split("(", 1)[0]).strip()
+    if not source_text or not leaf_fn or not re.match(r"^[A-Za-z_]\w*$", leaf_fn):
+        return {}
+    clean = re.sub(r"//[^\n]*|/\*.*?\*/", " ", source_text, flags=re.S)
+    matches = list(re.finditer(rf"\b{re.escape(leaf_fn)}\s*\(([^;{{}}]*)\)\s*(?:const\s*|noexcept\s*)*\{{", clean))
+    if not matches:
+        return {}
+    out: dict[int | str, int] = {}
+    quals = {"const", "volatile", "restrict", "__restrict", "__restrict__", "register"}
+    val_quals = quals | {"struct", "enum"}
+    for m in matches:
+        params = _split_top_level_commas_ir(m.group(1))
+        if len(params) == 1 and params[0].strip() == "void":
+            continue
+        allow_positional = True
+        for idx, p in enumerate(params):
+            p_strip = p.strip()
+            if not p_strip or p_strip == "...":
+                break
+            # Function pointer parameter `ret (*fn)(...)` takes 1 ABI pointer slot, not a buffer pointer
+            if re.search(r"\(\s*\*", p_strip):
+                continue
+            if "**" in p_strip:
+                continue
+            if "*" not in p_strip and "[" not in p_strip and "&" not in p_strip:
+                words_val = [w for w in re.findall(r"[A-Za-z_][A-Za-z0-9_:]*", p_strip) if w not in val_quals]
+                base_val = " ".join(words_val[:-1]) if len(words_val) >= 2 else " ".join(words_val)
+                if base_val not in _C_SCALAR_ELEM_BYTES and "enum " not in p_strip:
+                    # Aggregate struct/union passed by value can split across multiple ABI IR parameters
+                    allow_positional = False
+                continue
+            if "*" in p_strip:
+                pre, post = p_strip.split("*", 1)
+            elif "&" in p_strip:
+                pre, post = p_strip.split("&", 1)
+            else:
+                pre, post = p_strip.split("[", 1)[0], ""
+                pre_toks = re.findall(r"[A-Za-z_][A-Za-z0-9_:]*", pre)
+                if len(pre_toks) >= 2:
+                    post = pre_toks[-1]
+                    pre = pre[: pre.rfind(post)]
+            post_names = [w for w in re.findall(r"[A-Za-z_]\w*", post.split("[", 1)[0]) if w not in val_quals]
+            has_explicit_align = bool(re.search(r"\b(?:aligned|__aligned__|_Alignas|alignas)\b", p_strip))
+            has_agg_kw = bool(re.search(r"\b(?:struct|union|class)\b", pre))
+            words = [w for w in re.findall(r"[A-Za-z_][A-Za-z0-9_:]*", pre) if w not in quals]
+            norm_ty = " ".join(words)
+            eb = 0 if (has_explicit_align or has_agg_kw) else _C_SCALAR_ELEM_BYTES.get(norm_ty, 0)
+            if allow_positional:
+                _merge_param_align_hint(out, idx, eb)
+            if post_names:
+                _merge_param_align_hint(out, post_names[-1], eb)
+    return out
+
+
+def _extract_rust_param_elem_aligns(source_text: str, target_fn: str) -> dict[int | str, int]:
+    """Best-effort map `{param_name: pointee_elem_bytes}` (`0` = excluded non-scalar pointer/ref) for Rust functions."""
+    leaf_fn = short_symbol_leaf(target_fn.split("<", 1)[0].split("(", 1)[0]).strip()
+    if not source_text or not leaf_fn or not re.match(r"^[A-Za-z_]\w*$", leaf_fn):
+        return {}
+    clean = re.sub(r"//[^\n]*|/\*.*?\*/", " ", source_text, flags=re.S)
+    matches = list(re.finditer(rf"\bfn\s+{re.escape(leaf_fn)}\s*(?:<[^;{{}}]*>)?\s*\(([^;{{}}]*)\)", clean))
+    if not matches:
+        return {}
+    out: dict[int | str, int] = {}
+    for m in matches:
+        params = _split_top_level_commas_ir(m.group(1))
+        for p in params:
+            if ":" not in p:
+                continue
+            lhs_p, ty_p = p.split(":", 1)
+            nm_toks = [w for w in re.findall(r"[A-Za-z_]\w*", lhs_p) if w not in ("mut", "ref")]
+            if not nm_toks:
+                continue
+            p_name = nm_toks[-1]
+            if p_name == "self":
+                continue
+            ty_s = ty_p.strip()
+            m_slice = re.match(r"^&(?:'[A-Za-z_]\w*\s+)?(?:mut\s+)?\[\s*([A-Za-z0-9_:]+)\s*\]$", ty_s)
+            m_ptr = re.match(r"^\*(?:const|mut)\s+([A-Za-z0-9_:]+)$", ty_s)
+            m_ref = re.match(r"^&(?:'[A-Za-z_]\w*\s+)?(?:mut\s+)?([A-Za-z0-9_:]+)$", ty_s)
+            raw_elem = (
+                m_slice.group(1) if m_slice else
+                m_ptr.group(1) if m_ptr else
+                ("u8" if m_ref and m_ref.group(1).endswith("str") else (m_ref.group(1) if m_ref else None))
+            )
+            if not raw_elem:
+                if ty_s.startswith(("&", "*")):
+                    _merge_param_align_hint(out, p_name, 0)
+                continue
+            elem_leaf = raw_elem.rsplit("::", 1)[-1]
+            eb = _RUST_SCALAR_ELEM_BYTES.get(elem_leaf, 0)
+            _merge_param_align_hint(out, p_name, eb)
+    return out
+
+
+def _compute_cfg_dominators(blocks: list[str], succs: dict[str, list[str]]) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
+    if not blocks:
+        return {}, {}
+    entry = blocks[0]
+    preds: dict[str, set[str]] = {b: set() for b in blocks}
+    for u, vs in succs.items():
+        for v in vs:
+            if v in preds:
+                preds[v].add(u)
+    reachable: set[str] = {entry}
+    changed = True
+    while changed:
+        changed = False
+        for b in blocks:
+            if b not in reachable and (preds.get(b, set()) & reachable):
+                reachable.add(b)
+                changed = True
+    dom: dict[str, set[str]] = {
+        b: ({entry} if b == entry else (set(reachable) if b in reachable else {b}))
+        for b in blocks
+    }
+    changed = True
+    while changed:
+        changed = False
+        for b in blocks:
+            if b == entry or b not in reachable:
+                continue
+            r_preds = [p for p in preds.get(b, set()) if p in reachable]
+            if not r_preds:
+                continue
+            inter = set(dom[r_preds[0]])
+            for p in r_preds[1:]:
+                inter &= dom[p]
+            new_d = inter | {b}
+            if new_d != dom[b]:
+                dom[b] = new_d
+                changed = True
+    return dom, preds
+
+
+def _merge_align_dict_max(a: dict[str, int], b: dict[str, int]) -> dict[str, int]:
+    out = dict(a)
+    for k, v in b.items():
+        out[k] = max(out.get(k, 0), v)
+    return out
+
+
+def _merge_align_dict_min_inter(a: dict[str, int], b: dict[str, int]) -> dict[str, int]:
+    return {k: min(a[k], b[k]) for k in (set(a) & set(b))}
+
+
+def _strip_ir_metadata(text: str) -> str:
+    """Strip trailing `, !dbg !12, !tbaa !8` metadata attachments from an LLVM-IR instruction."""
+    parts = _split_top_level_commas_ir(text)
+    while parts and parts[-1].lstrip().startswith("!"):
+        parts.pop()
+    return ", ".join(parts).strip()
+
+
+def _high_mask_alignment(mask_val: int, bitwidth: int = 64) -> int:
+    """Return power-of-two alignment `K >= 8` when `x & mask_val` clears the low `log2(K)` bits (e.g. `-16`, `0xfff...f0`)."""
+    mask_u = mask_val & ((1 << bitwidth) - 1)
+    inv_u = (~mask_u) & ((1 << bitwidth) - 1)
+    align_k = inv_u + 1
+    if inv_u >= 7 and (align_k & inv_u) == 0 and (mask_u | inv_u) == ((1 << bitwidth) - 1):
+        return align_k
+    return 0
+
+
+def _analyze_ir_alignment_and_nan_forensics(
+    sig_str: str,
+    blocks: list[str],
+    block_insns: dict[str, list[str]],
+    succs: dict[str, list[str]],
+    ir_txt: str = "",
+    c_param_aligns: dict[int | str, int] | None = None,
+    matched_symbol: str = "",
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Detect CFG-unguarded over-aligned vector loads/stores and per-operand NaN-swallowing FP intrinsics."""
+    if not blocks:
+        return [], []
+    dom, preds = _compute_cfg_dominators(blocks, succs)
+    label_set = set(blocks)
+    reg_re = re.compile(r'%(?:"[^"]+"|[A-Za-z0-9_$.]+)')
+
+    # Map TBAA metadata `!N -> char_tbaa_set` only as auxiliary hint; never override explicit `align K`.
+    tbaa_nodes = dict(re.findall(r"^!(\d+)\s*=\s*(?:distinct\s+)?!\{(.*)\}\s*$", ir_txt, re.MULTILINE)) if ir_txt else {}
+    char_tbaa_ids: set[str] = set()
+    scalar_tbaa_bytes: dict[str, int] = {}
+    for md_id, md_body in tbaa_nodes.items():
+        if '"omnipotent char"' in md_body or '"char"' in md_body:
+            char_tbaa_ids.add(md_id)
+            scalar_tbaa_bytes[md_id] = 1
+        elif '"short"' in md_body:
+            scalar_tbaa_bytes[md_id] = 2
+        elif '"int"' in md_body or '"float"' in md_body:
+            scalar_tbaa_bytes[md_id] = 4
+        elif '"long"' in md_body or '"long long"' in md_body or '"double"' in md_body:
+            scalar_tbaa_bytes[md_id] = 8
+    for md_id, md_body in tbaa_nodes.items():
+        refs = re.findall(r"!(\d+)", md_body)
+        if refs and refs[0] in scalar_tbaa_bytes and md_id not in scalar_tbaa_bytes:
+            scalar_tbaa_bytes[md_id] = scalar_tbaa_bytes[refs[0]]
+
+    # 1. Extract pointer parameters from `sig_str` (`0` in `c_align_map` = excluded aggregate/vector/aligned pointer)
+    raw_params = _split_top_level_commas_ir(sig_str)
+    param_explicit_align: dict[str, int | None] = {}
+    excluded_params: set[str] = set()
+    param_disp_name: dict[str, str] = {}
+    c_align_map = dict(c_param_aligns or {})
+    is_rust_sym = matched_symbol.startswith(("_R", "__R", "_ZN", "__ZN")) and ("E" in matched_symbol or matched_symbol.startswith(("_R", "__R")))
+    src_param_idx = 0
+    for idx_p, p_str in enumerate(raw_params):
+        if any(attr in p_str for attr in ("sret(", "swiftself", "nest")):
+            continue
+        cur_src_idx = src_param_idx
+        src_param_idx += 1
+        if any(attr in p_str for attr in ("byval(", "preallocated(", "inalloca(")):
+            continue
+        rm = re.search(r'(%(?:"[^"]+"|[A-Za-z0-9_$.]+))\s*$', p_str)
+        reg = rm.group(1) if rm else f"%{idx_p}"
+        type_part = p_str[: rm.start()].strip() if rm else p_str.strip()
+        is_ptr = bool(re.search(r"\bptr\b", type_part)) or "*" in type_part
+        if not is_ptr:
+            continue
+        raw_nm = reg.lstrip("%").strip('"')
+        clean_nm = raw_nm
+        if "." in clean_nm and not clean_nm[0].isdigit():
+            clean_nm = clean_nm.split(".", 1)[0]
+        named_hint = c_align_map.get(clean_nm) if not clean_nm.isdigit() else None
+        pos_hint = c_align_map.get(cur_src_idx)
+        chosen_hint = named_hint if named_hint is not None else pos_hint
+        if clean_nm.isdigit():
+            clean_nm = f"arg{clean_nm}"
+        param_disp_name[reg] = clean_nm
+        al_m = re.search(r"\balign\s+(\d+)\b", type_part)
+        if al_m:
+            param_explicit_align[reg] = int(al_m.group(1))
+        elif "*" in type_part:
+            pointee = type_part.split("*", 1)[0].strip().split()[-1]
+            if pointee in _IR_SCALAR_BYTES or _VEC_TYPE_RE.match(pointee):
+                param_explicit_align[reg] = _ir_type_abi_align(pointee)
+            elif chosen_hint == 0 or pointee.startswith(("%", "{", "[")):
+                excluded_params.add(reg)
+                param_explicit_align[reg] = None
+            else:
+                param_explicit_align[reg] = chosen_hint
+        elif chosen_hint == 0:
+            excluded_params.add(reg)
+            param_explicit_align[reg] = None
+        elif chosen_hint is not None:
+            param_explicit_align[reg] = chosen_hint
+        elif (
+            "nonnull" in type_part
+            and raw_nm.endswith(".0")
+            and idx_p + 1 < len(raw_params)
+            and raw_params[idx_p + 1].strip().endswith(f"%{raw_nm[:-2]}.1")
+        ) or (is_rust_sym and "nonnull" in type_part):
+            # rustc always emits `align K` on `&[T]`/`&T` parameters when `align_of::<T>() >= 2`; omitted `align` on `nonnull` is 1B.
+            param_explicit_align[reg] = 1
+        else:
+            param_explicit_align[reg] = None
+
+    ptr_origins: dict[str, set[str]] = {reg: {reg} for reg in param_disp_name}
+    ptr_const_off: dict[str, int | None] = {reg: 0 for reg in param_disp_name}
+    ptr_self_align: dict[str, int] = {}
+    int_ptr_origins: dict[str, set[str]] = {}
+    int_self_align: dict[str, int] = {}
+    # `align_equiv_int[int_reg]` holds `{(ptr_ssa, byte_offset)}` ONLY when `int_reg == uintptr_t(ptr_ssa) + byte_offset` (low bits intact)
+    align_equiv_int: dict[str, set[tuple[str, int]]] = {}
+    fp_roots: dict[str, set[str]] = {}
+    fp_bitcast_origins: dict[str, set[str]] = {}
+    nan_checked: set[str] = set()
+    and_align_regs: dict[str, tuple[set[str], int]] = {}
+    true_align_guards: dict[str, dict[str, int]] = {}
+    false_align_guards: dict[str, dict[str, int]] = {}
+    phi_defs: list[tuple[str, str, list[tuple[str | None, str]]]] = []
+
+    nan_bitmask_re = re.compile(
+        r"\bicmp\s+(?:ugt|sgt|ult|slt|uge|sge|ule|sle|eq|ne)\b.*"
+        r"(?<!\d)(?:2139095040|2139095041|31744|31745|32640|32641|"
+        r"4278190080|4278190081|-16777216|-16777215|63488|63489|-2048|-2047|65280|65281|-256|-255|"
+        r"9218868437227405312|9218868437227405313|-9007199254740992)\b"
+    )
+    fp_bitcast_re = re.compile(
+        r"^bitcast\s+(?:<\s*\d+\s*x\s*(?:float|half|bfloat|double)\s*>|float|half|bfloat|double)\s+"
+        r'(%(?:"[^"]+"|[A-Za-z0-9_$.]+))\s+to\s+(?:<\s*\d+\s*x\s*i\d+\s*>|i\d+)\b'
+    )
+    nan_intrinsic_re = re.compile(
+        r"@llvm\.(maxnum|minnum|vector\.reduce\.fmax|vector\.reduce\.fmin)\."
+    )
+    nan_passthrough_intrinsic_re = re.compile(r"@llvm\.(?:fabs|copysign)\.")
+    load_re = re.compile(
+        r"^load\s+(?:atomic\s+|volatile\s+)*(.+?),\s*"
+        r'(?:ptr(?:\s+addrspace\(\d+\))?|[^,]+?\*)\s+(%(?:"[^"]+"|[A-Za-z0-9_$.]+))'
+    )
+    store_re = re.compile(
+        r'^store\s+(?:atomic\s+|volatile\s+)*(.+?)\s+(?:%(?:"[^"]+"|[A-Za-z0-9_$.]+)|splat\s*\([^)]+\)|<[^>]+>|zeroinitializer|\S+),\s*'
+        r'(?:ptr(?:\s+addrspace\(\d+\))?|[^,]+?\*)\s+(%(?:"[^"]+"|[A-Za-z0-9_$.]+))'
+    )
+    gep_ty_re = re.compile(r"^getelementptr\s+(?:inbounds\s+|nuw\s+|nsw\s+)*([^,]+),")
+    align_attr_re = re.compile(r",\s*align\s+(\d+)\b")
+    tbaa_attr_re = re.compile(r"!tbaa\s+!(\d+)\b")
+    trailing_reg_re = re.compile(r'(%(?:"[^"]+"|[A-Za-z0-9_$.]+))\s*$')
+    trailing_int_re = re.compile(r"(?:^|\s)(-?\d+)\s*$")
+
+    def _trailing_reg(fragment: str) -> str | None:
+        m_tr = trailing_reg_re.search(fragment.strip())
+        if not m_tr:
+            return None
+        cand_r = m_tr.group(1)
+        return None if cand_r[1:].strip('"') in label_set else cand_r
+
+    def _is_nan_safe_reg(r_chk: str) -> bool:
+        if r_chk in nan_checked:
+            return True
+        roots = (fp_roots.get(r_chk, set()) - {r_chk})
+        return bool(roots) and all(rt in nan_checked for rt in roots)
+
+    def _mark_nan_checked(r_chk: str) -> None:
+        nan_checked.add(r_chk)
+        roots = fp_roots.get(r_chk, set()) - {r_chk}
+        if len(roots) == 1:
+            nan_checked.update(roots)
+
+    for b in blocks:
+        for ins in block_insns[b]:
+            lm_p = re.match(r'^(%(?:"[^"]+"|[A-Za-z0-9_$.]+))\s*=\s*phi\s+(.+)$', ins)
+            if lm_p:
+                pairs_p: list[tuple[str | None, str]] = []
+                for val_frag, lbl_frag in re.findall(r"\[\s*([^,\]]+?)\s*,\s*%(\"(?:[^\"\\]|\\.)*\"|[A-Za-z0-9_$.]+)\s*\]", lm_p.group(2)):
+                    pairs_p.append((_trailing_reg(val_frag), lbl_frag))
+                phi_defs.append((b, lm_p.group(1), pairs_p))
+
+    for _ in range(16):
+        snap_before = (
+            sum(len(v) for v in ptr_origins.values()),
+            sum(len(v) for v in int_ptr_origins.values()),
+            sum(len(v) for v in align_equiv_int.values()),
+            len(ptr_self_align),
+            len(int_self_align),
+            len(and_align_regs),
+            sum(len(v) for v in true_align_guards.values()),
+            sum(len(v) for v in false_align_guards.values()),
+            len(nan_checked),
+            sum(len(v) for v in fp_roots.values()),
+            sum(len(v) for v in fp_bitcast_origins.values()),
+        )
+        for b in blocks:
+            for ins in block_insns[b]:
+                lm = re.match(r'^(%(?:"[^"]+"|[A-Za-z0-9_$.]+))\s*=\s*(.+)$', ins)
+                lhs = lm.group(1) if lm else None
+                rhs = lm.group(2) if lm else ins
+                rhs_clean = _strip_ir_metadata(rhs)
+                if rhs_clean.startswith("phi "):
+                    ops = re.findall(r'\[\s*(%(?:"[^"]+"|[A-Za-z0-9_$.]+))\s*,', rhs_clean)
+                else:
+                    ops = [r for r in reg_re.findall(rhs_clean) if r != lhs and r[1:].strip('"') not in label_set]
+
+                if lhs:
+                    if rhs_clean.startswith("getelementptr"):
+                        gm_p = gep_ty_re.match(rhs_clean)
+                        gep_parts = _split_top_level_commas_ir(rhs_clean)
+                        base_r = _trailing_reg(gep_parts[1]) if len(gep_parts) >= 2 else (ops[0] if ops else None)
+                        if base_r and base_r in ptr_origins:
+                            ptr_origins.setdefault(lhs, set()).update(ptr_origins[base_r])
+                            g_ty_s = gm_p.group(1).strip() if gm_p else ""
+                            new_off: int | None = None
+                            if len(gep_parts) == 3 and (g_ty_s in _IR_SCALAR_BYTES or _VEC_TYPE_RE.match(g_ty_s)):
+                                idx_m = trailing_int_re.search(gep_parts[2])
+                                base_off = ptr_const_off.get(base_r)
+                                if idx_m and base_off is not None and len(ptr_origins[base_r]) == 1:
+                                    elem_sz, _ = _ir_type_bytes_and_lanes(g_ty_s)
+                                    new_off = base_off + int(idx_m.group(1)) * elem_sz
+                            ptr_const_off[lhs] = new_off
+                            if base_r in ptr_self_align and new_off is not None:
+                                sa = ptr_self_align[base_r]
+                                if (new_off - (ptr_const_off.get(base_r) or 0)) % sa == 0:
+                                    ptr_self_align[lhs] = max(ptr_self_align.get(lhs, 0), sa)
+                    elif rhs_clean.startswith(("bitcast ", "addrspacecast ")):
+                        cast_split = re.split(r"\bto\b", rhs_clean, maxsplit=1)
+                        src_r = _trailing_reg(cast_split[0]) if len(cast_split) == 2 else (ops[0] if ops else None)
+                        to_ty = cast_split[1].split(",", 1)[0].strip() if len(cast_split) == 2 else ""
+                        if src_r and (to_ty.startswith("ptr") or to_ty.endswith("*")) and src_r in ptr_origins:
+                            ptr_origins.setdefault(lhs, set()).update(ptr_origins[src_r])
+                            if lhs not in ptr_const_off:
+                                ptr_const_off[lhs] = ptr_const_off.get(src_r)
+                            if src_r in ptr_self_align:
+                                ptr_self_align[lhs] = max(ptr_self_align.get(lhs, 0), ptr_self_align[src_r])
+                        bm_fp = fp_bitcast_re.match(rhs_clean)
+                        if bm_fp:
+                            fp_src = bm_fp.group(1)
+                            fp_bitcast_origins.setdefault(lhs, set()).update({fp_src} | fp_roots.get(fp_src, set()))
+                    elif rhs_clean.startswith("ptrtoint "):
+                        cast_split = re.split(r"\bto\b", rhs_clean, maxsplit=1)
+                        src_r = _trailing_reg(cast_split[0]) if len(cast_split) == 2 else (ops[0] if ops else None)
+                        if src_r and src_r in ptr_origins:
+                            int_ptr_origins.setdefault(lhs, set()).update(ptr_origins[src_r])
+                            eq_set = align_equiv_int.setdefault(lhs, set())
+                            eq_set.add((src_r, 0))
+                            if len(ptr_origins[src_r]) == 1 and ptr_const_off.get(src_r) is not None:
+                                root_p = next(iter(ptr_origins[src_r]))
+                                eq_set.add((root_p, int(ptr_const_off[src_r])))  # type: ignore[arg-type]
+                            if src_r in ptr_self_align:
+                                int_self_align[lhs] = max(int_self_align.get(lhs, 0), ptr_self_align[src_r])
+                    elif rhs_clean.startswith("inttoptr "):
+                        cast_split = re.split(r"\bto\b", rhs_clean, maxsplit=1)
+                        src_r = _trailing_reg(cast_split[0]) if len(cast_split) == 2 else (ops[0] if ops else None)
+                        if src_r and src_r in int_ptr_origins:
+                            ptr_origins.setdefault(lhs, set()).update(int_ptr_origins[src_r])
+                            ptr_const_off[lhs] = None
+                        if src_r and src_r in int_self_align:
+                            ptr_self_align[lhs] = max(ptr_self_align.get(lhs, 0), int_self_align[src_r])
+                    elif rhs_clean.startswith("phi "):
+                        for r_p in ops:
+                            if r_p in ptr_origins:
+                                ptr_origins.setdefault(lhs, set()).update(ptr_origins[r_p])
+                            if r_p in int_ptr_origins:
+                                int_ptr_origins.setdefault(lhs, set()).update(int_ptr_origins[r_p])
+                        ptr_const_off[lhs] = None
+                        if ops and all(_is_nan_safe_reg(r_p) for r_p in ops):
+                            nan_checked.add(lhs)
+                    elif rhs_clean.startswith("select "):
+                        sel_parts = _split_top_level_commas_ir(rhs_clean)
+                        cond_r_s = _trailing_reg(sel_parts[0]) if len(sel_parts) >= 3 else (ops[0] if ops else None)
+                        if len(sel_parts) >= 3 and re.match(r"^i1\b", sel_parts[1].strip()):
+                            # Boolean `SimplifyCFG` fold: `select i1 %c, i1 %t, i1 false` (`&&`) / `select i1 %c, i1 true, i1 %f` (`||`)
+                            t_arm_s, f_arm_s = sel_parts[1].strip(), sel_parts[2].strip()
+                            t_reg_b, f_reg_b = _trailing_reg(t_arm_s), _trailing_reg(f_arm_s)
+                            c_true = true_align_guards.get(cond_r_s or "", {})
+                            c_false = false_align_guards.get(cond_r_s or "", {})
+                            if f_reg_b is None and re.search(r"\b(?:false|0)\s*$", f_arm_s) and t_reg_b:
+                                comb_t = _merge_align_dict_max(c_true, true_align_guards.get(t_reg_b, {}))
+                                if comb_t:
+                                    true_align_guards[lhs] = comb_t
+                            elif t_reg_b is None and re.search(r"\b(?:true|1|-1)\s*$", t_arm_s) and f_reg_b:
+                                comb_f = _merge_align_dict_max(c_false, false_align_guards.get(f_reg_b, {}))
+                                if comb_f:
+                                    false_align_guards[lhs] = comb_f
+                            elif t_reg_b is None and re.search(r"\b(?:false|0)\s*$", t_arm_s) and f_reg_b:
+                                comb_t = _merge_align_dict_max(c_false, true_align_guards.get(f_reg_b, {}))
+                                if comb_t:
+                                    true_align_guards[lhs] = comb_t
+                            elif f_reg_b is None and re.search(r"\b(?:true|1|-1)\s*$", f_arm_s) and t_reg_b:
+                                comb_f = _merge_align_dict_max(c_true, false_align_guards.get(t_reg_b, {}))
+                                if comb_f:
+                                    false_align_guards[lhs] = comb_f
+                        if len(sel_parts) >= 3:
+                            t_val_r, f_val_r = _trailing_reg(sel_parts[1]), _trailing_reg(sel_parts[2])
+                            val_ops = [r_v for r_v in (t_val_r, f_val_r) if r_v]
+                            has_nonreg_arm = len(val_ops) < 2
+                            # Bounce-buffer `select i1 %is_aligned, ptr %p, ptr %stack_bounce`: compute guaranteed minimum arm alignment
+                            c_tg = true_align_guards.get(cond_r_s or "", {})
+                            c_fg = false_align_guards.get(cond_r_s or "", {})
+
+                            def _arm_guaranteed_align(arm_r: str | None, guard_map: dict[str, int]) -> int:
+                                if arm_r is None:
+                                    return 0
+                                if arm_r in ptr_self_align:
+                                    return ptr_self_align[arm_r]
+                                if arm_r not in ptr_origins:
+                                    # Non-parameter pointer (e.g. aligned stack `alloca` bounce buffer)
+                                    return 64
+                                direct_g = guard_map.get(arm_r, 0)
+                                c_off = ptr_const_off.get(arm_r)
+                                best_orig = min(
+                                    (
+                                        guard_map.get(pr, 0)
+                                        if (c_off is None or (guard_map.get(pr, 0) > 0 and c_off % guard_map.get(pr, 1) == 0))
+                                        else 0
+                                    )
+                                    for pr in ptr_origins[arm_r]
+                                )
+                                return max(direct_g, best_orig)
+
+                            if t_val_r and f_val_r and (t_val_r in ptr_origins or f_val_r in ptr_origins):
+                                min_sel_al = min(_arm_guaranteed_align(t_val_r, c_tg), _arm_guaranteed_align(f_val_r, c_fg))
+                                if min_sel_al >= 8:
+                                    ptr_self_align[lhs] = max(ptr_self_align.get(lhs, 0), min_sel_al)
+                        else:
+                            val_ops = ops[1:] if len(ops) >= 3 else ops
+                            has_nonreg_arm = False
+                        for r_s in val_ops:
+                            if r_s in ptr_origins:
+                                ptr_origins.setdefault(lhs, set()).update(ptr_origins[r_s])
+                            if r_s in int_ptr_origins:
+                                int_ptr_origins.setdefault(lhs, set()).update(int_ptr_origins[r_s])
+                        ptr_const_off[lhs] = None
+                        if val_ops and not has_nonreg_arm and all(_is_nan_safe_reg(r_s) for r_s in val_ops):
+                            nan_checked.add(lhs)
+                    elif rhs_clean.startswith(("add ", "sub ", "or ", "and ", "xor ", "shl ", "lshr ", "ashr ", "zext ", "sext ", "trunc ", "extractelement ", "insertelement ")):
+                        for r_i in ops:
+                            if r_i in int_ptr_origins:
+                                int_ptr_origins.setdefault(lhs, set()).update(int_ptr_origins[r_i])
+                            if r_i in fp_bitcast_origins:
+                                fp_bitcast_origins.setdefault(lhs, set()).update(fp_bitcast_origins[r_i])
+                        # Propagate exact low-bit equivalence ONLY across widening/trunc(>=8b) and constant integer `add`/`sub`
+                        if rhs_clean.startswith(("zext ", "sext ")) and len(ops) == 1 and ops[0] in align_equiv_int:
+                            align_equiv_int.setdefault(lhs, set()).update(align_equiv_int[ops[0]])
+                        elif rhs_clean.startswith("trunc ") and len(ops) == 1 and ops[0] in align_equiv_int and re.search(r"\bto\s+i(?:8|16|32|64)\b", rhs_clean):
+                            align_equiv_int.setdefault(lhs, set()).update(align_equiv_int[ops[0]])
+                        elif rhs_clean.startswith(("add ", "sub ")) and len(ops) == 1 and ops[0] in align_equiv_int:
+                            arith_parts = _split_top_level_commas_ir(rhs_clean)
+                            if len(arith_parts) == 2 and _trailing_reg(arith_parts[0]) == ops[0]:
+                                cm_a = trailing_int_re.search(arith_parts[1])
+                                if cm_a:
+                                    delta = int(cm_a.group(1)) * (1 if rhs_clean.startswith("add ") else -1)
+                                    for p_eq, off_eq in align_equiv_int[ops[0]]:
+                                        align_equiv_int.setdefault(lhs, set()).add((p_eq, off_eq + delta))
+
+                        if rhs_clean.startswith("and "):
+                            if re.match(r"^and\s+i1\b", rhs_clean) and len(ops) >= 2:
+                                comb_t = _merge_align_dict_max(
+                                    true_align_guards.get(ops[0], {}), true_align_guards.get(ops[1], {})
+                                )
+                                if comb_t:
+                                    true_align_guards[lhs] = comb_t
+                                comb_f = _merge_align_dict_min_inter(
+                                    false_align_guards.get(ops[0], {}), false_align_guards.get(ops[1], {})
+                                )
+                                if comb_f:
+                                    false_align_guards[lhs] = comb_f
+                            elif ops:
+                                bw_m = re.match(r"^and\s+i(\d+)\b", rhs_clean)
+                                bw_v = int(bw_m.group(1)) if bw_m else 64
+                                mask_m = re.search(r",\s*(-?\d+)\s*$", rhs_clean)
+                                if mask_m:
+                                    mask_v = int(mask_m.group(1))
+                                    if mask_v > 0 and ops[0] in align_equiv_int:
+                                        align_v = mask_v + 1
+                                        if (align_v & mask_v) == 0:
+                                            valid_ptrs = {
+                                                p_eq for p_eq, off_eq in align_equiv_int[ops[0]]
+                                                if (off_eq % align_v) == 0
+                                            }
+                                            if valid_ptrs:
+                                                and_align_regs[lhs] = (valid_ptrs, align_v)
+                                    hi_al = _high_mask_alignment(mask_v, bw_v)
+                                    if hi_al >= 8:
+                                        int_self_align[lhs] = max(int_self_align.get(lhs, 0), hi_al)
+                        elif rhs_clean.startswith("or ") and re.match(r"^or\s+i1\b", rhs_clean) and len(ops) >= 2:
+                            comb_f = _merge_align_dict_max(
+                                false_align_guards.get(ops[0], {}), false_align_guards.get(ops[1], {})
+                            )
+                            if comb_f:
+                                false_align_guards[lhs] = comb_f
+                            comb_t = _merge_align_dict_min_inter(
+                                true_align_guards.get(ops[0], {}), true_align_guards.get(ops[1], {})
+                            )
+                            if comb_t:
+                                true_align_guards[lhs] = comb_t
+                        elif rhs_clean.startswith("xor ") and re.match(r"^xor\s+i1\b", rhs_clean) and len(ops) == 1 and re.search(r",\s*(?:true|1|-1)\s*$", rhs_clean):
+                            if ops[0] in true_align_guards:
+                                false_align_guards[lhs] = dict(true_align_guards[ops[0]])
+                            if ops[0] in false_align_guards:
+                                true_align_guards[lhs] = dict(false_align_guards[ops[0]])
+                        elif rhs_clean.startswith("shl ") and ops and ops[0] in align_equiv_int:
+                            sh_m = re.match(r'^shl\s+(?:nuw\s+|nsw\s+)*i(32|64)\s+%(?:"[^"]+"|[A-Za-z0-9_$.]+),\s*(\d+)\s*$', rhs_clean)
+                            if sh_m:
+                                bw, sh_v = int(sh_m.group(1)), int(sh_m.group(2))
+                                if 0 < sh_v < bw:
+                                    align_v = 1 << (bw - sh_v)
+                                    valid_ptrs = {
+                                        p_eq for p_eq, off_eq in align_equiv_int[ops[0]]
+                                        if (off_eq % align_v) == 0
+                                    }
+                                    if valid_ptrs:
+                                        and_align_regs[lhs] = (valid_ptrs, align_v)
+                        elif rhs_clean.startswith("extractelement ") and ops:
+                            fp_roots.setdefault(lhs, {lhs}).update({ops[0]} | fp_roots.get(ops[0], set()))
+                            if _is_nan_safe_reg(ops[0]):
+                                nan_checked.add(lhs)
+                        elif rhs_clean.startswith("insertelement "):
+                            ins_parts = _split_top_level_commas_ir(rhs_clean)
+                            vec_base_r = _trailing_reg(ins_parts[0]) if len(ins_parts) >= 2 else None
+                            sc_ins_r = _trailing_reg(ins_parts[1]) if len(ins_parts) >= 2 else None
+                            for r_ie in (vec_base_r, sc_ins_r):
+                                if r_ie:
+                                    fp_roots.setdefault(lhs, {lhs}).update({r_ie} | fp_roots.get(r_ie, set()))
+                            base_ok = (vec_base_r is None) or _is_nan_safe_reg(vec_base_r)
+                            sc_ok = (sc_ins_r is None) or _is_nan_safe_reg(sc_ins_r)
+                            if base_ok and sc_ok and (vec_base_r is not None or sc_ins_r is not None):
+                                nan_checked.add(lhs)
+                    elif rhs_clean.startswith("shufflevector "):
+                        shuf_parts = _split_top_level_commas_ir(rhs_clean)
+                        vec_regs = [
+                            r_sv for r_sv in (
+                                _trailing_reg(shuf_parts[0]) if len(shuf_parts) >= 1 else None,
+                                _trailing_reg(shuf_parts[1]) if len(shuf_parts) >= 2 else None,
+                            )
+                            if r_sv
+                        ]
+                        for r_sv in vec_regs:
+                            fp_roots.setdefault(lhs, {lhs}).update({r_sv} | fp_roots.get(r_sv, set()))
+                        if vec_regs and all(_is_nan_safe_reg(r_sv) for r_sv in vec_regs):
+                            nan_checked.add(lhs)
+                    elif rhs_clean.startswith(("fpext ", "fptrunc ", "fneg ")):
+                        if ops:
+                            fp_roots.setdefault(lhs, {lhs}).update({ops[0]} | fp_roots.get(ops[0], set()))
+                            if _is_nan_safe_reg(ops[0]):
+                                nan_checked.add(lhs)
+                    elif nan_passthrough_intrinsic_re.search(rhs_clean):
+                        open_p_f = rhs_clean.find("(")
+                        arg_sub_f = rhs_clean[open_p_f:] if open_p_f >= 0 else rhs_clean
+                        arg_regs_f = [r for r in reg_re.findall(arg_sub_f) if r[1:].strip('"') not in label_set]
+                        if arg_regs_f:
+                            fp_roots.setdefault(lhs, {lhs}).update({arg_regs_f[0]} | fp_roots.get(arg_regs_f[0], set()))
+                            if _is_nan_safe_reg(arg_regs_f[0]):
+                                nan_checked.add(lhs)
+
+                    if rhs_clean.startswith("icmp "):
+                        ic_m = re.match(
+                            r'^icmp\s+(eq|ne|ult|ugt)\s+i\d+\s+(%(?:"[^"]+"|[A-Za-z0-9_$.]+)),\s*(0|1|false|true)\b',
+                            rhs_clean,
+                        )
+                        if ic_m:
+                            pred_ic, op_ic, lit_ic = ic_m.group(1), ic_m.group(2), ic_m.group(3)
+                            if op_ic in and_align_regs:
+                                bufs_a, al_bytes = and_align_regs[op_ic]
+                                g_map = {p_a: al_bytes for p_a in bufs_a}
+                                if (pred_ic == "eq" and lit_ic == "0") or (pred_ic == "ult" and lit_ic == "1"):
+                                    true_align_guards[lhs] = _merge_align_dict_max(true_align_guards.get(lhs, {}), g_map)
+                                elif (pred_ic == "ne" and lit_ic == "0") or (pred_ic == "ugt" and lit_ic == "0"):
+                                    false_align_guards[lhs] = _merge_align_dict_max(false_align_guards.get(lhs, {}), g_map)
+                            elif pred_ic in ("eq", "ne") and lit_ic in ("0", "false", "1", "true"):
+                                inv_bool = (pred_ic == "eq" and lit_ic in ("0", "false")) or (pred_ic == "ne" and lit_ic in ("1", "true"))
+                                if inv_bool:
+                                    if op_ic in true_align_guards:
+                                        false_align_guards[lhs] = dict(true_align_guards[op_ic])
+                                    if op_ic in false_align_guards:
+                                        true_align_guards[lhs] = dict(false_align_guards[op_ic])
+                                else:
+                                    if op_ic in true_align_guards:
+                                        true_align_guards[lhs] = dict(true_align_guards[op_ic])
+                                    if op_ic in false_align_guards:
+                                        false_align_guards[lhs] = dict(false_align_guards[op_ic])
+                        if nan_bitmask_re.search(rhs_clean):
+                            for r_ic in ops:
+                                if r_ic in fp_bitcast_origins:
+                                    for fp_r in fp_bitcast_origins[r_ic]:
+                                        _mark_nan_checked(fp_r)
+                    elif rhs_clean.startswith("fcmp "):
+                        # Under `-ffast-math` / `nnan`, `fcmp nnan uno` folds to `false`; only non-`nnan`/`fast` `uno`/`ord` survives!
+                        fc_m = re.match(r"^fcmp\s+((?:(?:fast|nnan|ninf|nsz|arcp|contract|afn|reassoc)\s+)*)(uno|ord)\b", rhs_clean)
+                        if fc_m and not any(fl in fc_m.group(1).split() for fl in ("fast", "nnan")):
+                            for r_fc in ops:
+                                _mark_nan_checked(r_fc)
+
+                if "@llvm.is.fpclass" in rhs_clean:
+                    fpc_m = re.search(r"@llvm\.is\.fpclass\.[^(]+\((.+),\s*i\d+\s+(-?\d+)\s*\)", rhs_clean)
+                    if fpc_m and (int(fpc_m.group(2)) & 3) != 0:
+                        for r_nan in reg_re.findall(fpc_m.group(1)):
+                            if r_nan[1:].strip('"') not in label_set:
+                                _mark_nan_checked(r_nan)
+        snap_after = (
+            sum(len(v) for v in ptr_origins.values()),
+            sum(len(v) for v in int_ptr_origins.values()),
+            sum(len(v) for v in align_equiv_int.values()),
+            len(ptr_self_align),
+            len(int_self_align),
+            len(and_align_regs),
+            sum(len(v) for v in true_align_guards.values()),
+            sum(len(v) for v in false_align_guards.values()),
+            len(nan_checked),
+            sum(len(v) for v in fp_roots.values()),
+            sum(len(v) for v in fp_bitcast_origins.values()),
+        )
+        if snap_after == snap_before:
+            break
+
+    # 2. Infer base element alignment for opaque `ptr` parameters lacking explicit `align K` or source info
+    direct_base_align: dict[str, int] = {}
+    candidate_offset_align: dict[str, int] = {}
+    for b in blocks:
+        for ins in block_insns[b]:
+            lm = re.match(r'^(%(?:"[^"]+"|[A-Za-z0-9_$.]+))\s*=\s*(.+)$', ins)
+            rhs = lm.group(2) if lm else ins
+            rhs_clean = _strip_ir_metadata(rhs)
+            if rhs_clean.startswith("getelementptr"):
+                gm = gep_ty_re.match(rhs_clean)
+                gep_parts = _split_top_level_commas_ir(rhs_clean)
+                base_g = _trailing_reg(gep_parts[1]) if len(gep_parts) >= 2 else None
+                if gm and base_g and base_g in ptr_origins:
+                    g_ty = gm.group(1).strip()
+                    if g_ty.startswith(("%", "{", "[")) or len(gep_parts) > 3:
+                        # Aggregate struct/array GEP: base is a struct/aggregate pointer, not a flat scalar slice
+                        for p_reg in ptr_origins[base_g]:
+                            if param_explicit_align.get(p_reg) is None:
+                                excluded_params.add(p_reg)
+                    elif g_ty != "i8" and g_ty in _IR_SCALAR_BYTES and _IR_SCALAR_BYTES[g_ty] <= 8:
+                        eb_g = _IR_SCALAR_BYTES[g_ty]
+                        for p_reg in ptr_origins[base_g]:
+                            if param_explicit_align.get(p_reg) is None and p_reg not in excluded_params:
+                                candidate_offset_align[p_reg] = min(candidate_offset_align.get(p_reg, eb_g), eb_g)
+            elif rhs_clean.startswith("load ") or ins.startswith("store "):
+                m_ls = load_re.match(rhs_clean) if rhs_clean.startswith("load ") else store_re.match(_strip_ir_metadata(ins))
+                if m_ls:
+                    ls_ty, p_ptr = m_ls.group(1).strip(), m_ls.group(2)
+                    nb_ls, lanes_ls = _ir_type_bytes_and_lanes(ls_ty)
+                    al_m = align_attr_re.search(rhs if rhs_clean.startswith("load ") else ins)
+                    ls_al = int(al_m.group(1)) if al_m else _ir_type_abi_align(ls_ty)
+                    if p_ptr in param_disp_name and param_explicit_align.get(p_ptr) is None:
+                        direct_base_align[p_ptr] = max(direct_base_align.get(p_ptr, 0), ls_al)
+                    if lanes_ls == 1 and nb_ls <= 8 and ls_al <= 8 and p_ptr in ptr_origins:
+                        for p_reg in ptr_origins[p_ptr]:
+                            if param_explicit_align.get(p_reg) is None and p_reg not in excluded_params:
+                                candidate_offset_align[p_reg] = min(candidate_offset_align.get(p_reg, ls_al), ls_al)
+                    elif lanes_ls >= 2 and ls_al <= 8 and p_ptr in ptr_origins:
+                        for p_reg in ptr_origins[p_ptr]:
+                            if param_explicit_align.get(p_reg) is None and p_reg not in excluded_params:
+                                candidate_offset_align[p_reg] = min(candidate_offset_align.get(p_reg, ls_al), ls_al)
+                    else:
+                        tb_m = tbaa_attr_re.search(rhs if rhs_clean.startswith("load ") else ins)
+                        if tb_m and tb_m.group(1) in scalar_tbaa_bytes and tb_m.group(1) not in char_tbaa_ids and p_ptr in ptr_origins:
+                            tb_b = scalar_tbaa_bytes[tb_m.group(1)]
+                            for p_reg in ptr_origins[p_ptr]:
+                                if param_explicit_align.get(p_reg) is None and p_reg not in excluded_params:
+                                    candidate_offset_align[p_reg] = min(candidate_offset_align.get(p_reg, tb_b), tb_b)
+
+    inferred_param_align: dict[str, int] = {
+        reg: al for reg, al in param_explicit_align.items() if al is not None and reg not in excluded_params
+    }
+    for p_reg, cand_al in candidate_offset_align.items():
+        if p_reg not in inferred_param_align and p_reg not in excluded_params:
+            # Never let an interior struct field load (`p_ptr != p_reg`) downgrade a direct base load (`p_ptr == p_reg`)
+            inferred_param_align[p_reg] = max(cand_al, direct_base_align.get(p_reg, 0))
+
+    # 3. Compute CFG-dominator-verified `(ptr & mask) == 0` alignment guards per basic block and CFG edge
+    block_guarded: dict[str, dict[str, int]] = {b: {} for b in blocks}
+    edge_guarded: dict[tuple[str, str], dict[str, int]] = {}
+    target_lbl_re = re.compile(r'label\s+%("(?:[^"\\]|\\.)*"|[A-Za-z0-9_$.]+)')
+    for b_br in blocks:
+        insns_br = block_insns[b_br]
+        if not insns_br:
+            continue
+        term = _strip_ir_metadata(insns_br[-1])
+        cond_m = re.match(r'^br\s+i1\s+(%(?:"[^"]+"|[A-Za-z0-9_$.]+)),', term)
+        if not cond_m:
+            continue
+        lbls = target_lbl_re.findall(term)
+        cond_r = cond_m.group(1)
+        if len(lbls) != 2 or lbls[0] == lbls[1]:
+            continue
+        for arm_idx, g_dict in ((0, true_align_guards.get(cond_r, {})), (1, false_align_guards.get(cond_r, {}))):
+            if not g_dict:
+                continue
+            aligned_succ = lbls[arm_idx]
+            if aligned_succ not in label_set:
+                continue
+            edge_guarded[(b_br, aligned_succ)] = _merge_align_dict_max(
+                edge_guarded.get((b_br, aligned_succ), {}), g_dict
+            )
+            succ_preds = preds.get(aligned_succ, set())
+            if not succ_preds or not all(p == b_br or aligned_succ in dom.get(p, set()) for p in succ_preds):
+                continue
+            for blk_t in blocks:
+                if aligned_succ in dom.get(blk_t, set()):
+                    block_guarded[blk_t] = _merge_align_dict_max(block_guarded[blk_t], g_dict)
+
+    # Upgrade bounce-buffer `phi` pointers (`phi ptr [%p, %aligned_pred], [%stack_buf, %copy_pred]`) when every arm is aligned
+    for phi_bb, phi_lhs, phi_arms in phi_defs:
+        if phi_lhs not in ptr_origins or not phi_arms:
+            continue
+        arm_aligns: list[int] = []
+        for arm_r, pred_bb in phi_arms:
+            if arm_r is None:
+                arm_aligns.append(0)
+                continue
+            if arm_r in ptr_self_align:
+                arm_aligns.append(ptr_self_align[arm_r])
+                continue
+            if arm_r not in ptr_origins:
+                arm_aligns.append(64)
+                continue
+            eg = _merge_align_dict_max(block_guarded.get(pred_bb, {}), edge_guarded.get((pred_bb, phi_bb), {}))
+            direct_eg = eg.get(arm_r, 0)
+            c_off = ptr_const_off.get(arm_r)
+            orig_eg = min(
+                (eg.get(pr, 0) if (c_off is None or (eg.get(pr, 0) > 0 and c_off % eg.get(pr, 1) == 0)) else 0)
+                for pr in ptr_origins[arm_r]
+            )
+            arm_aligns.append(max(direct_eg, orig_eg))
+        if arm_aligns and min(arm_aligns) >= 8:
+            ptr_self_align[phi_lhs] = max(ptr_self_align.get(phi_lhs, 0), min(arm_aligns))
+
+    # 4. Scan loads/stores and NaN-absorbing FP intrinsics
+    unaligned_out: list[dict[str, Any]] = []
+    seen_oa: set[tuple[Any, ...]] = set()
+    nan_ops_seen: set[str] = set()
+
+    for b in blocks:
+        local_guard = block_guarded.get(b, {})
+        for ins in block_insns[b]:
+            lm = re.match(r'^(%(?:"[^"]+"|[A-Za-z0-9_$.]+))\s*=\s*(.+)$', ins)
+            rhs = lm.group(2) if lm else ins
+            rhs_clean = _strip_ir_metadata(rhs)
+
+            nm = nan_intrinsic_re.search(rhs_clean)
+            if nm:
+                open_p = rhs_clean.find("(", nm.start())
+                arg_sub = rhs_clean[open_p:] if open_p >= 0 else rhs_clean
+                arg_regs = [r for r in reg_re.findall(arg_sub) if r[1:].strip('"') not in label_set]
+                if not arg_regs or any(not _is_nan_safe_reg(r) for r in arg_regs):
+                    raw_op = nm.group(1)
+                    nan_ops_seen.add("fmax" if "max" in raw_op else "fmin")
+
+            is_load = rhs_clean.startswith("load ")
+            is_store = ins.startswith("store ")
+            if not (is_load or is_store):
+                continue
+            m_ls = load_re.match(rhs_clean) if is_load else store_re.match(_strip_ir_metadata(ins))
+            if not m_ls:
+                continue
+            val_ty, ptr_r = m_ls.group(1).strip(), m_ls.group(2)
+            nbytes, lanes = _ir_type_bytes_and_lanes(val_ty)
+            if lanes < 2 and nbytes < 8:
+                continue
+            al_m = align_attr_re.search(rhs if is_load else ins)
+            req_align = int(al_m.group(1)) if al_m else _ir_type_abi_align(val_ty)
+            if ptr_self_align.get(ptr_r, 0) >= req_align or local_guard.get(ptr_r, 0) >= req_align:
+                continue
+            c_off_ptr = ptr_const_off.get(ptr_r)
+            for p_reg in sorted(ptr_origins.get(ptr_r, ())):
+                decl_align = inferred_param_align.get(p_reg)
+                if decl_align is None or decl_align >= 16:
+                    continue
+                # A base-pointer alignment guard on `p_reg` does NOT protect a constant non-multiple GEP like `p + 4`!
+                base_guard_al = local_guard.get(p_reg, 0)
+                if c_off_ptr is not None and (c_off_ptr % req_align) != 0:
+                    base_guard_al = 0
+                if req_align > decl_align and nbytes > decl_align and base_guard_al < req_align:
+                    p_name = param_disp_name.get(p_reg, p_reg)
+                    op_kind = "load" if is_load else "store"
+                    key_oa = (p_name, op_kind, val_ty, req_align, decl_align)
+                    if key_oa not in seen_oa:
+                        seen_oa.add(key_oa)
+                        unaligned_out.append({
+                            "parameter": p_name,
+                            "op": op_kind,
+                            "ir_type": val_ty,
+                            "required_align": req_align,
+                            "declared_elem_bytes": decl_align,
+                        })
+
+    return unaligned_out, sorted(nan_ops_seen)
+
+
 def analyze_ir_function(
     ir_txt: str, target_fn: str, *, file_stem_hint: str = "",
     source_span: tuple[Path, int, int] | None = None,
+    c_param_aligns: dict[int | str, int] | None = None,
 ) -> dict[str, Any]:
     """Analyze the matching LLVM IR function for loops, SIMD width, bounds-checks, and load-to-addr chains."""
-    funcs = _extract_ir_functions(ir_txt)
+    funcs_with_sig = _extract_ir_functions_with_sig(ir_txt)
     if source_span is not None:
         allowed = _ir_symbols_in_source_span(ir_txt, *source_span)
-        funcs = [(symbol, body) for symbol, body in funcs if symbol in allowed]
-    matches = _matching_symbols([f[0] for f in funcs], target_fn, file_stem_hint=file_stem_hint)
+        funcs_with_sig = [(symbol, sig, body) for symbol, sig, body in funcs_with_sig if symbol in allowed]
+    matches = _matching_symbols([f[0] for f in funcs_with_sig], target_fn, file_stem_hint=file_stem_hint)
     names = demangle_symbols(matches)
     selection = {
         "requested": target_fn,
@@ -694,7 +1664,7 @@ def analyze_ir_function(
     if source_span is not None:
         selection["source_span"] = [str(source_span[0]), *source_span[1:]]
     if not matches:
-        mangled = [symbol for symbol, _ in funcs if symbol.startswith(("_R", "__R"))]
+        mangled = [symbol for symbol, _, _ in funcs_with_sig if symbol.startswith(("_R", "__R"))]
         demangled = demangle_symbols(mangled)
         selection["demangling_incomplete"] = any(
             demangled.get(symbol, symbol) in (symbol, symbol.lstrip("_"))
@@ -703,7 +1673,7 @@ def analyze_ir_function(
     if len(matches) != 1:
         return {"found": False, "function_selection": selection}
     matched = matches[0]
-    body_lines = next(b for s, b in funcs if s == matched)
+    sig_str, body_lines = next((sig, b) for s, sig, b in funcs_with_sig if s == matched)
 
     # Parse basic blocks and terminator edges
     blocks: list[str] = []
@@ -867,6 +1837,10 @@ def analyze_ir_function(
         elif used_regs & all_loop_load_vars:
             dep_gather_loads += 1
 
+    unaligned_vec_accesses, nan_swallow_ops = _analyze_ir_alignment_and_nan_forensics(
+        sig_str, blocks, block_insns, succs, ir_txt=ir_txt, c_param_aligns=c_param_aligns, matched_symbol=matched,
+    )
+
     return {
         "found": True,
         "matched_symbol": matched,
@@ -892,6 +1866,8 @@ def analyze_ir_function(
         "loop_dependent_gather_loads": dep_gather_loads,
         "has_loop_carried_load_chain": has_load_chain,
         "has_loop_carried_cursor_chain": has_cursor_chain,
+        "unaligned_vec_accesses": unaligned_vec_accesses,
+        "nan_swallow_ops": nan_swallow_ops,
     }
 
 
@@ -1398,7 +2374,23 @@ def analyze_source_function(
             provenance["effective_triple"] = triple
             if actual_isa != prof.isa:
                 raise RuntimeError(f"Emitted IR target {triple or 'unknown'} does not match requested ISA {prof.isa}")
-            ir_info = analyze_ir_function(ir_txt, target_fn, file_stem_hint=src.stem, source_span=span)
+            c_aligns_hint: dict[int | str, int] = {}
+            if src.is_file():
+                try:
+                    raw_src_txt = src.read_text(encoding="utf-8", errors="ignore")
+                    if src.suffix == ".rs":
+                        c_aligns_hint = _extract_rust_param_elem_aligns(raw_src_txt, target_fn)
+                    else:
+                        c_aligns_hint = _extract_c_param_elem_aligns(raw_src_txt, target_fn)
+                        if not c_aligns_hint and translation_unit is not None and Path(translation_unit).is_file():
+                            c_aligns_hint = _extract_c_param_elem_aligns(
+                                Path(translation_unit).read_text(encoding="utf-8", errors="ignore"), target_fn
+                            )
+                except OSError:
+                    c_aligns_hint = {}
+            ir_info = analyze_ir_function(
+                ir_txt, target_fn, file_stem_hint=src.stem, source_span=span, c_param_aligns=c_aligns_hint,
+            )
             provenance["function_selection"] = ir_info["function_selection"]
             if not ir_info.get("found"):
                 if ir_info["function_selection"].get("demangling_incomplete"):
@@ -1520,5 +2512,7 @@ def analyze_source_function(
         asm_stack_spill_ops=asm_spills,
         vectorized_remarks=vec_ok[:4],
         missed_vectorize_remarks=vec_miss[:4],
+        unaligned_vec_accesses=list(ir_info.get("unaligned_vec_accesses", [])),
+        nan_swallow_ops=list(ir_info.get("nan_swallow_ops", [])),
         mca=mca_res,
     )

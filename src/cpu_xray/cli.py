@@ -514,6 +514,7 @@ def cmd_diff_test(args: argparse.Namespace) -> int:
         run_abba_on_pass=not args.no_abba,
         abba_rounds=args.rounds,
         output_capacity=args.output_capacity,
+        check_unaligned=bool(getattr(args, "check_unaligned", False)),
     )
     print(json.dumps(verdict.to_dict(), indent=2))
     return 0 if verdict.ok and verdict.parity_passed else 2
@@ -794,6 +795,7 @@ def cmd_c_harness(args: argparse.Namespace) -> int:
         control=args.control,
         wait_quiet_s=args.wait_quiet_seconds,
         pin_cpu=args.pin_cpu,
+        check_unaligned=bool(getattr(args, "check_unaligned", False)),
     )
     print(json.dumps(res.to_dict(), indent=2))
     return 0 if res.ok and (res.parity_passed is not False) else 2
@@ -1147,6 +1149,7 @@ def build_parser() -> argparse.ArgumentParser:
     pt.add_argument("--abi", choices=["byte_transform", "byte_reduce"], default="byte_transform")
     pt.add_argument("--rounds", type=_positive_int, default=2, help="ABBA benchmark rounds on parity pass")
     pt.add_argument("--output-capacity", type=_nonnegative_int, default=None, help="Output capacity in bytes; must satisfy the API bound (default: 2*input_length+4096)")
+    pt.add_argument("--check-unaligned", action="store_true", help="Also verify sub-16B misaligned input/output slice offsets (+1/+3/+5/+7 B) with two-pass output poison canaries")
     pt.add_argument("--no-abba", action="store_true", help="Skip ABBA timing after parity pass")
     pt.set_defaults(func=cmd_diff_test)
 
@@ -1324,6 +1327,7 @@ def build_parser() -> argparse.ArgumentParser:
     pch.add_argument("--wait-quiet-seconds", type=_nonnegative_float, default=0.0, help="Wait up to N seconds for a quiet host before ABBA timing")
     pch.add_argument("--pin-cpu", default=None, help="Linux CPU affinity list for ABBA timing (e.g. `2` or `2,3`)")
     pch.add_argument("--output-capacity", type=_nonnegative_int, default=None, help="Output capacity in bytes; must satisfy the API bound (default: 2*input_length+4096)")
+    pch.add_argument("--check-unaligned", action="store_true", help="Also verify sub-16B misaligned input/output slice offsets (+1/+3/+5/+7 B) with two-pass output poison canaries")
     pch.set_defaults(func=cmd_c_harness)
 
     psc = sub.add_parser("seal-compilation", help="Freeze a C/C++ compilation recipe, verify reproducible double-rebuild, and seal provenance.json")

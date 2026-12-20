@@ -45,11 +45,11 @@ For Zig, retain optimized project-toolchain binaries with full DWARF and matchin
     --call 'LZ4_compress_HC((const char*)IN, (char*)OUT, (int)IN_LEN, (int)OUT_CAP, 1)' \
     --corpus <corpus_file> --seconds 1
 
-  # Compare baseline vs candidate (NOTE: `--candidate-sources` takes the FULL comma-separated TU list needed to link, not a diff):
+  # Compare baseline vs candidate (NOTE: `--candidate-sources` takes the FULL comma-separated TU list needed to link, not a diff; add `--check-unaligned` when testing SIMD/SWAR slice alignment, 2-pass `0xA5`/`0x5A` unwritten-output poison, and read-only input-mutation canaries):
   ./scripts/cpu-xray c-harness ../lz4/lib/lz4.c ../lz4/lib/lz4hc.c \
     --candidate-sources ../lz4/lib/lz4.c,/tmp/cand_lz4hc.c \
     --call 'LZ4_compress_HC((const char*)IN, (char*)OUT, (int)IN_LEN, (int)OUT_CAP, 1)' \
-    --corpus <corpus_file> --rounds 5
+    --corpus <corpus_file> --rounds 5 --check-unaligned
   # Record a sealed pure-API call sequence (7 edge regimes + corpus) or stateful sequence spec (`-DCPU_XRAY_RECORD`):
   ./scripts/cpu-xray c-harness ../lz4/lib/lz4.c ../lz4/lib/lz4hc.c \
     --call 'LZ4_compress_HC((const char*)IN, (char*)OUT, (int)IN_LEN, (int)OUT_CAP, 1)' \
@@ -122,9 +122,9 @@ Before promoting instruction-level advice into a production candidate:
 
 ### Step 5: Correctness, Canary Micro-Fuzzing & Const Sweeping
 1. Run the project's tests covering the changed code, its callers, and named edge cases after the final edit. Use the full native suite only when no narrower checks cover the change.
-2. For isolated byte/buffer transforms (`fn(inp: &[u8], out: &mut [u8]) -> usize`) or reductions, run the 7-regime (`0B`, `1B`, `15B`, `64B`, `79B` prime, `257B` RLE overlap, `521B` mixed) canary verifier:
+2. For isolated byte/buffer transforms (`fn(inp: &[u8], out: &mut [u8]) -> usize`) or reductions, run the 7-regime (`0B`, `1B`, `15B`, `64B`, `79B` prime, `257B` RLE overlap, `521B` mixed) canary verifier (add `--check-unaligned` to also probe sub-16B misaligned input/output slice offsets, 2-pass `0xA5`/`0x5A` unwritten-output poison, and read-only input mutation; inspect static Turn-2 flags `OVERALIGNED_SLICE_VEC_CAST` and `NAN_SWALLOW_INTRINSIC` beforehand):
    ```bash
-   ./scripts/cpu-xray diff-test --baseline <ref.rs> --candidate <cand.rs> --function <fn> --abi byte_transform
+   ./scripts/cpu-xray diff-test --baseline <ref.rs> --candidate <cand.rs> --function <fn> --abi byte_transform --check-unaligned
    ```
    Supply `--output-capacity BYTES` when the API requires more than the default `2*input_length+4096` heuristic. Inspect baseline errors and exact-capacity availability; parity plus canaries does not prove general memory safety.
 3. To sweep multiple `const` / `#ifndef` specializations automatically from a response file (`rust`/`c` block + `tuning` JSON array):

@@ -75,9 +75,9 @@ def _render_c_api_driver(
     if verify_call_expr:
         verify_block = f"""
     {{
-        if (IN_LEN > SIZE_MAX - 64) {{ free(backing); return 8; }}
+        if (IN_LEN > SIZE_MAX - 64) {{ free(in_backing); free(backing); return 8; }}
         uint8_t *verify_backing = (uint8_t *)malloc(IN_LEN + 64);
-        if (!verify_backing) {{ free(backing); return 8; }}
+        if (!verify_backing) {{ free(in_backing); free(backing); return 8; }}
         memset(verify_backing, 0x5A, IN_LEN + 64);
         memset(verify_backing, 0xDE, 32);
         memset(verify_backing + 32 + IN_LEN, 0xEF, 32);
@@ -85,14 +85,21 @@ def _render_c_api_driver(
         int64_t v_ret = (int64_t)({verify_call_expr});
         for (size_t i = 0; i < 32; i++) {{
             if (verify_backing[i] != 0xDE || verify_backing[32 + IN_LEN + i] != 0xEF ||
-                backing[i] != 0xDE || backing[32 + OUT_CAP + i] != 0xEF) {{
+                backing[out_pre + OUT_CAP + i] != 0xEF) {{
                 fprintf(stderr, "CANARY_OOB case=%s stage=verify len=%zu\\n", name, IN_LEN);
-                free(verify_backing); free(backing); return 4;
+                free(verify_backing); free(in_backing); free(backing); return 4;
+            }}
+        }}
+        for (size_t i = 0; i < out_pre; i++) {{
+            if (backing[i] != 0xDE) {{
+                fprintf(stderr, "CANARY_OOB case=%s stage=verify len=%zu\\n", name, IN_LEN);
+                free(verify_backing); free(in_backing); free(backing); return 4;
             }}
         }}
         if (v_ret < 0 || (size_t)v_ret != IN_LEN || memcmp(VERIFY_BUF, IN, IN_LEN) != 0) {{
             fprintf(stderr, "ROUNDTRIP_FAIL case=%s len=%zu ret=%lld v_ret=%lld\\n", name, IN_LEN, (long long)RET, (long long)v_ret);
             free(verify_backing);
+            free(in_backing);
             free(backing);
             return 3;
         }}
@@ -119,27 +126,59 @@ static uint64_t monotonic_ns(void) {{
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }}
 
-static int run_single_case(const char *name, const uint8_t *IN, size_t IN_LEN, FILE *digest_out, size_t OUT_CAP, uint8_t fill) {{
-    if (OUT_CAP > SIZE_MAX - 64) return 8;
-    size_t guard = 32;
-    uint8_t *backing = (uint8_t *)malloc(guard + OUT_CAP + guard);
-    if (!backing) return 2;
-    memset(backing, fill, guard + OUT_CAP + guard);
-    memset(backing, 0xDE, guard);
-    memset(backing + guard + OUT_CAP, 0xEF, guard);
-    uint8_t *OUT = backing + guard;
+static int run_single_case_ex(const char *name, const uint8_t *RAW_IN, size_t IN_LEN, FILE *digest_out,
+                              size_t OUT_CAP, uint8_t fill, size_t in_off, size_t out_off,
+                              uint8_t **saved_out, int64_t *saved_ret, uint64_t *saved_fnv) {{
+    if (in_off > 15 || out_off > 15 || OUT_CAP > SIZE_MAX - 128 || IN_LEN > SIZE_MAX - 128) return 8;
+    uint8_t *in_backing = (uint8_t *)malloc(IN_LEN + 96);
+    uint8_t *backing = (uint8_t *)malloc(OUT_CAP + 96);
+    if (!in_backing || !backing) {{ free(in_backing); free(backing); return 2; }}
+    size_t in_pad = (16u - (size_t)(((uintptr_t)in_backing + 32u) & 15u)) & 15u;
+    size_t in_pre = 32u + in_pad + in_off;
+    memset(in_backing, 0xDE, in_pre);
+    if (IN_LEN) memcpy(in_backing + in_pre, RAW_IN, IN_LEN);
+    memset(in_backing + in_pre + IN_LEN, 0xEF, 32);
+    const uint8_t *IN = in_backing + in_pre;
+
+    size_t out_pad = (16u - (size_t)(((uintptr_t)backing + 32u) & 15u)) & 15u;
+    size_t out_pre = 32u + out_pad + out_off;
+    memset(backing, fill, out_pre + OUT_CAP + 32u);
+    memset(backing, 0xDE, out_pre);
+    memset(backing + out_pre + OUT_CAP, 0xEF, 32);
+    uint8_t *OUT = backing + out_pre;
 
     int64_t RET = (int64_t)({call_expr});
-    for (size_t i = 0; i < guard; i++) {{
-        if (backing[i] != 0xDE || backing[guard + OUT_CAP + i] != 0xEF) {{
+    for (size_t i = 0; i < in_pre; i++) {{
+        if (in_backing[i] != 0xDE) {{
+            fprintf(stderr, "CANARY_OOB case=%s stage=input_pre len=%zu\\n", name, IN_LEN);
+            free(in_backing); free(backing); return 4;
+        }}
+    }}
+    for (size_t i = 0; i < 32; i++) {{
+        if (in_backing[in_pre + IN_LEN + i] != 0xEF) {{
+            fprintf(stderr, "CANARY_OOB case=%s stage=input_post len=%zu\\n", name, IN_LEN);
+            free(in_backing); free(backing); return 4;
+        }}
+    }}
+    if (IN_LEN && memcmp(IN, RAW_IN, IN_LEN) != 0) {{
+        fprintf(stderr, "INPUT_MUTATED case=%s len=%zu\\n", name, IN_LEN);
+        free(in_backing); free(backing); return 7;
+    }}
+    for (size_t i = 0; i < out_pre; i++) {{
+        if (backing[i] != 0xDE) {{
             fprintf(stderr, "CANARY_OOB case=%s len=%zu\\n", name, IN_LEN);
-            free(backing);
-            return 4;
+            free(in_backing); free(backing); return 4;
+        }}
+    }}
+    for (size_t i = 0; i < 32; i++) {{
+        if (backing[out_pre + OUT_CAP + i] != 0xEF) {{
+            fprintf(stderr, "CANARY_OOB case=%s len=%zu\\n", name, IN_LEN);
+            free(in_backing); free(backing); return 4;
         }}
     }}
     if (RET < 0 || (size_t)RET > OUT_CAP) {{
         fprintf(stderr, "BAD_RET case=%s len=%zu ret=%lld cap=%zu\\n", name, IN_LEN, (long long)RET, OUT_CAP);
-        free(backing);
+        free(in_backing); free(backing);
         return 5;
     }}
 {verify_block}
@@ -149,12 +188,45 @@ static int run_single_case(const char *name, const uint8_t *IN, size_t IN_LEN, F
         h ^= (uint64_t)OUT[i];
         h *= 1099511628211ULL;
     }}
+    if (saved_ret) *saved_ret = RET;
+    if (saved_fnv) *saved_fnv = h;
+    if (saved_out) {{
+        *saved_out = (uint8_t *)malloc(RET > 0 ? (size_t)RET : 1);
+        if (!*saved_out) {{ free(in_backing); free(backing); return 8; }}
+        if (RET > 0) memcpy(*saved_out, OUT, (size_t)RET);
+    }}
     if (digest_out) {{
         fprintf(digest_out, "CASE:%s|in=%zu|ret=%lld|fnv=%016llx|data=", name, IN_LEN, (long long)RET, (unsigned long long)h);
         for (int64_t i = 0; i < RET; i++) fprintf(digest_out, "%02x", OUT[i]);
         fprintf(digest_out, "\\n");
     }}
+    free(in_backing);
     free(backing);
+    return 0;
+}}
+
+static int run_single_case(const char *name, const uint8_t *IN, size_t IN_LEN, FILE *digest_out, size_t OUT_CAP, uint8_t fill) {{
+    return run_single_case_ex(name, IN, IN_LEN, digest_out, OUT_CAP, fill, 0, 0, NULL, NULL, NULL);
+}}
+
+static int run_unaligned_pair(const char *base_name, const uint8_t *IN, size_t IN_LEN, size_t OUT_CAP, size_t in_off, size_t out_off) {{
+    char tag[96];
+    snprintf(tag, sizeof(tag), "%s_unaligned_in%zu_out%zu", base_name, in_off, out_off);
+    uint8_t *out_a = NULL, *out_b = NULL;
+    int64_t ret_a = 0, ret_b = 0;
+    uint64_t fnv_a = 0, fnv_b = 0;
+    int rc = run_single_case_ex(tag, IN, IN_LEN, NULL, OUT_CAP, 0xA5, in_off, out_off, &out_a, &ret_a, &fnv_a);
+    if (rc) {{ free(out_a); return rc; }}
+    rc = run_single_case_ex(tag, IN, IN_LEN, NULL, OUT_CAP, 0x5A, in_off, out_off, &out_b, &ret_b, &fnv_b);
+    if (rc) {{ free(out_a); free(out_b); return rc; }}
+    if (ret_a != ret_b || fnv_a != fnv_b || (ret_a > 0 && memcmp(out_a, out_b, (size_t)ret_a) != 0)) {{
+        fprintf(stderr, "UNWRITTEN_POISON case=%s len=%zu ret_a=%lld ret_b=%lld\\n", tag, IN_LEN, (long long)ret_a, (long long)ret_b);
+        free(out_a); free(out_b); return 6;
+    }}
+    fprintf(stdout, "CASE:%s|in=%zu|ret=%lld|fnv=%016llx|data=", tag, IN_LEN, (long long)ret_a, (unsigned long long)fnv_a);
+    for (int64_t i = 0; i < ret_a; i++) fprintf(stdout, "%02x", out_a[i]);
+    fprintf(stdout, "\\n");
+    free(out_a); free(out_b);
     return 0;
 }}
 
@@ -199,6 +271,31 @@ int main(int argc, char **argv) {{
     const char *mode = (argc >= 2) ? argv[1] : "spin";
     const char *corpus_path = (argc >= 3) ? argv[2] : "";
     double param = (argc >= 4) ? atof(argv[3]) : 1.0;
+
+    if (strcmp(mode, "verify_unaligned") == 0) {{
+        static const struct {{ size_t case_idx; size_t in_off; size_t out_off; }} specs[] = {{
+            {{2, 1, 3}}, {{3, 1, 1}}, {{3, 0, 4}}, {{3, 3, 5}}, {{4, 8, 0}}, {{4, 1, 3}}, {{6, 7, 1}}
+        }};
+        for (size_t si = 0; si < sizeof(specs) / sizeof(specs[0]); si++) {{
+            size_t ci = specs[si].case_idx;
+            size_t IN_LEN = cases[ci].len;
+            if (IN_LEN > (SIZE_MAX - 4096) / 2) return 8;
+            size_t cap = {capacity_expr};
+            int rc = run_unaligned_pair(cases[ci].name, cases[ci].ptr, IN_LEN, cap, specs[si].in_off, specs[si].out_off);
+            if (rc != 0) return rc;
+        }}
+        if (corpus_path && corpus_path[0]) {{
+            size_t clen = 0;
+            uint8_t *cbuf = load_file_or_synth(corpus_path, 16ULL * 1024ULL * 1024ULL, &clen);
+            size_t IN_LEN = clen;
+            if (IN_LEN > (SIZE_MAX - 4096) / 2) {{ free(cbuf); return 8; }}
+            size_t cap = {capacity_expr};
+            int rc = run_unaligned_pair("corpus", cbuf, clen, cap, 1, 3);
+            free(cbuf);
+            if (rc != 0) return rc;
+        }}
+        return 0;
+    }}
 
     if (strcmp(mode, "verify") == 0) {{
         for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {{
@@ -533,6 +630,7 @@ def run_c_api_harness(
     control: bool = False,
     wait_quiet_s: float = 0.0,
     pin_cpu: int | str | list[int] | None = None,
+    check_unaligned: bool = False,
 ) -> Any:
     """Compile a zero-boilerplate C/C++ driver for `call_expr` and run live hotspot discovery and/or ABBA diff-verification.
 
@@ -544,6 +642,8 @@ def run_c_api_harness(
     if sequence_path is not None and call_expr:
         raise ValueError("sequence_path and call_expr are mutually exclusive")
     if sequence_path is not None:
+        if check_unaligned:
+            raise ValueError("--check-unaligned cannot be combined with --sequence")
         from .sequence import record_sequence, replay_sequence
 
         if any((corpus_path, verify_call_expr, headers, output_capacity is not None)):
@@ -563,6 +663,8 @@ def run_c_api_harness(
     if not call_expr:
         raise ValueError("call_expr or sequence_path is required")
     if record_output is not None:
+        if check_unaligned:
+            raise ValueError("--check-unaligned cannot be combined with --record")
         from .sequence import record_call_sequence
 
         return record_call_sequence(
@@ -686,6 +788,12 @@ def run_c_api_harness(
         if category or len(bench_base) != 1:
             return failure("BASELINE_BENCHMARK_" + (category or "EXEC_FAILED"), error or "Missing benchmark verification")
         capacity_prov["benchmark_capacity"] = output_capacity if output_capacity is not None else bench_base[0]["in"] * 2 + 4096
+        u_base: list[dict[str, Any]] = []
+        if check_unaligned:
+            expected_u_count = 8 if corpus_str else 7
+            u_base, u_cat_b, u_err_b = _probe(base_bin, ["verify_unaligned", corpus_str], timeout_seconds, env=run_env)
+            if u_cat_b or len(u_base) != expected_u_count:
+                return failure("BASELINE_" + (u_cat_b or "EXEC_FAILED"), u_err_b or "Baseline unaligned slice verification failed")
         if not candidate_sources:
             try:
                 rep = discover_hotspots_live(
@@ -750,6 +858,34 @@ def run_c_api_harness(
         )
         if category:
             return failure(category, error)
+        if check_unaligned:
+            u_cand, u_cat_c, u_err_c = _probe(cand_bin, ["verify_unaligned", corpus_str], timeout_seconds, env=run_env)
+            if u_cat_c in ("TIMEOUT", "EXEC_FAILED", "CORPUS_READ_FAILED"):
+                return failure("CANDIDATE_" + u_cat_c, u_err_c or "Candidate unaligned slice verification failed")
+            if u_cat_c:
+                cat_u = u_cat_c if u_cat_c in ("CANARY_OOB_OVERWRITE", "UNWRITTEN_OUTPUT_POISON", "INPUT_MUTATED", "ROUNDTRIP_FAIL") else "UNALIGNED_SLICE_OFFSET_BUG"
+                return failure("CANDIDATE_" + cat_u, f"Failed sub-16B unaligned slice-offset canary ({u_cat_c}): {u_err_c}")
+            if len(u_cand) != len(u_base):
+                return failure("CANDIDATE_EXEC_FAILED", "Candidate did not emit all unaligned slice verification records")
+            if not verify_call_expr and u_base != u_cand:
+                for row in d_base + d_cand:
+                    row.pop("data", None)
+                bad_u_cases = [b_r["case"] for b_r, c_r in zip(u_base, u_cand) if b_r != c_r]
+                return CHarnessResult(
+                    ok=True,
+                    mode="compare",
+                    call_expr=call_expr,
+                    parity_passed=False,
+                    byte_identical=False,
+                    case_digests_base=d_base,
+                    case_digests_cand=d_cand,
+                    error=f"Output differed on sub-16B unaligned slice offsets: {bad_u_cases}.",
+                    bug_category="UNALIGNED_SLICE_OFFSET_BUG",
+                    capacity_provenance=capacity_prov,
+                    exact_capacity_available=all(p["available"] for p in probes) if probes else None,
+                    exact_capacity_probes=probes,
+                    compilation_provenance=compilation_info,
+                )
         bench_cand, category, error = _probe(cand_bin, ["verify_bench", corpus_str], timeout_seconds, env=run_env)
         if category or len(bench_cand) != 1:
             return failure("CANDIDATE_BENCHMARK_" + (category or "EXEC_FAILED"), error or "Missing benchmark verification")
