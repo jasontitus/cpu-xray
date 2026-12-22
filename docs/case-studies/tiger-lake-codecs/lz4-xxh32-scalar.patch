@@ -1,0 +1,26 @@
+diff --git i/lib/xxhash.c w/lib/xxhash.c
+index e1326196..0e17039c 100644
+--- i/lib/xxhash.c
++++ w/lib/xxhash.c
+@@ -266,9 +266,20 @@ static const U32 PRIME32_3 = 3266489917U;
+ static const U32 PRIME32_4 =  668265263U;
+ static const U32 PRIME32_5 =  374761393U;
+ 
+-static U32 XXH32_round(U32 seed, U32 input)
++/* Keep each accumulator in its own general-purpose register. Without this,
++ * compilers may vectorize the four parallel rounds, and baseline SSE2 has no
++ * 32-bit low multiply: emulating it (pmuludq + shuffles) is about twice as slow
++ * as the scalar code. Same approach as XXH_COMPILER_GUARD in upstream xxHash. */
++#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
++#  define XXH_SCALAR_GUARD(var) __asm__("" : "+r" (var))
++#else
++#  define XXH_SCALAR_GUARD(var) ((void)0)
++#endif
++
++FORCE_INLINE U32 XXH32_round(U32 seed, U32 input)
+ {
+     seed += input * PRIME32_2;
++    XXH_SCALAR_GUARD(seed);
+     seed  = XXH_rotl32(seed, 13);
+     seed *= PRIME32_1;
+     return seed;

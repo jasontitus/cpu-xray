@@ -8,7 +8,7 @@ Inspired by [`metal-xray`](https://github.com/jasontitus/metal-xray), `cpu-xray`
 - **[LLM Harness Integration Guide](docs/LLM_HARNESS_GUIDE.md)** — End-to-end Python loop (`discover` -> `extract-chunk` -> `turn1` -> `diff-test`/`abba` -> `turn2`) and telemetry reference.
 - **[Historical `lz4r` Telemetry Receipt](docs/receipts/lz4r_xray_live_receipt.json)** — Original hardware counters, memory-latency ladder, and static/MCA profiles. Field names and modeling conclusions reflect the capture version, not current output; the receipt is not rewritten after classifier changes.
 - **[Sealed Compilation Provenance & Call-Sequence Replay](docs/PROVENANCE_AND_SEQUENCE_REPLAY.md)** — `metal-xray` transfer map, contract, progress, and adversarial review disposition.
-- **[Case Studies](docs/case-studies/)** — Closed-loop campaigns with receipts: [upstream `asg017/sqlite-vec` PRs](docs/case-studies/sqlite-vec-upstream/README.md) (`2.29x`–`10.25x` on real `vec0` KNN, two release-blocking bugs caught in review), [SQLite embedding similarity](docs/case-studies/sqlite-embeddings/README.md) (`7.73x` cumulative), [`zstd` 1.6.0](docs/case-studies/zstd-1.6.0/), and [field trials](docs/case-studies/field-trials/).
+- **[Case Studies](docs/case-studies/)** — Closed-loop campaigns with receipts: [upstream `asg017/sqlite-vec` PRs](docs/case-studies/sqlite-vec-upstream/README.md) (`2.29x`–`10.25x` on real `vec0` KNN, two release-blocking bugs caught in review), [SQLite embedding similarity](docs/case-studies/sqlite-embeddings/README.md) (`7.73x` cumulative), [`zstd` 1.6.0](docs/case-studies/zstd-1.6.0/), [`lz4`, `lz4r` and `zstd` on Tiger Lake](docs/case-studies/tiger-lake-codecs/README.md) (`1.08x`–`1.29x` cycles, with every rejected attempt), and [field trials](docs/case-studies/field-trials/).
 
 ---
 
@@ -57,6 +57,8 @@ Unlike GPU kernels (which are already isolated `kernel void` shaders with explic
 - **`sequence.py` — Reproducible C/C++ Call-Sequence Record & Replay:**
   - Records pure or stateful multi-step API call sequences using a source-level `-DCPU_XRAY_RECORD` driver hook (`trace.jsonl` + content-addressed `inputs/<sha>.bin` + sealed `sequence.json`), with embedded FIPS 180-4 SHA-256 and `diff_tester` FNV-1a-64 per-step oracles, `size_mode="ret"|"capacity"|"expr"` (`size_expr` for out-param length APIs), and 7-regime `_edge_corpora` verify-only pre-roll (`c-harness --call ... --corpus ... --record`).
   - Generates a compact table-driven driver (sub-second compile and `<8 KiB` `.text` even at 2000 steps), reconstructs state from declared handle `init`/`reset`/`destroy` expressions, tests reset policies across 2 verify passes (at both record and replay time), stages verified inputs once into a private `0700` dir for zero-SHA-dilution calibrated `iters` ABBA under sanitized env, and isolates verify evidence onto a private inherited FD (`>= 3`) with a per-run nonce and completion sentinel.
+- **`bottleneck.py` — Measured Bottleneck Evidence (Linux, advisory):**
+  - `hunt` runs the frozen release binary under `perf` and reports where issue slots go (retiring, bad speculation, front end, back end; Intel Ice Lake and newer), cycles stalled on L2/L3 misses, the source lines with the most mispredicted branches, SSE2 emulation of 32-bit vector multiplies in hot loops, and hot code built for baseline x86-64 on a host with AVX. Host load skews the counters. None of it feeds an acceptance gate.
 - **`autopilot.py` — High-Level One-Command Autonomous Loop (`hunt`, `iterate`, `confirm`, `status`):**
   - Give it a single workload command (`cpu-xray hunt -- ./zstd -19 x.txt -o x.txt.zstd`): checks for local dynamic-library aliasing, freezes the baseline binary (+ `.dSYM`) outside the git repo (`/tmp/cpu-xray-hunts/...`), snapshots and auto-cleans created output files before/after trials (refusing destructive input-deleting or pre-existing overwritten outputs), profiles live hotspots, auto-detects the enclosing git repo & build command (including pinned `./.zig-toolchain/zig` and `-Dstrip=false` when `build.zig` declares a `strip` option so `ReleaseFast` retains DWARF), and emits an LLM-ready `turn1_brief.md`.
   - `cpu-xray iterate <session> --hypothesis "..." --rounds 5 --revert-on-reject --promote` locks the session, rebuilds via `/bin/sh -c`, rejects stale/no-op builds, verifies output/stdout parity (byte-exact by default; opt-in `--tolerance '{"stdout":{"rtol":1e-5,"max_ulp":1}}'` accepts bounded numeric drift while keeping integers/rowids and non-numeric bytes exact, and records `correctness_mode` + observed error), runs A/A-controlled palindromic hardware ABBA against the current promoted incumbent (see hardware thresholds below), refuses `--promote` when the effective build command differs from the compared binary's recipe unless `--allow-build-change` (recorded as a confound), records durable `history.json` + `turn2_brief.md` coaching, and safely restores rejected tracked edits to the last clean/promoted checkpoint (verifying unchanged git `HEAD`).
@@ -726,9 +728,9 @@ symbols for that image and report `ARTIFACT_IDENTITY_MISMATCH` instead of
 attributing samples to the new build's lines. `PERF_RECORD_MMAP2` events and `PT_LOAD` segments give the load slide;
 debug files are taken from `--debug-file` or `/usr/lib/debug/.build-id/`.
 Instruction import refuses captures in which several processes executed the
-artifact. Recognized Intel server cores (Sapphire/Emerald Rapids, by CPUID
-family/model) resolve `--cpu local` to a microarchitecture-level model whose
-core count and cache sizes are overlaid from sysfs; unknown CPUs still fail closed.
+artifact. Recognized cores (see the profile table) resolve `--cpu local` to a
+microarchitecture-level model whose core count and cache sizes are overlaid from
+sysfs; unknown CPUs still fail closed.
 
 `analyze-simd` recognises two scalar shapes that SIMD or a different
 algorithm usually beats:
@@ -811,8 +813,30 @@ M5 Max uses `apple-m5` compiler identity and 18 performance-class cores
 | `amd_zen5` | `zen5` | `x86_64` | 8-wide, `512b` AVX-512+VBMI2 | `48 KiB` / `1 MiB` / `32 MiB` L3 | 44 |
 | `intel_sapphirerapids` | `spr`, `sapphirerapids` | `x86_64` | 6-wide, `512b` AVX-512+AMX | `48 KiB` / `2 MiB` / sysfs L3 | 16 |
 | `intel_emeraldrapids` | `emr`, `emeraldrapids` | `x86_64` | 6-wide, `512b` AVX-512+AMX | `48 KiB` / `2 MiB` / sysfs L3 | 16 |
+| `intel_haswell`, `intel_broadwell` | `haswell`, `broadwell` | `x86_64` | 4-wide, `256b` AVX2 | `32 KiB` / `256 KiB` / host L3 | 10 |
+| `intel_skylake_client` | — | `x86_64` | 4-wide, `256b` AVX2 | `32 KiB` / `256 KiB` / host L3 | 10 |
+| `intel_skylake_server` | `skx`, `cascadelake` | `x86_64` | 4-wide, `512b` AVX-512 | `32 KiB` / `1 MiB` / host L3 | 12 |
+| `intel_icelake_client`, `intel_rocketlake` | `icelake`, `rocketlake` | `x86_64` | 5-wide, `512b` AVX-512 | `48 KiB` / `512 KiB` / host L3 | 12 |
+| `intel_tigerlake` | `tgl`, `tigerlake`, `i7-1165g7` | `x86_64` | 5-wide, `512b` AVX-512 | `48 KiB` / `1.25 MiB` / `12 MiB` L3 | 12 |
+| `intel_icelake_server` | `icx` | `x86_64` | 5-wide, `512b` AVX-512 | `48 KiB` / `1.25 MiB` / host L3 | 12 |
+| `intel_alderlake`, `intel_raptorlake`, `intel_meteorlake` | same without `intel_` | `x86_64` | 6-wide P-core, `256b` AVX2 | `48 KiB` / host L2 / host L3 | 16 |
+| `intel_arrowlake`, `intel_lunarlake` | same without `intel_` | `x86_64` | 8-wide P-core, `256b` AVX2 | `48 KiB` / host L2 / host L3 | 16 |
+| `intel_graniterapids` | `gnr`, `graniterapids` | `x86_64` | 6-wide, `512b` AVX-512+AMX | `48 KiB` / `2 MiB` / host L3 | 16 |
+| `intel_gracemont`, `intel_sierraforest` | same without `intel_` | `x86_64` | 6-wide E-core, AVX2 on `128b` pipes | `32 KiB` / host L2 / host L3 | 16 |
+| `amd_zen1`, `amd_zen2` | `zen1`, `zen2`, `rome` | `x86_64` | 4-wide, AVX2 | `32 KiB` / `512 KiB` / host L3 | 22 |
+| `amd_zen3` | `zen3`, `milan` | `x86_64` | 4-wide, `256b` AVX2 | `32 KiB` / `512 KiB` / host L3 | 24 |
+| `arm_neoverse_n1`, `_n2`, `_v1`, `_v2` | `graviton2`, `cobalt100`, `graviton3` | `aarch64` | 4- to 8-wide, `128b` NEON | `64 KiB` / host L2 / host L3 | 20-24 |
+| `arm_cortex_a72`, `arm_cortex_a76` | `rpi4`, `rpi5` | `aarch64` | 3-/4-wide, `128b` NEON | `32`/`64 KiB` / host L2 / host L3 | 6 / 20 |
 | `neoverse_v2` | `grace` | `aarch64` | 8-wide, `4x 128b` NEON+SVE2 | `64 KiB` / `1 MiB` / `114 MiB` L3 | 24 |
 | `graviton4` | — | `aarch64` | 8-wide, `4x 128b` NEON+SVE2 | `64 KiB` / `2 MiB` / `32 MiB` modeled SLC | 24 |
+
+On Linux, `local` matches the exact CPUID family/model (x86) or implementer/part
+(Arm) against the kernel's own tables, then reads core counts, cache sizes and
+the driver-reported peak clock from sysfs. Hybrid Intel hosts use their P-core
+topology. Hosts that lack the vector features a profile generates code for
+(for example AVX-512 fused off or masked by a hypervisor; set
+`CPU_XRAY_CPU_PROFILE` to choose another model), mixed-core Arm hosts, Zen 6, Panther Lake
+and Atom cores before Gracemont remain unsupported rather than guessed.
 
 ---
 

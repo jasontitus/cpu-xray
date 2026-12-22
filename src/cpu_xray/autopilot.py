@@ -37,6 +37,7 @@ import tempfile
 import time
 from typing import Any
 
+from .bottleneck import host_has_avx, measure_bottleneck, recorded_compiler, render_bottleneck
 from .cost_model import (
     evaluate_cpu_cost,
     render_compact_turn2_digest,
@@ -83,6 +84,7 @@ WAITING_MIN_OFF_CPU_MS = 5.0
 SIMULATE_MODES = ("auto", "always", "never")
 SIMULATE_AUTO_MAX_NATIVE_MS = 2000.0
 SIMULATION_TOP_DELTAS = 8
+MAX_BOTTLENECK_WALL_MS = 20_000.0
 _IMPLICIT_OUT_SUFFIXES = (".zst", ".zstd", ".gz", ".lz4", ".bz2", ".xz")
 _SYSTEM_SOURCE_PREFIXES = ("/usr/", "/Library/", "/System/", "/Applications/")
 _SYSTEM_LIB_PREFIXES = ("/usr/lib/", "/System/Library/", "/lib/", "/lib64/")
@@ -1441,6 +1443,8 @@ def _render_turn1_brief(session: dict[str, Any]) -> str:
     else:
         lines.append("_No non-system hotspots sampled. Use a longer input or rebuild with `-O3 -g`._")
 
+    lines.extend(render_bottleneck(session.get("bottleneck")))
+
     lines.extend(["", "## Primary Target"])
     if target.get("available"):
         lines.append(
@@ -1532,6 +1536,33 @@ def _resource_checks(abba: ABBAResult | None) -> dict[str, Any] | None:
     return out
 
 
+def _small_gain_note(abba: ABBAResult) -> str | None:
+    """Tell "no effect" apart from "a consistent gain below the bar", which need different next steps."""
+    gate = abba.hardware_gate or {}
+    cycles, wall = gate.get("cycles") or {}, gate.get("wall") or {}
+    required, resolution = gate.get("cycles_required"), gate.get("aa_resolution")
+    if gate.get("passed") or not required or resolution is None or cycles.get("lower", 0.0) <= 1.0:
+        return None
+    measured = f"cycles {cycles['ratio']:.4f}x, interval [{cycles['lower']:.4f}, {cycles['upper']:.4f}]"
+    if cycles["lower"] <= 1 + resolution:
+        return (f"Not distinguishable from drift: {measured}, while identical binaries differed by up to "
+                f"{resolution:.2%} in the same run. Repeat with `--max-rounds 24 --wait-quiet-seconds 60` if the "
+                "idea is still promising.")
+    if wall and wall["upper"] < 1.0:
+        return f"Fewer cycles ({measured}) but slower wall time ({wall['ratio']:.4f}x). Not a speedup."
+    if cycles["upper"] < required:
+        return (f"Consistent but too small: {measured}, required {required:.4f}x. This is not an accepted speedup, "
+                "and more rounds are unlikely to change that. Combine it with another change on the same path and "
+                "measure the two together, or drop it.")
+    if cycles["lower"] < required:
+        return (f"Consistent gain ({measured}) but the interval still reaches below the required {required:.4f}x. "
+                "Repeat with `--max-rounds 24` to narrow it.")
+    if wall and wall["lower"] < gate.get("wall_required", 1.0):
+        return (f"Cycles clear the bar ({measured}) but wall time does not: interval [{wall['lower']:.4f}, "
+                f"{wall['upper']:.4f}], required {gate['wall_required']:.4f}x. Repeat with `--max-rounds 24`.")
+    return None
+
+
 def _diagnose_iteration(abba: ABBAResult | None, verdict: str) -> list[str]:
     if verdict == "UNVERIFIED_CASES":
         return [
@@ -1565,6 +1596,9 @@ def _diagnose_iteration(abba: ABBAResult | None, verdict: str) -> list[str]:
     if abba.verdict == "NOISY_OR_ECORE_DRIFT" or not abba.quiet_for_timing:
         return [f"Observed {abba.cycle_reduction_ratio:.4f}x cycles and {abba.wall_speedup:.4f}x wall. "
                 "Host load, variance or core migration prevented confirmation. Retry with --wait-quiet-seconds 60."]
+    small_gain = _small_gain_note(abba)
+    if small_gain:
+        return [small_gain]
     if verdict == "REJECTED_UNCERTAINTY":
         return [f"Point estimates ({abba.wall_speedup:.4f}x wall, {abba.cycle_reduction_ratio:.4f}x cycles) "
                 "did not clear the paired interval gate. Repeat with more rounds on a quiet host."]
@@ -2247,6 +2281,26 @@ def _check_cases(session: dict[str, Any], *, cand_exe: str, work_cwd: Path, stdi
     return None, summary
 
 
+def _forensics_compiler_note(exe: Path, bottleneck: dict[str, Any]) -> str | None:
+    if recorded_compiler(exe) != "gcc":
+        return None
+    return ("The forensics below come from a clang rebuild of this function, but the release binary was built "
+            "with GCC, whose code can differ."
+            + (" Trust the measured section where they disagree." if bottleneck.get("available") else ""))
+
+
+def _measure_bottleneck(argv: list[str], *, exe: Path, wall_ms: float, cwd: Path, stdin_path: str | None,
+                        clean_outputs: list[Path], timeout_s: float) -> dict[str, Any]:
+    """Advisory evidence only: a failure here must never fail the hunt."""
+    if wall_ms > MAX_BOTTLENECK_WALL_MS:
+        return {"available": False, "reason": f"workload runs {wall_ms / 1000:.0f} s; three more runs were skipped"}
+    try:
+        return measure_bottleneck(argv, exe=exe, cwd=cwd, stdin_path=stdin_path, clean_outputs=clean_outputs,
+                                  timeout_s=timeout_s, cpu_has_avx=host_has_avx())
+    except Exception as exc:
+        return {"available": False, "reason": f"{type(exc).__name__}: {exc}"[:300]}
+
+
 def hunt_command(
     argv: list[str],
     *,
@@ -2549,6 +2603,15 @@ def hunt_command(
             measured={"ipc": sample.ipc if sample.pmu_ok else 0, "peak_rss_mb": sample.peak_rss_mb},
         )
 
+        # 4b. What limits the release binary, measured rather than modeled.
+        bottleneck = _measure_bottleneck(baseline_argv, exe=frozen_exe, wall_ms=sample.wall_ms, cwd=work_cwd,
+                                         stdin_path=frozen_stdin, clean_outputs=clean_outputs,
+                                         timeout_s=timeout_seconds)
+        if target.get("forensics") and not saved_profile:
+            note = _forensics_compiler_note(frozen_exe, bottleneck)
+            if note:
+                target["notes"].append(note)
+
         # Fill source_location on serialized hotspot rows when sampled_code provided full paths.
         hotspot_rows: list[dict[str, Any]] = []
         for h in hotspots[:12]:
@@ -2623,6 +2686,7 @@ def hunt_command(
                 "residency_known": sample.residency_known,
             },
             "hotspots": hotspot_rows,
+            "bottleneck": bottleneck,
             "target": target,
             "best_iteration": None,
             "cases": case_records,
