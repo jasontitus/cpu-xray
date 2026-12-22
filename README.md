@@ -12,6 +12,35 @@ Inspired by [`metal-xray`](https://github.com/jasontitus/metal-xray), `cpu-xray`
 
 ---
 
+## One-Line Install + Fine-Tuned Local Optimization Stacks
+
+- **Blog Post (Wall-Clock CPU Benchmarks & Walkthrough):** <https://blog.tiltastech.com/projects/optimizing-code-with-cpu-xray/>
+- **Companion Metal GPU Post:** <https://blog.tiltastech.com/projects/optimizing-metal-kernels-with-metal-xray/>
+
+```bash
+# CLI + coding-agent skills only (zero pip dependencies):
+curl -fsSL https://raw.githubusercontent.com/jasontitus/cpu-xray/main/install.sh | bash
+
+# Full 64 GB+ Mac local stack (cpu-xray + Sushi + Mistral 5 Nano 95B-A7B + our X-Ray Step-210 adapter):
+# 47.5 GiB resident RAM, 41-55 tok/s on 64 GB Apple M2 Max; 5.1x Safe Rust & 9.5x-10.0x C -O2 wall-clock speedups
+curl -fsSL https://raw.githubusercontent.com/jasontitus/cpu-xray/main/install.sh | bash -s -- --with-mistral
+
+# Full 128 GB+ Mac Studio stack (cpu-xray + Sushi + DeepSeek-V4.1-Flash-1214 STQ 2.7 bpw + our X-Ray T=1 adapter):
+# 75.0% (9/12) faster across C11/Rust/C++20/Zig/Python vs. 33.3% 1-try Stock DeepSeek-V4.1-Flash-1214 (Cloud FP8)
+curl -fsSL https://raw.githubusercontent.com/jasontitus/cpu-xray/main/install.sh | bash -s -- --with-deepseek
+```
+
+### Two-Stage Autonomous Optimization & Structured Feedback (`cpu-xray optimize`)
+
+- **`cpu-xray optimize`**: Samples `k` candidates (`--k 8`), pre-filters with compilation + expanded prime/SIMD-boundary/unaligned canaries (and optional `--canary-cmd` for arbitrary external CLI test suites), runs full Palindromic `A-B-B-A` wall-clock + PMU benchmarks only on surviving candidates, and feeds exact Turn-2 counterexamples (`--llm-feedback`) to repair edge-case bugs.
+- **Active-Window Unified-Memory Paging Guard (`IO_PAGING_CLAMPED`)**: Samples `vm_stat` swapins/decompressions strictly across the benchmarked command window and flags runs dominated by SSD paging churn.
+- **Model-Agnostic Optimization Trace Export (`--emit-xray-trace`)**: Emits verified `xray.ir.v1` JSONL optimization execution traces (`ir_vault.py`) for downstream fine-tuning.
+- **Published Hugging Face Adapters**:
+  - [`sliderforthewin/Mistral-5-Nano-95B-A7B-XRay-Sushi`](https://huggingface.co/sliderforthewin/Mistral-5-Nano-95B-A7B-XRay-Sushi) (`64 GB+` Macs)
+  - [`sliderforthewin/DeepSeek-V4.1-Flash-1214-XRay-T1-Sushi`](https://huggingface.co/sliderforthewin/DeepSeek-V4.1-Flash-1214-XRay-T1-Sushi) (`128 GB+` Macs or `4x H200` `vLLM` via `dsv41_loop`)
+
+---
+
 ## Architecture Overview
 
 Unlike GPU kernels (which are already isolated `kernel void` shaders with explicit `(grid, threads)` launch tuples), CPU hot paths live inside multi-thousand-line crates with thin-LTO inlining (`lto = "thin"`), generic monomorphization (`decode_core<const ...>`), stateful tables (`HcTables`), and crate-wide invariants (`#![forbid(unsafe_code)]`, MSRV).
