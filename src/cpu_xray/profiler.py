@@ -73,7 +73,108 @@ def build_cpu_runner(out_bin: Path | None = None, *, deadline: float | None = No
     return target
 
 
-def query_host_status(*, deadline: float | None = None) -> dict[str, Any]:
+
+
+def _find_apple_gpu_lock_script() -> Path | None:
+    env_sh = os.environ.get("GPU_LOCK_SH")
+    candidates = [Path(env_sh).expanduser()] if env_sh else []
+    home = Path.home()
+    candidates.extend([
+        home / ".sushi" / "gpu-lock.sh",
+        home / "experiments" / "sushi" / "scripts" / "gpu-lock.sh",
+    ])
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                return cand
+        except OSError:
+            continue
+    return None
+
+
+def inspect_apple_unified_contention(*, gpu_busy_threshold_pct: float = 35.0) -> dict[str, Any]:
+    """Detect active Metal GPU / unified-memory bandwidth contention on Apple Silicon Macs.
+
+    On Apple Silicon, an active LLM engine (`Sushi`, `mlx-serve`) or `metal-xray` benchmark often
+    uses ~1 CPU thread (`loadavg_1m ~ 1.0`) while saturating 200-800 GB/s of shared LPDDR5 unified
+    memory bandwidth and package thermal headroom, skewing CPU SIMD/cache timings by 15-40%.
+    """
+    if sys.platform != "darwin":
+        return {"applicable": False, "contended": False}
+    if os.environ.get("CPU_XRAY_IGNORE_GPU_CONTENTION") == "1":
+        return {"applicable": True, "contended": False, "ignored_by_env": True}
+
+    home = Path.home()
+    quiet_file = home / ".sushi" / "runs" / "QUIET"
+    quiet_marker: str | None = None
+    try:
+        if quiet_file.exists():
+            quiet_marker = str(quiet_file)
+    except OSError:
+        pass
+
+    lock_holder: str | None = None
+    lock_sh = _find_apple_gpu_lock_script()
+    if lock_sh is not None and not os.environ.get("INKLING_GPU_LOCK_HELD"):
+        try:
+            st = subprocess.run(
+                ["/bin/bash", str(lock_sh), "status"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=2.5,
+            )
+            lines = [ln.strip() for ln in (st.stdout or "").splitlines() if ln.strip()]
+            if lines:
+                first_low = lines[0].lower()
+                if not any(tok in first_low for tok in ("free", "unlocked", "idle", "no lock", "none")):
+                    toks = lines[0].split()
+                    if toks and toks[0].lower() not in ("status:", "free", "unlocked"):
+                        lock_holder = toks[0]
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    gpu_util_pct: float | None = None
+    ioreg_bin = shutil.which("ioreg") or ("/usr/sbin/ioreg" if Path("/usr/sbin/ioreg").is_file() else None)
+    if ioreg_bin:
+        try:
+            ir = subprocess.run(
+                [ioreg_bin, "-r", "-d", "1", "-c", "IOAccelerator"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=2.5,
+            )
+            if ir.returncode == 0 and ir.stdout:
+                import re
+                matches = re.findall(r'"Device Utilization %"\s*=\s*(\d+)', ir.stdout)
+                if matches:
+                    gpu_util_pct = float(max(int(v) for v in matches))
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
+
+    gpu_busy = gpu_util_pct is not None and gpu_util_pct >= float(gpu_busy_threshold_pct)
+    reasons: list[str] = []
+    if quiet_marker:
+        reasons.append(f"QUIET marker present ({quiet_marker})")
+    if lock_holder:
+        reasons.append(f"gpu-lock held by {lock_holder}")
+    if gpu_busy:
+        reasons.append(f"Metal GPU utilization {gpu_util_pct:.0f}% >= {gpu_busy_threshold_pct:.0f}%")
+
+    return {
+        "applicable": True,
+        "contended": bool(reasons),
+        "quiet_marker": quiet_marker,
+        "gpu_lock_holder": lock_holder,
+        "gpu_utilization_pct": gpu_util_pct,
+        "gpu_busy": gpu_busy,
+        "reason": "; ".join(reasons) if reasons else None,
+    }
+
+
+def query_host_status(*, deadline: float | None = None, check_gpu_contention: bool = True) -> dict[str, Any]:
     """Query host topology and load, optionally sharing an absolute monotonic deadline with setup."""
     try:
         runner = build_cpu_runner() if deadline is None else build_cpu_runner(deadline=deadline)
@@ -87,10 +188,14 @@ def query_host_status(*, deadline: float | None = None) -> dict[str, Any]:
     info = json.loads(proc.stdout)
     p_cores = max(1, int(info.get("p_cores") or 1))
     load1 = info.get("loadavg_1m")
-    info["quiet_for_timing"] = (
+    cpu_quiet = (
         isinstance(load1, (int, float)) and math.isfinite(load1)
         and 0 <= load1 < max(3.5, p_cores * 0.55)
     )
+    gpu_cont = inspect_apple_unified_contention() if check_gpu_contention else {"applicable": False, "contended": False}
+    if gpu_cont.get("applicable"):
+        info["unified_memory_gpu_contention"] = gpu_cont
+    info["quiet_for_timing"] = bool(cpu_quiet and not gpu_cont.get("contended"))
     return info
 
 
@@ -1266,7 +1371,11 @@ def _run_abba_comparison_inner(
     if host.get("ok") is False:
         return failed([], 0, host.get("error", "Host status unavailable"), "HOST_STATUS_UNAVAILABLE")
     if host.get("quiet_for_timing") is not True:
-        warnings.append(f"HIGH_HOST_LOAD(loadavg_1m={host.get('loadavg_1m')})")
+        gpu_c = host.get("unified_memory_gpu_contention") or {}
+        if gpu_c.get("contended"):
+            warnings.append(f"UNIFIED_MEMORY_GPU_CONTENTION({gpu_c.get('reason')})")
+        else:
+            warnings.append(f"HIGH_HOST_LOAD(loadavg_1m={host.get('loadavg_1m')})")
 
     cpu_controls: dict[str, dict[str, Any]] = {}
 

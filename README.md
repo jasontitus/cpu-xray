@@ -69,6 +69,14 @@ Unlike GPU kernels (which are already isolated `kernel void` shaders with explic
 
 ---
 
+## One-Line Install (CLI + Coding-Agent Skill)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/jasontitus/cpu-xray/main/install.sh | bash
+# Or CLI-only via uv / pip:
+uv tool install git+https://github.com/jasontitus/cpu-xray.git
+```
+
 ## Installation & Tests
 
 Requires macOS or Linux with Clang (`/usr/bin/clang`) and Python 3.9+. Rust analysis requires `rustc`, Cargo for package target identity, and a v0-capable demangler (`rustfilt` or LLVM `llvm-cxxfilt`). Homebrew `llvm` also supplies `llvm-mca` for inner-loop port/dependency simulation. Zero external Python dependencies.
