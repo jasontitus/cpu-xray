@@ -77,8 +77,8 @@ def _c_case_declarations() -> str:
 
 def _stress_lengths(abi: str, capacity: int | None) -> tuple[int, ...]:
     # An explicit transform capacity may only cover the original small inputs.
-    sizes = (1, 16, 31, 65, 127, 511)
-    return sizes if capacity is not None and abi == "byte_transform" else sizes + (4097, 131071)
+    sizes = (1, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 511)
+    return sizes if capacity is not None and abi == "byte_transform" else sizes + (4097, 4099, 131071)
 
 
 _SANITIZER_FLAGS = ("-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-fno-omit-frame-pointer")

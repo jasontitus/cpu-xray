@@ -47,6 +47,7 @@ from .project_copy import ProjectCopy, baseline_command
 from .source_edit import source_digest, verify_source_snapshot
 
 _THINK_RE = re.compile(r"<think>.*?</think>", flags=re.DOTALL | re.IGNORECASE)
+_UNCLOSED_THINK_RE = re.compile(r"<think>.*\Z", flags=re.DOTALL | re.IGNORECASE)
 _TUNING_BLOCK_RE = re.compile(r"```tuning\s*(.*?)```", flags=re.DOTALL | re.IGNORECASE)
 _CODE_BLOCK_RE = re.compile(r"```(?P<lang>[A-Za-z][A-Za-z0-9_+.-]*)?\s*\n(?P<code>.*?)```", flags=re.DOTALL | re.IGNORECASE)
 _AUTOTUNE_LANGUAGES = {"rust": "rust", "rs": "rust", "c": "c", "cpp": "cpp", "c++": "cpp", "cxx": "cpp"}
@@ -175,7 +176,16 @@ def parse_llm_optimization_response(raw_text: str, *, default_lang: str = "rust"
         default_lang = _autotune_language(default_lang)
     except ValueError as error:
         return ParsedLLMResponse(ok=False, code="", language=default_lang, error=str(error))
-    cleaned = _THINK_RE.sub("", raw_text or "").strip()
+    raw_s = raw_text or ""
+    if "<think>" in raw_s.lower() and "</think>" not in raw_s.lower():
+        cleaned = _UNCLOSED_THINK_RE.sub("", raw_s).strip()
+        if not cleaned:
+            return ParsedLLMResponse(
+                ok=False, code="", language=default_lang,
+                error="Truncated <think> reasoning trace without closing </think>; increase max_tokens or set --reasoning-budget-tokens.",
+            )
+    else:
+        cleaned = _THINK_RE.sub("", raw_s).strip()
     tuning_specs: list[dict[str, Any]] = []
 
     tm = _TUNING_BLOCK_RE.search(cleaned)
@@ -391,6 +401,7 @@ def evaluate_and_sweep_llm_response(
     fixed_work: bool = False,
     expected_source: tuple[Path, bytes] | None = None,
     provenance: str | Path | None = None,
+    check_unaligned: bool = True,
 ) -> AutotuneSweepReport:
     """Rank candidates, verify them in disposable copies, and emit accepted code only."""
     cpus = target_cpus or ["local"]
@@ -654,6 +665,7 @@ def evaluate_and_sweep_llm_response(
                     diff = run_differential_micro_fuzz(
                         base_f, candidate, function_name=target_fn, abi=diff_abi,
                         output_capacity=output_capacity, run_abba_on_pass=True, abba_rounds=abba_rounds,
+                        check_unaligned=check_unaligned,
                     )
                 except subprocess.TimeoutExpired as exc:
                     diff = DiffTestVerdict(ok=False, parity_passed=False, bug_category="TIMEOUT",

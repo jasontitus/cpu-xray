@@ -753,6 +753,7 @@ def cmd_autotune(args: argparse.Namespace) -> int:
         output_capacity=args.output_capacity,
         expected_source=(Path(apply_chunk.file_path).resolve(), original) if apply_chunk else None,
         provenance=args.provenance or None,
+        check_unaligned=not getattr(args, "no_check_unaligned", False),
     )
 
     applied_to: str | None = None
@@ -769,6 +770,26 @@ def cmd_autotune(args: argparse.Namespace) -> int:
 
     out = report.to_dict()
     out["applied_to_file"] = applied_to
+    if getattr(args, "emit_xray_trace", None) and accepted and report.winning_code:
+        from .ir_vault import append_ir_vault_record
+        src_r = Path(args.source).resolve()
+        c_root = src_r.parent if src_r.is_file() and src_r.suffix == ".rs" else src_r
+        ch_v = extract_optimization_chunk(c_root, args.function, cpu=cpus[0])
+        sp_v = float(report.abba_result.cycle_reduction_ratio or report.abba_result.wall_speedup) if report.abba_result else 1.0
+        out["ir_vault"] = append_ir_vault_record(
+            args.emit_xray_trace,
+            domain="cpu",
+            task_id=f"{Path(ch_v.file_path).stem}::{ch_v.target_function}",
+            baseline_code=ch_v.assembled_prompt_chunk,
+            winner_code=report.winning_code,
+            speedup_x=sp_v,
+            parity_passed=True,
+            bit_exact=True,
+            split=getattr(args, "trace_split", "unspecified_quarantine"),
+            hardware_id=resolve_cpu_profile(cpus[0]).cpu_id,
+            source_path=str(ch_v.file_path),
+            function_name=ch_v.target_function,
+        )
     print(json.dumps(out, indent=2))
     return 0 if (accepted if args.apply_winner else report.parity_passed) else 2
 
@@ -868,6 +889,7 @@ def cmd_hunt(args: argparse.Namespace) -> int:
         stdin_path=args.stdin,
         batch=args.batch,
         cases=args.case,
+        canary_cmd=getattr(args, "canary_cmd", None),
     )
     if args.json:
         print(json.dumps(res, indent=2))
@@ -914,6 +936,7 @@ def cmd_iterate(args: argparse.Namespace) -> int:
         verify_cases=False if getattr(args, "no_verify_cases", False) else (True if args.verify_cases else None),
         file_access_check=not args.no_file_access_check,
         allow_file_access=args.allow_file_access,
+        canary_cmd=getattr(args, "canary_cmd", None),
     )
     if args.json:
         print(json.dumps(res, indent=2))
@@ -956,6 +979,32 @@ def cmd_confirm(args: argparse.Namespace) -> int:
     if args.export_pr is not None:
         res["pr_dossier"] = export_pr_dossier(
             args.session, args.export_pr, target_relpath=args.target_relpath)
+    if getattr(args, "emit_xray_trace", None) and res.get("ship_ready"):
+        from .ir_vault import append_ir_vault_record
+        sdir_c = Path(args.session).resolve()
+        sess_c = json.loads((sdir_c / "session.json").read_text(encoding="utf-8"))
+        patch_p = sdir_c / "confirm" / "confirmed.patch"
+        if not patch_p.is_file():
+            patch_p = sdir_c / "best" / "promoted.patch"
+        patch_txt = patch_p.read_text(encoding="utf-8", errors="replace") if patch_p.is_file() else ""
+        base_snip = (sess_c.get("target") or {}).get("snippet") or "baseline"
+        prim_abba = (res.get("primary") or {}).get("abba") or {}
+        sp_c = float(prim_abba.get("cycle_reduction_ratio") or prim_abba.get("wall_speedup") or 1.0)
+        if patch_txt.strip():
+            res["ir_vault"] = append_ir_vault_record(
+                args.emit_xray_trace,
+                domain="cpu",
+                task_id=str(sess_c.get("session_name") or sdir_c.name),
+                baseline_code=base_snip,
+                winner_code=patch_txt,
+                speedup_x=sp_c,
+                parity_passed=True,
+                bit_exact=True,
+                split=getattr(args, "trace_split", "unspecified_quarantine"),
+                hardware_id=resolve_cpu_profile("local").cpu_id,
+                source_path=str((sess_c.get("target") or {}).get("source_file") or sess_c.get("repo") or ""),
+                function_name=str((sess_c.get("target") or {}).get("function") or ""),
+            )
     if args.json:
         print(json.dumps(res, indent=2))
     else:
@@ -973,6 +1022,49 @@ def cmd_report(args: argparse.Namespace) -> int:
         print(Path(res["summary_path"]).read_text(encoding="utf-8"))
         print(f"PR dossier: {res['output_dir']}", file=sys.stderr)
     return 0
+
+
+
+def cmd_optimize(args: argparse.Namespace) -> int:
+    from .llm_optimizer import resolve_api_endpoint, run_lazy_best_of_k_cpu_optimization
+    base_url, api_key = resolve_api_endpoint(args.api_base, args.api_key_env)
+    cpus = [c.strip() for c in args.cpus.split(",") if c.strip()]
+    report = run_lazy_best_of_k_cpu_optimization(
+        args.source,
+        function_name=args.function,
+        model=args.model,
+        api_base=base_url,
+        api_key=api_key,
+        target_cpus=cpus,
+        working_set_kb=args.working_set_kb,
+        family=args.family,
+        baseline_standalone_file=args.baseline_file or None,
+        diff_abi=args.abi,
+        output_capacity=args.output_capacity,
+        project_root=args.project_root or None,
+        test_cmd=args.test_cmd or None,
+        build_cmd=args.build_cmd or None,
+        baseline_bench_cmd=args.base_bench or None,
+        candidate_bench_cmd=args.cand_bench or None,
+        fixed_work=args.fixed_work,
+        abba_rounds=args.rounds,
+        check_unaligned=not args.no_check_unaligned,
+        k=args.k,
+        turns=args.turns,
+        mode=args.mode,
+        concurrency=args.concurrency,
+        max_tokens=args.max_tokens,
+        reasoning_budget_tokens=args.reasoning_budget_tokens,
+        apply_winner=args.apply_winner,
+        emit_xray_trace=args.emit_xray_trace,
+        trace_split=args.trace_split,
+    )
+    if args.out_json:
+        out_p = Path(args.out_json).expanduser()
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    print(json.dumps(report, indent=2, allow_nan=False))
+    return 0 if report.get("ok") else 2
 
 def _add_c_build_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--compile-commands", default=None, help="C/C++ compilation database file or directory; ambiguous entries are rejected")
@@ -1304,6 +1396,9 @@ def build_parser() -> argparse.ArgumentParser:
     pat.add_argument("--output-capacity", type=_nonnegative_int, default=None, help="Output capacity in bytes for --baseline-file verification")
     pat.add_argument("--apply-winner", action="store_true", help="Write winning specialization back to target source file if verified")
     pat.add_argument("--provenance", default="", help="Optional sealed compilation provenance.json; requires target source match and checks for drift")
+    pat.add_argument("--no-check-unaligned", action="store_true", help="Disable default sub-16B unaligned + two-pass output-poison canaries in standalone micro-fuzzer")
+    pat.add_argument("--emit-xray-trace", default=None, help="Append verified winner to split-quarantined IR vault JSONL")
+    pat.add_argument("--trace-split", choices=["train", "eval_quarantine", "unspecified_quarantine"], default="unspecified_quarantine", help="Dataset split tag for `--emit-xray-trace`")
     pat.set_defaults(func=cmd_autotune)
 
     pch = sub.add_parser(
@@ -1386,6 +1481,7 @@ def build_parser() -> argparse.ArgumentParser:
                        help="Regular file fed to the workload on standard input (copied read-only into the session)")
     phunt.add_argument("--batch", type=_positive_int, default=None,
                        help="Runs per timed sample (default: auto, ~300 ms per sample for workloads under 80 ms)")
+    phunt.add_argument("--canary-cmd", default=None, help="Fast adversarial edge-case command ($CPU_XRAY_BASELINE_BIN vs $CPU_XRAY_CANDIDATE_BIN) run before ABBA on every `iterate`")
     phunt.add_argument("--case", action="append", default=None,
                        help="Repeatable extra argument string for the same executable (e.g. `--case '-1 small.txt'`). "
                             "Recorded on the baseline; iterate checks parity on each (not timed); confirm times some")
@@ -1400,6 +1496,7 @@ def build_parser() -> argparse.ArgumentParser:
     piter.add_argument("session", help="Session directory created by `cpu-xray hunt`")
     piter.add_argument("--hypothesis", default="", help="One-line falsifiable optimization hypothesis recorded in history")
     piter.add_argument("--build", default=None, help="Override build command for this iteration")
+    piter.add_argument("--canary-cmd", default=None, help="Fast adversarial edge-case command run before ABBA timing (overrides session `--canary-cmd`)")
     piter.add_argument(
         "--verify", default=None,
         help="Override semantic verification command for this iteration (receives $CPU_XRAY_CANDIDATE_STDOUT, "
@@ -1464,6 +1561,8 @@ def build_parser() -> argparse.ArgumentParser:
     pconf.add_argument("--use-current-binary", action="store_true", help="Vet the current repo binary instead of best/ promoted binary")
     pconf.add_argument("--tolerance", default=None, help="Opt-in numeric stdout tolerance JSON or file: {\"stdout\": {\"atol\": 0, \"rtol\": 1e-5, \"max_ulp\": 1}}")
     pconf.add_argument("--allow-build-change", action="store_true", help="Allow a candidate whose build command differs from the session baseline (records the confound)")
+    pconf.add_argument("--emit-xray-trace", default=None, help="Append SHIP_READY confirmed patch to split-quarantined IR vault JSONL")
+    pconf.add_argument("--trace-split", choices=["train", "eval_quarantine", "unspecified_quarantine"], default="unspecified_quarantine", help="Dataset split tag for `--emit-xray-trace`")
     pconf.add_argument("--export-pr", default=None, help="Export a read-only PR patch + Markdown dossier to this new directory")
     pconf.add_argument("--target-relpath", default=None, help="Target file path recorded in the dossier (must be relative)")
     pconf.add_argument("--evidence", choices=["hardware", "cpu-time"], default="hardware", help="Acceptance evidence: hardware counters (default) or, on hosts without a PMU, task-clock CPU time with A/A controls and a wall-time co-gate (reported as *_CPU_TIME, never ACCEPTED/SHIP_READY)")
@@ -1480,6 +1579,39 @@ def build_parser() -> argparse.ArgumentParser:
                           help="Skip --verify on recorded/held-out cases (withholds SHIP_READY when --verify or --allow-different-output is active)")
     pconf.add_argument("--json", action="store_true", help="Print full confirm_report.json instead of markdown brief")
     pconf.set_defaults(func=cmd_confirm)
+
+
+    popt = sub.add_parser("optimize", help="Backend-agnostic Two-Stage Lazy Best-of-k + Counterexample/PMU Repair optimizer over any OpenAI-compatible endpoint")
+    popt.add_argument("source", help="Source file or crate directory")
+    popt.add_argument("--function", required=True, help="Target function name or `file.rs:line`")
+    popt.add_argument("--model", required=True, help="Served model ID on the OpenAI-compatible endpoint")
+    popt.add_argument("--api-base", default="", help="OpenAI-compatible base URL (e.g. http://127.0.0.1:11434/v1)")
+    popt.add_argument("--api-key-env", default="", help="Environment variable holding API key")
+    popt.add_argument("--k", type=_positive_int, default=4, help="Rollout budget per turn along temperature ladder 0 -> 0.35 -> 0.55 -> 0.80 (default: 4)")
+    popt.add_argument("--turns", type=_positive_int, default=2, help="Maximum optimization/repair turns (default: 2)")
+    popt.add_argument("--mode", choices=["best-of-k", "lazy-pass"], default="best-of-k", help="`best-of-k` explores all distinct rollouts for peak cycle speedup; `lazy-pass` stops on first accepted win")
+    popt.add_argument("--cpus", type=_cpu_list, default="local", help="Target CPU profiles (default: local)")
+    popt.add_argument("--family", default="", help="Algorithmic family hint")
+    popt.add_argument("--working-set-kb", type=_positive_float, default=None, help="Override hot working-set size in KiB")
+    popt.add_argument("--baseline-file", default="", help="Standalone baseline `.rs`/`.c` file for canary + prime/unaligned fuzzing")
+    popt.add_argument("--abi", choices=["byte_transform", "byte_reduce"], default="byte_transform")
+    popt.add_argument("--output-capacity", type=_nonnegative_int, default=None, help="Output capacity in bytes for parity checks")
+    popt.add_argument("--no-check-unaligned", action="store_true", help="Disable default sub-16B unaligned + output-poison canaries")
+    popt.add_argument("--project-root", default="")
+    popt.add_argument("--test-cmd", default="")
+    popt.add_argument("--build-cmd", default="")
+    popt.add_argument("--base-bench", default="", help="Direct baseline binary performing equal fixed work")
+    popt.add_argument("--cand-bench", default="", help="Direct candidate binary performing equal fixed work")
+    popt.add_argument("--fixed-work", action="store_true", help="Confirm both benchmarks perform equal fixed work")
+    popt.add_argument("--rounds", type=_positive_int, default=6, help="Controlled ABBA rounds (default: 6, minimum 5)")
+    popt.add_argument("--concurrency", type=_positive_int, default=4, help="Parallel LLM sampling concurrency in best-of-k mode")
+    popt.add_argument("--max-tokens", type=_positive_int, default=8192, help="Max completion tokens per rollout")
+    popt.add_argument("--reasoning-budget-tokens", type=_positive_int, default=None, help="Optional soft `<think>` reasoning token budget (e.g. 2048 on Sushi)")
+    popt.add_argument("--apply-winner", action="store_true", help="Splice verified winner into target source file")
+    popt.add_argument("--emit-xray-trace", default=None, help="Append verified winner to split-quarantined IR vault JSONL")
+    popt.add_argument("--trace-split", choices=["train", "eval_quarantine", "unspecified_quarantine"], default="unspecified_quarantine", help="Dataset split tag for `--emit-xray-trace`")
+    popt.add_argument("--out-json", default="", help="Optional path to save full optimization receipt JSON")
+    popt.set_defaults(func=cmd_optimize)
 
     prep = sub.add_parser(
         "report",

@@ -2266,6 +2266,7 @@ def hunt_command(
     stdin_path: str | Path | None = None,
     batch: int | None = None,
     cases: list[str] | None = None,
+    canary_cmd: str | None = None,
 ) -> dict[str, Any]:
     """Initialize a closed-loop optimization session from a single workload command.
 
@@ -2592,6 +2593,7 @@ def hunt_command(
             "build_cmd_sha256": _sha256_text(detected_build) if detected_build else None,
             "build_cmd_source": build_source,
             "verify_cmd": verify_cmd,
+            "canary_cmd": canary_cmd.strip() if canary_cmd and canary_cmd.strip() else None,
             "is_git_repo": is_git,
             "git_clean_at_start": git_clean,
             "git_head_at_start": git_head,
@@ -2735,7 +2737,21 @@ def _safe_revert_repo(
     # version staged in the index as well as the working-tree contents.
     status = _exec_runner([git, "status", "--porcelain=v1", "-z", "--untracked-files=no"], 15,
                           cwd=git_root, text=False)
-    if status.returncode or any(len(row) > 2 and b" " not in row[:2] for row in status.stdout.split(b"\0")):
+    rows_z = status.stdout.split(b"\0")
+    has_mixed_index_worktree = False
+    ri = 0
+    while ri < len(rows_z):
+        row = rows_z[ri]
+        ri += 1
+        if not row:
+            continue
+        xy = row[:2]
+        if len(xy) == 2 and b" " not in xy and b"?" not in xy and b"!" not in xy:
+            has_mixed_index_worktree = True
+            break
+        if xy[:1] in (b"R", b"C") or xy[1:2] in (b"R", b"C"):
+            ri += 1  # skip second NUL-delimited orig_path for rename/copy in porcelain=v1 -z
+    if status.returncode or has_mixed_index_worktree:
         return False, "revert skipped: cannot safely preserve mixed staged and unstaged changes"
     current_state = _capture_git_tracked_state(git_root)
     if current_state is None or current_state != expected_git_state:
@@ -2885,6 +2901,7 @@ def iterate_session(
     verify_cases: bool | None = None,
     file_access_check: bool = True,
     allow_file_access: list[str] | None = None,
+    canary_cmd: str | None = None,
 ) -> dict[str, Any]:
     """Build, verify parity, run hardware ABBA, record durable history, and emit Turn-2 brief.
 
@@ -2937,6 +2954,7 @@ def iterate_session(
                 verify_cases=verify_cases,
                 file_access_check=file_access_check,
                 allow_file_access=allow_file_access,
+                canary_cmd=canary_cmd,
             )
         finally:
             fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
@@ -2966,6 +2984,7 @@ def _iterate_session_locked(
     verify_cases: bool | None = None,
     file_access_check: bool = True,
     allow_file_access: list[str] | None = None,
+    canary_cmd: str | None = None,
 ) -> dict[str, Any]:
     session_path = sdir / "session.json"
     history_path = sdir / "history.json"
@@ -3459,6 +3478,36 @@ def _iterate_session_locked(
                 cand_sha=cand_sha)
     else:
         file_access_result = {"available": False, "findings": [], "reason": "disabled (--no-file-access-check)"}
+
+    effective_canary = canary_cmd if canary_cmd is not None else session.get("canary_cmd")
+    if effective_canary and effective_canary.strip():
+        canary_env = dict(os.environ)
+        canary_env["CPU_XRAY_BASELINE_BIN"] = str(frozen_exe)
+        canary_env["CPU_XRAY_INCUMBENT_BIN"] = str(incumbent_exe)
+        canary_env["CPU_XRAY_CANDIDATE_BIN"] = str(exe_path)
+        try:
+            c_proc = subprocess.run(
+                ["/bin/sh", "-c", effective_canary],
+                cwd=str(work_cwd),
+                env=canary_env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds,
+            )
+        except subprocess.TimeoutExpired:
+            return finish(
+                ok=False, verdict="CANARY_FAILED", build_ok=True, build_ms=build_ms, parity_ok=False,
+                error=f"Pre-ABBA adversarial canary timed out after {timeout_seconds:g}s",
+                cand_sha=cand_sha,
+            )
+        if c_proc.returncode != 0:
+            c_tail = ((c_proc.stderr or "") + "\n" + (c_proc.stdout or "")).strip()[-800:]
+            return finish(
+                ok=False, verdict="CANARY_FAILED", build_ok=True, build_ms=build_ms, parity_ok=False,
+                error=f"Pre-ABBA adversarial canary exited {c_proc.returncode}: {c_tail}",
+                cand_sha=cand_sha,
+            )
 
     # 3. Palindromic hardware-counter ABBA directly on incumbent/baseline vs rebuilt candidate.
     expected_iter_files = (

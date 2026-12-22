@@ -2,8 +2,8 @@
 
 The report runs one trivial command under the native runner to learn whether
 hardware counters and task-clock CPU time are actually exposed (a CPU model or a
-`perf` binary does not prove that), then checks for the external tools each
-backend needs. It changes nothing on the host.
+`perf` binary does not prove that), then checks for the external tools and ISA
+features each backend needs. It changes nothing on the host.
 """
 from __future__ import annotations
 
@@ -32,6 +32,44 @@ def _read_int(path: str) -> int | None:
         return int(Path(path).read_text().strip())
     except (OSError, ValueError):
         return None
+
+
+def _sysctl_bool(key: str) -> bool:
+    try:
+        out = subprocess.check_output(["sysctl", "-n", key], text=True, stderr=subprocess.DEVNULL, timeout=2).strip()
+        return out == "1"
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def detect_apple_silicon_features() -> dict[str, Any]:
+    """Query Apple Silicon ARMv8/v9 SIMD & matrix feature flags (`NEON`, `BF16`, `I8MM`, `SME`, `SME2`)."""
+    if platform.system() != "Darwin" or platform.machine().lower() not in ("arm64", "aarch64"):
+        return {"available": False}
+    flags = {
+        "neon": _sysctl_bool("hw.optional.AdvSIMD") or _sysctl_bool("hw.optional.neon"),
+        "dotprod": _sysctl_bool("hw.optional.arm.FEAT_DotProd"),
+        "fp16": _sysctl_bool("hw.optional.arm.FEAT_FP16") or _sysctl_bool("hw.optional.neon_fp16"),
+        "bf16": _sysctl_bool("hw.optional.arm.FEAT_BF16"),
+        "i8mm": _sysctl_bool("hw.optional.arm.FEAT_I8MM"),
+        "sme": _sysctl_bool("hw.optional.arm.FEAT_SME"),
+        "sme2": _sysctl_bool("hw.optional.arm.FEAT_SME2"),
+    }
+    xctrace_path: str | None = None
+    if _which("xcrun"):
+        try:
+            xp = subprocess.run(["xcrun", "--find", "xctrace"], capture_output=True, text=True, timeout=3)
+            if xp.returncode == 0 and xp.stdout.strip():
+                xctrace_path = xp.stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return {
+        "available": True,
+        "features": flags,
+        "active_simd_extensions": [k.upper() for k, v in flags.items() if v],
+        "has_sme2": flags["sme2"],
+        "xctrace": xctrace_path,
+    }
 
 
 def _probe_runner() -> dict[str, Any]:
@@ -66,8 +104,12 @@ def _valgrind_tools(valgrind: str | None) -> dict[str, bool]:
 
 def diagnose() -> dict[str, Any]:
     from .ir_asm_analyzer import _find_llvm_tool
+    from .profiler import inspect_apple_unified_contention
 
     system = platform.system()
+    machine = platform.machine()
+    is_darwin_arm64 = system == "Darwin" and machine.lower() in ("arm64", "aarch64")
+
     tools: dict[str, Any] = {
         "c_compiler": _first("clang", "cc", "gcc"),
         "clang": _find_llvm_tool("clang"),
@@ -78,6 +120,8 @@ def diagnose() -> dict[str, Any]:
         "valgrind": _which("valgrind"),
     }
     perf_info: dict[str, Any] = {}
+    apple_info: dict[str, Any] = {"available": False}
+    unified_contention: dict[str, Any] = {"applicable": False, "contended": False}
     if system == "Linux":
         from .linux_perf import find_perf
 
@@ -85,6 +129,11 @@ def diagnose() -> dict[str, Any]:
     elif system == "Darwin":
         tools["sample"] = "/usr/bin/sample" if Path("/usr/bin/sample").exists() else None
         tools["xcrun"] = _which("xcrun")
+        tools["footprint"] = "/usr/bin/footprint" if Path("/usr/bin/footprint").exists() else _which("footprint")
+        apple_info = detect_apple_silicon_features()
+        if apple_info.get("xctrace"):
+            tools["xctrace"] = apple_info["xctrace"]
+        unified_contention = inspect_apple_unified_contention()
     tools.update(perf_info)
     vg = _valgrind_tools(tools["valgrind"])
     runner = _probe_runner() if tools["c_compiler"] else {"ok": False, "error": "no C compiler for the native runner"}
@@ -94,7 +143,12 @@ def diagnose() -> dict[str, Any]:
     if system == "Linux":
         sampler = "perf" if perf_info.get("perf") else None
     elif system == "Darwin":
-        sampler = "sample" if tools.get("sample") else None
+        if apple_info.get("xctrace") and tools.get("sample"):
+            sampler = "sample + xctrace (Time Profiler / DWARF instructions)"
+        elif tools.get("sample"):
+            sampler = "sample"
+        else:
+            sampler = None
     else:
         sampler = None
 
@@ -102,17 +156,29 @@ def diagnose() -> dict[str, Any]:
         "hotspot_discovery": (
             f"time sampling with {sampler}" if sampler
             else "instruction counts (Cachegrind fallback)" if vg["cachegrind"]
-            else "unavailable: install perf (Linux) or Valgrind"
+            else "unavailable: install perf (Linux) or Xcode Command Line Tools (macOS)"
         ),
         "acceptance_evidence": (
             "hardware: cycles, instructions and core residency" if hardware
             else "cpu-time: task-clock CPU time judged against A/A controls (weaker than hardware)" if cpu_time
             else "wall time only: iterate/confirm cannot accept candidates"
         ),
-        "instruction_count_diagnostics": "Cachegrind" if vg["cachegrind"] else "unavailable (install valgrind)",
-        "allocation_profiling": "DHAT" if vg["dhat"] else "unavailable (install valgrind)",
+        "instruction_count_diagnostics": (
+            "Cachegrind" if vg["cachegrind"]
+            else "native PMU instructions (proc_pid_rusage) + llvm-mca" if (is_darwin_arm64 and hardware)
+            else "unavailable (install valgrind)"
+        ),
+        "allocation_profiling": (
+            "DHAT" if vg["dhat"]
+            else "native peak physical footprint + page faults (rusage/footprint)" if is_darwin_arm64
+            else "unavailable (install valgrind)"
+        ),
         "loop_simulation": "llvm-mca" if tools["llvm_mca"] else "unavailable (install llvm)",
     }
+    if apple_info.get("available"):
+        exts = ", ".join(apple_info.get("active_simd_extensions") or []) or "NEON"
+        capabilities["apple_silicon_isa"] = f"{exts} (has_sme2={apple_info['has_sme2']})"
+
     advice: list[str] = []
     if system == "Linux" and not perf_info.get("perf"):
         advice.append("Install perf (linux-tools-$(uname -r) or linux-perf) for time-sampled hotspots, "
@@ -124,20 +190,29 @@ def diagnose() -> dict[str, Any]:
     if runner.get("ok") and not runner.get("hardware_counters"):
         advice.append("No hardware PMU is exposed (common in VMs). Acceptance falls back to CPU time with A/A "
                       "controls; use bare metal for hardware-grade evidence.")
-    if not vg["cachegrind"]:
+    if not vg["cachegrind"] and not is_darwin_arm64:
         advice.append("Install valgrind for deterministic instruction counts (simulate) and DHAT allocation "
                       "profiles (memory).")
+    if is_darwin_arm64 and not apple_info.get("xctrace"):
+        advice.append("Install Xcode (`xcrun xctrace`) if you need sampled release-instruction PC profiles (`discover --instructions`).")
+    if unified_contention.get("contended"):
+        advice.append(f"Unified-memory GPU contention active ({unified_contention.get('reason')}): wait for GPU idle before timing CPU benchmarks.")
     if not tools["llvm_mca"]:
-        advice.append("Install LLVM (llvm-mca, llvm-symbolizer, llvm-objdump) for loop simulation and "
+        advice.append("Install LLVM (`brew install llvm` on macOS: llvm-mca, llvm-symbolizer, llvm-objdump) for loop simulation and "
                       "exact-instruction attribution.")
-    return {
-        "platform": {"system": system, "machine": platform.machine(), "cpus": os.cpu_count()},
+    report: dict[str, Any] = {
+        "platform": {"system": system, "machine": machine, "cpus": os.cpu_count()},
         "tools": tools,
         "valgrind_tools": vg,
         "runner_probe": runner,
         "capabilities": capabilities,
         "advice": advice,
     }
+    if apple_info.get("available"):
+        report["apple_silicon"] = apple_info
+    if unified_contention.get("applicable"):
+        report["unified_memory_gpu_contention"] = unified_contention
+    return report
 
 
 def render(report: dict[str, Any]) -> str:
@@ -151,6 +226,10 @@ def render(report: dict[str, Any]) -> str:
     probe = report["runner_probe"]
     lines.append(f"  runner probe: ok={probe.get('ok')} hardware_counters={probe.get('hardware_counters')} "
                  f"task_clock={probe.get('task_clock')} source={probe.get('counter_source')}")
+    um = report.get("unified_memory_gpu_contention")
+    if isinstance(um, dict) and um.get("applicable"):
+        st = f"CONTENDED ({um.get('reason')})" if um.get("contended") else "quiet"
+        lines.append(f"  unified memory / GPU lock: {st}")
     if report["advice"]:
         lines.extend(["", "Advice:"])
         lines.extend(f"  - {item}" for item in report["advice"])

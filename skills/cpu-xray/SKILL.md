@@ -8,6 +8,15 @@ description: >-
   L1/L2 cache misses or branch mispredictions, or benchmark candidate CPU optimizations.
 ---
 
+## Gate 0: Mandatory Pre-Optimization Triage (Never Waste Rounds on Ineffective Optimizations)
+
+Before writing or benchmarking ANY CPU/SIMD/cache/runtime optimization, enforce all 5 checks up front:
+1. **Live Call-Path Verification**: Confirm via `hunt` or `discover` that the target function actually executes on the live command (never optimize a dead fallback).
+2. **Amdahl's Law Floor (`>= 2%` E2E Share)**: Measure exclusive/inclusive hotspot share first and run `syscalls` if CPU/wall ratio `< 0.7` so I/O or page-fault clamps do not mask compute gains.
+3. **Full Shape & Working-Set Matrix + Unified-Memory Quiet Host**: Test prime/odd SIMD-boundary tails (`--canary-cmd` / `diff-test --check-unaligned`) and both cache-resident and DRAM-streaming sizes on a quiet host (on Apple Silicon, wait if a Metal GPU workload holds `gpu-lock` or saturates unified LPDDR5 bandwidth).
+4. **Determinism & Exactness**: Enforce byte-exact parity (or explicit `--verify` / `--tolerance`) across every timed sample.
+5. **Upstream Open-PR Check**: Run `gh pr list --state open` on upstream before starting repo optimization rounds.
+
 # CPU X-Ray Optimization Runbook
 
 Use [`cpu-xray`](cpu-xray) as the profiler, compiler-forensics engine and acceptance gate. Never guess hotspots or claim a speedup from uncalibrated single-shot wall times: a speedup is real only when `iterate`/`confirm` accepts it.
@@ -48,3 +57,13 @@ Use this when the user names a command to speed up (`zstd -19 x.txt -o x.txt.zst
 
 - **Library APIs without a CLI, screening matrices, instruction-level forensics:** [references/MANUAL_WORKFLOW.md](references/MANUAL_WORKFLOW.md) (host calibration, `discover`, `extract-chunk`, `analyze`, `c-harness`, `diff-test`, `abba`).
 - **Choosing an optimization for a bottleneck regime:** [references/REGIME_PLAYBOOK.md](references/REGIME_PLAYBOOK.md).
+
+## Autonomous Best-of-`k` LLM Optimization & Split-Quarantined IR Vault
+
+- Run two-stage lazy best-of-`k` (`T = 0.0 -> 0.35 -> 0.55 -> 0.80`) + Turn-2 counterexample/PMU repair against any OpenAI-compatible server (`Sushi`, `mlx-serve`, `vLLM`), with automatic sub-16B unaligned + prime/SIMD-tail canaries and optional split-quarantined IR vault logging (`--emit-xray-trace`):
+  ```bash
+  ./scripts/cpu-xray optimize path/to/file.rs --function hot_fn --baseline-file path/to/base.rs \
+    --model my-local-model --api-base http://127.0.0.1:11434/v1 --k 4 --turns 2 --rounds 6 \
+    --emit-xray-trace ~/.xray/ir_vault.jsonl --trace-split train
+  ```
+- In CLI `hunt` / `iterate` workflows, pass `--canary-cmd '<edge-case script>'` to run adversarial odd/SIMD-tail checks *before* ABBA timing on every iteration rather than waiting until `confirm`.
