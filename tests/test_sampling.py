@@ -30,6 +30,44 @@ class TestSampling(unittest.TestCase):
             self.assertEqual(compute.amdahl_speedup_if_2_0x, 1.053)
         self.assertNotIn("memcpy", [h.symbol for h in hidden.hotspots])
 
+    def test_library_attribution_conserves_nested_samples_and_call_site(self):
+        tree = SAMPLE.replace("caller (in bench) + 0", "caller (in bench) + 4 bench.c:17").replace(
+            "        10 compute", "          70 copy (in libsystem_platform.dylib) + 0\n        10 compute")
+        report = parse_macos_sample_output(tree, attribute_library=True)
+        caller, compute = report.hotspots
+        self.assertEqual(caller.symbol, "caller")
+        self.assertEqual(caller.source_location, "bench.c:17")
+        self.assertEqual(caller.exclusive_pct, 90)
+        self.assertEqual(caller.inclusive_pct, 100)
+        self.assertEqual(caller.amdahl_speedup_if_2_0x, 1.818)
+        self.assertEqual(compute.top_caller, "caller")
+        self.assertEqual(sum(h.exclusive_weight for h in report.hotspots), report.total_weight)
+        self.assertEqual(caller.inlined_library_helpers, [
+            {"function": "copy", "exclusive_pct": 70}, {"function": "memcpy", "exclusive_pct": 20}])
+        shown = parse_macos_sample_output(tree, attribute_library=True, include_system=True)
+        self.assertEqual(sum(h.exclusive_weight for h in shown.hotspots), report.total_weight)
+        self.assertEqual(shown.hotspots[0].symbol, "copy")
+        blocked = parse_macos_sample_output(tree.replace("copy", "wait"), attribute_library=True)
+        self.assertIsNone(blocked.hotspots[0].amdahl_max_ceiling)
+
+    def test_macos_stdin_reopened_for_profile_and_sample(self):
+        with TemporaryDirectory() as d:
+            path = Path(d) / "input"
+            path.write_bytes(b"frozen input")
+            def launch(*args, **kwargs):
+                self.assertEqual(kwargs["stdin"].read(), b"frozen input")
+                return Mock(pid=123, poll=Mock(return_value=None))
+            with patch("cpu_xray.hotspot.platform.system", return_value="Darwin"), \
+                 patch("cpu_xray.hotspot.exec_with_counters", return_value=SimpleNamespace(
+                     exit_code=0, wall_ms=3000)) as probe, \
+                 patch("cpu_xray.hotspot.shutil.which", return_value=str(path)), \
+                 patch("cpu_xray.hotspot.subprocess.Popen", side_effect=launch), \
+                 patch("cpu_xray.hotspot.subprocess.run", return_value=SimpleNamespace(
+                     returncode=0, stdout=SAMPLE)):
+                report = discover_hotspots_live(["bench"], stdin_path=path, attribute_library=True)
+            self.assertEqual(probe.call_args.kwargs["stdin_path"], path)
+            self.assertEqual(report.hotspots[0].symbol, "caller")
+
     def test_wrapper_leverage_uses_own_work_not_callee_work(self):
         sample = SAMPLE.replace("90 memcpy", "85 memcpy")
         with patch("cpu_xray.hotspot.demangle_symbols", side_effect=lambda names: {n: n for n in names}):

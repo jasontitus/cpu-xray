@@ -17,6 +17,7 @@ Solves the key CPU-vs-GPU outer-layer problem for LLM optimization:
 from __future__ import annotations
 
 import collections
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field
 import math
 import os
@@ -250,6 +251,7 @@ def parse_macos_sample_output(
     include_system: bool = False,
     top_k: int = 12,
     binary_path: str | Path | None = None,
+    attribute_library: bool = False,
 ) -> HotspotReport:
     """Parse stack shares; suppress Amdahl when blocked/multiple threads confound CPU work."""
     load_addr_m = re.search(r"^Load Address:\s+(0x[0-9a-fA-F]+)", sample_txt, flags=re.MULTILINE)
@@ -358,27 +360,32 @@ def parse_macos_sample_output(
     sym_off: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
     caller_pair: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
 
-    # Track inclusive without double counting recursive frames in the same ancestor chain
-    for idx, node in enumerate(nodes):
-        bname = node["bin"]
-        if not include_system and bname in _SYSTEM_BINS:
-            continue
-        sym = node["sym"]
-        sym_bin[sym] = bname
-
-        # Check ancestor chain for recursion
-        anc = node["parent_idx"]
-        recursive_dup = False
-        while anc >= 0:
-            if nodes[anc]["sym"] == sym:
-                recursive_dup = True
-                break
-            anc = nodes[anc]["parent_idx"]
-        if not recursive_dup:
-            incl[sym] += node["count"]
-
+    helpers: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
+    for node in nodes:
         self_w = max(0.0, node["count"] - node["children_sum"])
-        # If all children were filtered system libs (e.g. memmove inside user fn), also credit user caller if requested
+        if not include_system and node["bin"] in _SYSTEM_BINS:
+            if not attribute_library or not self_w:
+                continue
+            # Move only this frame's own samples. The caller's inclusive count
+            # already includes the entire subtree, including nested libc calls.
+            parent = node["parent_idx"]
+            while parent >= 0 and nodes[parent]["bin"] in _SYSTEM_BINS:
+                parent = nodes[parent]["parent_idx"]
+            if parent < 0:
+                continue
+            caller = nodes[parent]
+            helpers[caller["sym"]][node["sym"]] += self_w
+            node = caller
+        else:
+            # Count recursive frames once per stack.
+            anc = node["parent_idx"]
+            while anc >= 0 and nodes[anc]["sym"] != node["sym"]:
+                anc = nodes[anc]["parent_idx"]
+            if anc < 0:
+                incl[node["sym"]] += node["count"]
+        sym = node["sym"]
+        sym_bin[sym] = node["bin"]
+
         if self_w > 0:
             excl[sym] += self_w
             if node["loc"] and not node["loc"].endswith(":0"):
@@ -430,6 +437,10 @@ def parse_macos_sample_output(
                 top_caller=demangled_map.get(top_caller_raw, top_caller_raw),
                 source_location=top_loc,
                 hot_offsets=offs,
+                inlined_library_helpers=[
+                    {"function": helper, "exclusive_pct": round(weight / denom * 100.0, 2)}
+                    for helper, weight in helpers[sym].most_common(8)
+                ],
                 amdahl_speedup_if_1_5x=s15,
                 amdahl_speedup_if_2_0x=s20,
                 amdahl_max_ceiling=smax,
@@ -616,8 +627,7 @@ def discover_hotspots_live(
     """Measure whole-process counters separately, then sample one PID after an explicit startup delay.
 
     On Linux the sampler is `perf record` (see `linux_perf.discover_hotspots_perf`).
-    `stdin_path` is supported on Linux only; elsewhere it is rejected rather than
-    profiling a workload that reads an empty input.
+    Each run opens its own copy of the input stream at offset zero.
     """
     if platform.system() == "Linux":
         from .linux_perf import discover_hotspots_perf
@@ -627,8 +637,6 @@ def discover_hotspots_live(
                                       call_graph=call_graph, trace_output=trace_output,
                                       env=env, clean_outputs=clean_outputs, timeout_s=timeout_s,
                                       stdin_path=stdin_path, attribute_library=attribute_library)
-    if stdin_path is not None:
-        raise ValueError("live sampling with --stdin is supported on Linux only")
     sample_seconds = max(1, int(sample_seconds))
     if not math.isfinite(warmup_seconds) or warmup_seconds < 0:
         raise ValueError("warmup_seconds must be finite and nonnegative")
@@ -642,7 +650,7 @@ def discover_hotspots_live(
         argv, label="profile_probe", cwd=cwd,
         timeout_s=probe_timeout,
         env=env,
-        clean_outputs=clean_outputs,
+        clean_outputs=clean_outputs, stdin_path=stdin_path,
     )
     if hw_sample.exit_code != 0:
         return HotspotReport(
@@ -666,11 +674,12 @@ def discover_hotspots_live(
     if clean_outputs:
         for out_p in clean_outputs:
             safe_unlink_regular(out_p)
-    with stdout_sink() as sink:
+    stdin = open(stdin_path, "rb") if stdin_path is not None else nullcontext(subprocess.DEVNULL)
+    with stdin as source, stdout_sink() as sink:
         proc = subprocess.Popen(
             argv,
             cwd=str(cwd) if cwd is not None else None,
-            stdin=subprocess.DEVNULL,
+            stdin=source,
             stdout=sink,
             stderr=subprocess.DEVNULL,
             env=env,
@@ -708,6 +717,7 @@ def discover_hotspots_live(
         include_system=include_system,
         top_k=top_k,
         binary_path=cand_bin if cand_bin.is_file() else None,
+        attribute_library=attribute_library,
     )
     rep.exec_counters = hw_sample
     if sp.returncode != 0:

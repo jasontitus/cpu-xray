@@ -1432,13 +1432,13 @@ def _render_turn1_brief(session: dict[str, Any]) -> str:
     lines.extend(["", "## Top Hotspots (Instruction Share; not time)" if by_instructions
                   else "## Top Hotspots (Amdahl Leverage)"])
     if session["hotspots"]:
-        lines.append("| Rank | Function | Binary | Exclusive % | 2x Speedup | Source |")
-        lines.append("|---:|---|---|---:|---:|---|")
+        lines.append("| Rank | Function | Binary | Exclusive % | 2x Speedup | Source | Top caller |")
+        lines.append("|---:|---|---|---:|---:|---|---|")
         for idx, h in enumerate(session["hotspots"][:8], start=1):
             loc = h.get("source_location") or "?"
             lines.append(
                 f"| {idx} | `{h['function']}` | `{h.get('binary') or '?'}` | {h['exclusive_pct']:.1f}% | "
-                f"{_fmt_factor(h.get('amdahl_speedup_if_2_0x'))} | `{loc}` |"
+                f"{_fmt_factor(h.get('amdahl_speedup_if_2_0x'))} | `{loc}` | `{h.get('top_caller') or '?'}` |"
             )
     else:
         lines.append("_No non-system hotspots sampled. Use a longer input or rebuild with `-O3 -g`._")
@@ -1843,6 +1843,14 @@ def _render_turn2_brief(session: dict[str, Any], row: dict[str, Any], history: l
         for phase, aa in zip(("before", "after"), a.get("controls", [])):
             lines.append(f"- A/A {phase} ({aa['verdict']}) wall {aa['wall_speedup']:.4f}x, "
                          f"cycles {aa['cycle_reduction_ratio']:.4f}x.")
+        uncertainty = a.get("uncertainty") or {}
+        intervals = []
+        for metric in ("wall", "cycles"):
+            bounds = uncertainty.get(metric)
+            if bounds:
+                intervals.append(f"{metric} [{bounds['lower']:.4f}x, {bounds['upper']:.4f}x]")
+        if intervals:
+            lines.append("- **Paired 95% bootstrap intervals (advisory)** " + ", ".join(intervals))
         gate_line = describe_cpu_time_gate(row.get("cpu_time_gate"))
         if gate_line:
             lines.append(f"- **CPU-time gate vs `{row['compared_against']}`:** {gate_line}")
@@ -2490,22 +2498,16 @@ def hunt_command(
             scratch=base_dir, verify_cmd=verify_cmd)
 
         # 3. Profile live hotspots on the frozen baseline.
-        if frozen_stdin is not None and platform.system() != "Linux":
-            sample_hotspots = []
-            profile_mode = "unavailable"
-            warnings.append("STDIN_SAMPLING_UNSUPPORTED: live sampling with --stdin is Linux-only; "
-                            "no hotspots were sampled.")
-        else:
-            hotspot_report = discover_hotspots_live(
-                baseline_argv, cwd=work_cwd, sample_seconds=sample_seconds,
-                warmup_seconds=warmup_seconds, top_k=12,
-                clean_outputs=clean_outputs, timeout_s=timeout_seconds, stdin_path=frozen_stdin,
-                # Charge libc/kernel time (`memcmp`, `read`) to the project function that called it.
-                attribute_library=True,
-            )
-            sample_hotspots = list(hotspot_report.hotspots)
-            warnings.extend(hotspot_report.warnings)
-            profile_mode = hotspot_report.mode
+        hotspot_report = discover_hotspots_live(
+            baseline_argv, cwd=work_cwd, sample_seconds=sample_seconds,
+            warmup_seconds=warmup_seconds, top_k=12,
+            clean_outputs=clean_outputs, timeout_s=timeout_seconds, stdin_path=frozen_stdin,
+            # Charge libc/kernel time (`memcmp`, `read`) to the project function that called it.
+            attribute_library=True,
+        )
+        sample_hotspots = list(hotspot_report.hotspots)
+        warnings.extend(hotspot_report.warnings)
+        profile_mode = hotspot_report.mode
         hotspots = list(sample_hotspots)
         saved_profile: str | None = None
         site_locs: dict[str, tuple[str, int]] = {}
@@ -2629,6 +2631,7 @@ def hunt_command(
                 "binary": h.binary,
                 "exclusive_pct": h.exclusive_pct,
                 "inclusive_pct": h.inclusive_pct,
+                "top_caller": h.top_caller,
                 "amdahl_speedup_if_2_0x": h.amdahl_speedup_if_2_0x,
                 "amdahl_max_ceiling": h.amdahl_max_ceiling,
                 "source_location": loc,
