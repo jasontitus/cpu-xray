@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from typing import Any
 import unittest
 
 from cpu_xray.c_harness import run_c_api_harness
@@ -247,6 +248,82 @@ entry:
 """
         found = analyze_ir_function(ir, "f", c_param_aligns={0: 1})["unaligned_vec_accesses"]
         self.assertEqual([u["required_align"] for u in found], [16, 4])
+
+    def test_report_line_shows_every_parameter(self) -> None:
+        ir = """
+define void @f(ptr noundef %q, ptr noundef %p) {
+entry:
+  %a = load i64, ptr %q, align 8
+  %b = load <2 x i32>, ptr %p, align 4
+  %c = load <4 x i32>, ptr %p, align 16
+  %d = load <2 x i64>, ptr %p, align 16
+  %e = load <8 x i16>, ptr %p, align 16
+  %g = load <4 x float>, ptr %p, align 16
+  ret void
+}
+"""
+        found = analyze_ir_function(ir, "f", c_param_aligns={0: 1, 1: 1})["unaligned_vec_accesses"]
+        self.assertEqual([u["required_align"] for u in found], [16, 16, 16, 16, 8, 4])
+        cpu = resolve_cpu_profile("intel_tigerlake")
+        profile = StaticCodeProfile(function_name="f", matched_symbol="f", compile_backend="clang", isa=cpu.isa,
+                                    unaligned_vec_accesses=found)
+        line = next(x for x in _render_static_evidence(profile) if "Overaligned Vector Accesses" in x)
+        self.assertLess(line.index("p:load(<4 x i32>, align=16 > 1B)"), line.index("q:load(i64, align=8 > 1B)"))
+        self.assertIn("(+2 more)", line)
+        self.assertNotIn("align=4", line)
+
+    def _aligns(self, signature: str, body: str, **hints: Any) -> list[int]:
+        ir = f"define void @f({signature}) {{\nentry:\n{body}\n}}\n"
+        info = analyze_ir_function(ir, "f", c_param_aligns={0: 1, 1: 1, **hints.get("hints", {})})
+        self.assertTrue(info["found"])
+        return [u["required_align"] for u in info["unaligned_vec_accesses"]]
+
+    def test_guard_on_combined_pointers(self) -> None:
+        body = """  %a = ptrtoint ptr %p to i64
+  %b = ptrtoint ptr %q to i64
+  %o = OP i64 %b, %a
+  %m = and i64 %o, MASK
+  %c = icmp eq i64 %m, 0
+  br i1 %c, label %yes, label %no
+yes:
+  %v = load <4 x i32>, ptr %p, align 16
+  %w = load <2 x i64>, ptr %q, align 16
+  br label %no
+no:
+  ret void"""
+        for op, mask, expected in (("or", "15", []), ("or disjoint", "15", []), ("or", "7", [16, 16]),
+                                   ("xor", "15", [16, 16]), ("add", "15", [16, 16])):
+            with self.subTest(op=op, mask=mask):
+                text = body.replace("OP", op).replace("MASK", mask)
+                self.assertEqual(self._aligns("ptr %p, ptr %q", text), expected)
+
+    def test_assumed_alignment_is_a_guard_only_where_it_holds(self) -> None:
+        load = "  %v = load <4 x i32>, ptr %p, align 16\n"
+        assume = '  call void @llvm.assume(i1 true) [ "align"(ptr %p, i64 {}) ]\n'
+        self.assertEqual(self._aligns("ptr %p", assume.format(16) + load + "  ret void"), [])
+        self.assertEqual(self._aligns("ptr %p", assume.format("16, i64 0") + load + "  ret void"), [])
+        self.assertEqual(self._aligns("ptr %p", assume.format(4) + load + "  ret void"), [16])
+        self.assertEqual(self._aligns("ptr %p", assume.format("16, i64 4") + load + "  ret void"), [16])
+        one_arm = "  br i1 %k, label %yes, label %no\nyes:\n" + assume.format(16) + "  br label %no\nno:\n" + load
+        self.assertEqual(self._aligns("ptr %p, i1 %k", one_arm + "  ret void"), [16])
+
+    def test_vector_load_narrowed_to_one_lane(self) -> None:
+        body = "  %v = load {}, ptr %p, align {}\n  ret void"
+        self.assertEqual(self._aligns("ptr %p", body.format("i32", 16)), [16])
+        self.assertEqual(self._aligns("ptr %p", body.format("float", 16), hints={0: 4}), [16])
+        self.assertEqual(self._aligns("ptr %p", body.format("i32", 4)), [])
+        # Unknown element type: may be a field of an over-aligned struct.
+        self.assertEqual(self._aligns("ptr %p", body.format("i32", 16), hints={0: None}), [])
+
+    def test_hidden_return_pointer_does_not_shift_names(self) -> None:
+        ir = """
+define void @f(ptr sret(%struct.Big) align 8 %0, ptr noundef %1, ptr noundef %2) {
+  %4 = load <4 x i32>, ptr %1, align 16
+  ret void
+}
+"""
+        found = analyze_ir_function(ir, "f", c_param_aligns={0: 1, 1: 1})["unaligned_vec_accesses"]
+        self.assertEqual([u["parameter"] for u in found], ["arg0"])
 
     @unittest.skipUnless(shutil.which("clang"), "clang required")
     def test_live_clang_overaligned_vec_cast_and_ffast_math_nan_swallow(self) -> None:

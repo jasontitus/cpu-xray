@@ -644,10 +644,20 @@ def _render_static_evidence(sprof: StaticCodeProfile) -> list[str]:
     if sprof.missed_vectorize_remarks:
         lines.append("  Missed-SIMD Remarks: " + " | ".join(sprof.missed_vectorize_remarks[:2]))
     if sprof.unaligned_vec_accesses:
+        # Each parameter's first (strictest) finding before any parameter's second.
+        rank: dict[str, int] = {}
+        ranked = []
+        for u in sprof.unaligned_vec_accesses:
+            name = str(u.get("parameter", "?"))
+            rank[name] = rank.get(name, 0) + 1
+            ranked.append((rank[name], u))
+        ranked.sort(key=lambda pair: pair[0])
         oa_s = ", ".join(
             f"{u.get('parameter', '?')}:{u.get('op', 'load')}({u.get('ir_type', '?')}, align={u.get('required_align')} > {u.get('declared_elem_bytes')}B)"
-            for u in sprof.unaligned_vec_accesses[:4]
+            for _, u in ranked[:4]
         )
+        if len(ranked) > 4:
+            oa_s += f" (+{len(ranked) - 4} more)"
         lines.append("  Overaligned Vector Accesses: " + oa_s)
     if sprof.nan_swallow_ops:
         lines.append("  NaN-Absorbing Intrinsics: " + ", ".join(sprof.nan_swallow_ops))

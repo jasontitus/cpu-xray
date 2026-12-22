@@ -982,7 +982,10 @@ def _analyze_ir_alignment_and_nan_forensics(
     c_param_aligns: dict[int | str, int] | None = None,
     matched_symbol: str = "",
 ) -> tuple[list[dict[str, Any]], list[str]]:
-    """Detect CFG-unguarded over-aligned vector loads/stores and per-operand NaN-swallowing FP intrinsics."""
+    """Detect CFG-unguarded over-aligned vector loads/stores and per-operand NaN-swallowing FP intrinsics.
+
+    Known limit: a loop that advances the pointer until it is aligned is not recognized as a guard.
+    """
     if not blocks:
         return [], []
     dom, preds = _compute_cfg_dominators(blocks, succs)
@@ -1037,7 +1040,7 @@ def _analyze_ir_alignment_and_nan_forensics(
         pos_hint = c_align_map.get(cur_src_idx)
         chosen_hint = named_hint if named_hint is not None else pos_hint
         if clean_nm.isdigit():
-            clean_nm = f"arg{clean_nm}"
+            clean_nm = f"arg{cur_src_idx}"  # not the IR number, which a hidden `sret` pointer shifts
         param_disp_name[reg] = clean_nm
         al_m = re.search(r"\balign\s+(\d+)\b", type_part)
         if al_m:
@@ -1074,6 +1077,8 @@ def _analyze_ir_alignment_and_nan_forensics(
     int_self_align: dict[str, int] = {}
     # `align_equiv_int[int_reg]` holds `{(ptr_ssa, byte_offset)}` ONLY when `int_reg == uintptr_t(ptr_ssa) + byte_offset` (low bits intact)
     align_equiv_int: dict[str, set[tuple[str, int]]] = {}
+    # `or_low_bits[int_reg]` holds such pairs for a bitwise OR: if its low bits are zero, so are those of every pair
+    or_low_bits: dict[str, set[tuple[str, int]]] = {}
     fp_roots: dict[str, set[str]] = {}
     fp_bitcast_origins: dict[str, set[str]] = {}
     nan_checked: set[str] = set()
@@ -1143,6 +1148,7 @@ def _analyze_ir_alignment_and_nan_forensics(
             sum(len(v) for v in ptr_origins.values()),
             sum(len(v) for v in int_ptr_origins.values()),
             sum(len(v) for v in align_equiv_int.values()),
+            sum(len(v) for v in or_low_bits.values()),
             len(ptr_self_align),
             len(int_self_align),
             len(and_align_regs),
@@ -1314,6 +1320,15 @@ def _analyze_ir_alignment_and_nan_forensics(
                                     for p_eq, off_eq in align_equiv_int[ops[0]]:
                                         align_equiv_int.setdefault(lhs, set()).add((p_eq, off_eq + delta))
 
+                        if rhs_clean.startswith("or ") and not re.match(r"^or\s+(?:disjoint\s+)?i1\b", rhs_clean):
+                            for r_or in ops:
+                                pairs_or = align_equiv_int.get(r_or, set()) | or_low_bits.get(r_or, set())
+                                if pairs_or:
+                                    or_low_bits.setdefault(lhs, set()).update(pairs_or)
+                        elif rhs_clean.startswith(("zext ", "sext ", "trunc ")) and len(ops) == 1 and ops[0] in or_low_bits:
+                            or_low_bits.setdefault(lhs, set()).update(or_low_bits[ops[0]])
+                        low_bits = (align_equiv_int.get(ops[0]) or or_low_bits.get(ops[0])) if ops else None
+
                         if rhs_clean.startswith("and "):
                             if re.match(r"^and\s+i1\b", rhs_clean) and len(ops) >= 2:
                                 comb_t = _merge_align_dict_max(
@@ -1332,11 +1347,11 @@ def _analyze_ir_alignment_and_nan_forensics(
                                 mask_m = re.search(r",\s*(-?\d+)\s*$", rhs_clean)
                                 if mask_m:
                                     mask_v = int(mask_m.group(1))
-                                    if mask_v > 0 and ops[0] in align_equiv_int:
+                                    if mask_v > 0 and low_bits:
                                         align_v = mask_v + 1
                                         if (align_v & mask_v) == 0:
                                             valid_ptrs = {
-                                                p_eq for p_eq, off_eq in align_equiv_int[ops[0]]
+                                                p_eq for p_eq, off_eq in low_bits
                                                 if (off_eq % align_v) == 0
                                             }
                                             if valid_ptrs:
@@ -1360,14 +1375,14 @@ def _analyze_ir_alignment_and_nan_forensics(
                                 false_align_guards[lhs] = dict(true_align_guards[ops[0]])
                             if ops[0] in false_align_guards:
                                 true_align_guards[lhs] = dict(false_align_guards[ops[0]])
-                        elif rhs_clean.startswith("shl ") and ops and ops[0] in align_equiv_int:
+                        elif rhs_clean.startswith("shl ") and low_bits:
                             sh_m = re.match(r'^shl\s+(?:nuw\s+|nsw\s+)*i(32|64)\s+%(?:"[^"]+"|[A-Za-z0-9_$.]+),\s*(\d+)\s*$', rhs_clean)
                             if sh_m:
                                 bw, sh_v = int(sh_m.group(1)), int(sh_m.group(2))
                                 if 0 < sh_v < bw:
                                     align_v = 1 << (bw - sh_v)
                                     valid_ptrs = {
-                                        p_eq for p_eq, off_eq in align_equiv_int[ops[0]]
+                                        p_eq for p_eq, off_eq in low_bits
                                         if (off_eq % align_v) == 0
                                     }
                                     if valid_ptrs:
@@ -1462,6 +1477,7 @@ def _analyze_ir_alignment_and_nan_forensics(
             sum(len(v) for v in ptr_origins.values()),
             sum(len(v) for v in int_ptr_origins.values()),
             sum(len(v) for v in align_equiv_int.values()),
+            sum(len(v) for v in or_low_bits.values()),
             len(ptr_self_align),
             len(int_self_align),
             len(and_align_regs),
@@ -1563,6 +1579,24 @@ def _analyze_ir_alignment_and_nan_forensics(
                 if aligned_succ in dom.get(blk_t, set()):
                     block_guarded[blk_t] = _merge_align_dict_max(block_guarded[blk_t], g_dict)
 
+    # `llvm.assume` is the programmer's promise (`__builtin_assume_aligned`, `__builtin_assume((p & 15) == 0)`)
+    for b_as in blocks:
+        promised: dict[str, int] = {}
+        for ins in block_insns[b_as]:
+            as_m = re.search(r"@llvm\.assume\(i1\s+(?:noundef\s+)?([^)\s]+)\)", ins)
+            if not as_m:
+                continue
+            promised = _merge_align_dict_max(promised, true_align_guards.get(as_m.group(1), {}))
+            # A third operand is an offset: `ptr - offset` is aligned, not `ptr`.
+            for reg_as, al_as in re.findall(
+                r'"align"\(ptr(?:\s+addrspace\(\d+\))?\s+(%(?:"[^"]+"|[A-Za-z0-9_$.]+)),\s*i\d+\s+(\d+)(?:,\s*i\d+\s+0)?\)', ins
+            ):
+                promised = _merge_align_dict_max(promised, {reg_as: int(al_as)})
+        if promised:
+            for blk_t in blocks:
+                if b_as in dom.get(blk_t, set()):
+                    block_guarded[blk_t] = _merge_align_dict_max(block_guarded[blk_t], promised)
+
     # Upgrade bounce-buffer `phi` pointers (`phi ptr [%p, %aligned_pred], [%stack_buf, %copy_pred]`) when every arm is aligned
     for phi_bb, phi_lhs, phi_arms in phi_defs:
         if phi_lhs not in ptr_origins or not phi_arms:
@@ -1619,10 +1653,12 @@ def _analyze_ir_alignment_and_nan_forensics(
                 continue
             val_ty, ptr_r = m_ls.group(1).strip(), m_ls.group(2)
             nbytes, lanes = _ir_type_bytes_and_lanes(val_ty)
-            if lanes < 2 and nbytes < 8:
-                continue
             al_m = align_attr_re.search(rhs if is_load else ins)
             req_align = int(al_m.group(1)) if al_m else _ir_type_abi_align(val_ty)
+            # LLVM narrows a vector load to the lanes used but keeps its alignment: `load i32, align 16`.
+            narrowed = lanes < 2 and nbytes < 8 and req_align >= 16
+            if lanes < 2 and nbytes < 8 and not narrowed:
+                continue
             if ptr_self_align.get(ptr_r, 0) >= req_align or local_guard.get(ptr_r, 0) >= req_align:
                 continue
             c_off_ptr = ptr_const_off.get(ptr_r)
@@ -1630,11 +1666,13 @@ def _analyze_ir_alignment_and_nan_forensics(
                 decl_align = inferred_param_align.get(p_reg)
                 if decl_align is None or decl_align >= 16:
                     continue
+                if narrowed and param_explicit_align.get(p_reg) is None:
+                    continue  # only a guess at the element type: could be a field of an aligned struct
                 # A base-pointer alignment guard on `p_reg` does NOT protect a constant non-multiple GEP like `p + 4`!
                 base_guard_al = local_guard.get(p_reg, 0)
                 if c_off_ptr is not None and (c_off_ptr % req_align) != 0:
                     base_guard_al = 0
-                if req_align > decl_align and nbytes > decl_align and base_guard_al < req_align:
+                if req_align > decl_align and (nbytes > decl_align or narrowed) and base_guard_al < req_align:
                     p_name = param_disp_name.get(p_reg, p_reg)
                     op_kind = "load" if is_load else "store"
                     key_oa = (p_name, op_kind, val_ty, req_align, decl_align)
@@ -1648,7 +1686,7 @@ def _analyze_ir_alignment_and_nan_forensics(
                             "declared_elem_bytes": decl_align,
                         })
 
-    # Strictest first: reports show only the first few, and compilers order the same loads differently.
+    # Strictest first: compilers order the same loads differently.
     unaligned_out.sort(key=lambda u: -u["required_align"])
     return unaligned_out, sorted(nan_ops_seen)
 
