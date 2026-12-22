@@ -124,6 +124,8 @@ class TestAcceptanceEvidence(unittest.TestCase):
         for load in (None, -1, float("nan")):
             with self.subTest(load=load), patch.object(profiler, "build_cpu_runner", return_value=Path("runner")), patch.object(
                 profiler.subprocess, "run", return_value=SimpleNamespace(stdout=json.dumps({"loadavg_1m": load}))
+            ), patch.object(  # GPU state is a separate query, and only the load may decide here
+                profiler, "inspect_apple_unified_contention", return_value={"applicable": True, "contended": False}
             ):
                 self.assertFalse(profiler.query_host_status()["quiet_for_timing"])
 
