@@ -19,7 +19,7 @@ while [ $# -gt 0 ]; do
       echo "  (no flags)       Install CLI + Claude/Antigravity/Codex agent skills"
       echo "  --with-mistral   Also install Sushi + Mistral 5 Nano (64 GB Mac) + X-Ray Step-210 adapter"
       echo "  --with-deepseek  Also install Sushi + DeepSeek-V4.1-Flash-1214 (128 GB+ Mac) + X-Ray-T1 adapter"
-      echo "  --with-inkling   Also download Inkling-2-Mini Metal-Loop R6 MLX-8bit (16 GB+ Mac Metal specialist)"
+      echo "  --with-inkling   Also download Inkling-2-Mini Metal-Loop R6 MLX-8bit (32 GB+ Mac Metal specialist, 26.4B-A3.4B ~18.6 GB)"
       exit 0
       ;;
     *) echo "Unknown option: $1" >&2; exit 2 ;;
@@ -97,7 +97,7 @@ setup_stack() {
       MODEL_DIR="$HOME/.mlx-serve/models/Inkling-2-Mini-Metal-Loop-R6-MLX-8bit"
       run_or_echo "$HF_CMD" download sliderforthewin/Inkling-2-Mini-Metal-Loop-R6-MLX-8bit --local-dir "$MODEL_DIR"
       echo ""
-      echo "=== Ready: Inkling-2-Mini Metal-Loop R6 (16 GB+ Mac Metal Specialist) ==="
+      echo "=== Ready: Inkling-2-Mini Metal-Loop R6 (32 GB+ Mac Metal Specialist, 26.4B-A3.4B ~18.6 GB) ==="
       echo "Serve with mlx-serve (https://github.com/ddalcu/mlx-serve):"
       echo "  mlx-serve --model $MODEL_DIR --port 11434"
       ;;
