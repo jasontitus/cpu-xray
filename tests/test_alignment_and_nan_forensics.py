@@ -235,6 +235,19 @@ entry:
 """
         self.assertEqual(analyze_ir_function(shuf_unchecked_ir, "shuf_unchecked")["nan_swallow_ops"], ["fmax"])
 
+    def test_strictest_alignment_is_reported_first(self) -> None:
+        # Clang 18 emits the vectorized loads (align 4) before the remainder's align 16 load.
+        ir = """
+define void @f(ptr noundef %p) {
+entry:
+  %a = load <32 x i32>, ptr %p, align 4
+  %b = load <4 x i32>, ptr %p, align 16
+  ret void
+}
+"""
+        found = analyze_ir_function(ir, "f", c_param_aligns={0: 1})["unaligned_vec_accesses"]
+        self.assertEqual([u["required_align"] for u in found], [16, 4])
+
     @unittest.skipUnless(shutil.which("clang"), "clang required")
     def test_live_clang_overaligned_vec_cast_and_ffast_math_nan_swallow(self) -> None:
         c_src = """

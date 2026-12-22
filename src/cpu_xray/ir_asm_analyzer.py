@@ -1648,6 +1648,8 @@ def _analyze_ir_alignment_and_nan_forensics(
                             "declared_elem_bytes": decl_align,
                         })
 
+    # Strictest first: reports show only the first few, and compilers order the same loads differently.
+    unaligned_out.sort(key=lambda u: -u["required_align"])
     return unaligned_out, sorted(nan_ops_seen)
 
 
