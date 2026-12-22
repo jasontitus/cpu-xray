@@ -17,6 +17,7 @@ import subprocess
 import tempfile
 from typing import Any
 from .sinks import stdout_sink
+from .install_hints import install_command
 
 _ROW = re.compile(r"^\s*([0-9.]+)\s+([0-9.]+)\s+(\d+)\s+(\d+)\s+(?:(\d+)\s+)?(\S+)\s*$")
 _WAIT_CALLS = {"futex", "wait4", "waitid", "poll", "ppoll", "select", "pselect6", "epoll_wait", "epoll_pwait",
@@ -72,7 +73,7 @@ def trace_syscalls(argv: list[str], *, cwd: str | Path | None = None, stdin_path
     report: dict[str, Any] = {"command": list(argv), "available": False}
     strace = shutil.which("strace")
     if strace is None:
-        report["unavailable_reason"] = "strace is not installed (apt install strace)"
+        report["unavailable_reason"] = f"strace is not installed ({install_command('strace')})"
         return report
     stdin_handle = None
     with tempfile.TemporaryDirectory(prefix="cpu-xray-strace-") as temporary:

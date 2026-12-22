@@ -14,6 +14,8 @@ import shutil
 import subprocess
 from typing import Any
 
+from .install_hints import install_command
+
 
 def _which(name: str) -> str | None:
     return shutil.which(name)
@@ -115,7 +117,7 @@ def diagnose() -> dict[str, Any]:
     }
     advice: list[str] = []
     if system == "Linux" and not perf_info.get("perf"):
-        advice.append("Install perf (linux-tools-$(uname -r) or linux-perf) for time-sampled hotspots, "
+        advice.append(f"Install perf ({install_command('perf')}) for time-sampled hotspots, "
                       "or set CPU_XRAY_PERF to a working binary.")
     paranoid = perf_info.get("perf_event_paranoid")
     if system == "Linux" and isinstance(paranoid, int) and paranoid > 2:

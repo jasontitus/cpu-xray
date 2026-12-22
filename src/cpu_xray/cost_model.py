@@ -288,7 +288,7 @@ def evaluate_cpu_cost(
             modeled_random_load_cycles=load_lat_cyc,
             est_cycles_per_iter=round(static_prof.mca.mca_cycles_per_iter, 2),
             est_effective_ipc=round(static_prof.mca.mca_ipc, 2),
-            simd_utilization_ratio=min(1.0, float(static_prof.max_simd_bits) / float(max(128, prof.simd_width_bits))),
+            simd_utilization_ratio=min(1.0, float(static_prof.max_simd_bits) / float(max(128, prof.vector_datapath_bits))),
             primary_regime=work[0] if work else "STRAIGHT_LINE_NO_LOOP",
             bottleneck_flags=sl_flags,
             prescriptions=sl_presc,
@@ -297,7 +297,7 @@ def evaluate_cpu_cost(
             ranking_eligible=True,
         )
 
-    simd_ratio = min(1.0, float(static_prof.loop_max_simd_bits) / float(max(128, prof.simd_width_bits)))
+    simd_ratio = min(1.0, float(static_prof.loop_max_simd_bits) / float(max(128, prof.vector_datapath_bits)))
     if static_prof.loop_max_simd_bits == 0 and static_prof.swar_ctz_xor_ops > 0:
         simd_ratio = 0.50  # 64-bit SWAR word-at-a-time
 
@@ -361,7 +361,7 @@ def evaluate_cpu_cost(
 
     if static_prof.num_loops > 0 and static_prof.loop_max_simd_bits == 0 and static_prof.swar_ctz_xor_ops == 0 and not is_random_or_chained:
         flags.append("SCALAR_UNVECTORIZED_LOOP")
-    elif static_prof.loop_max_simd_bits == 128 and prof.simd_width_bits >= 256:
+    elif static_prof.loop_max_simd_bits == 128 and prof.vector_datapath_bits >= 256:
         flags.append(f"NARROW_128B_SIMD_ON_{prof.simd_width_bits}B_CPU")
 
     # Same-target MCA simulation plus explicitly hypothetical cache/branch penalties.

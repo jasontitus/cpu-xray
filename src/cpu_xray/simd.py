@@ -751,7 +751,7 @@ def recommend_simd(summary: dict, cpu: CPUProfile, evidence_kind: str) -> list[d
     maximum = summary.get("max_vector_bits", 0)
     families = summary.get("family_counts", {})
     matching_isa = (cpu.isa == "x86_64" and any(families.get(name) for name in ("sse", "avx", "avx512"))) or (cpu.isa == "aarch64" and families.get("neon", 0))
-    if (matching_isa and 0 < maximum < cpu.simd_width_bits
+    if (matching_isa and 0 < maximum < cpu.vector_datapath_bits
             and not summary.get("scalable_instruction_count", 0)
             and summary.get("kind_counts", {}).get("vector", 0)
             and any(counts.get(name, 0) for name in ("arithmetic", "logic", "compare", "conversion"))):
@@ -759,7 +759,7 @@ def recommend_simd(summary: dict, cpu: CPUProfile, evidence_kind: str) -> list[d
             "id": "simd_width_experiment",
             "hypothesis": "If this packed loop is hot, independent, and not memory-limited, a wider target-specific variant may help; wider is not automatically faster.",
             "evidence": {"kind": evidence_kind, "observed_max_vector_bits": maximum,
-                         "modeled_target_bits": cpu.simd_width_bits, "target_cpu": cpu.cpu_id,
+                         "modeled_target_bits": cpu.vector_datapath_bits, "target_cpu": cpu.cpu_id,
                          "limitations": caveat + " A static CPU model is not a compatible-host guarantee."},
             "validation": "Preserve scalar semantics, aliasing, bounds and tails; inspect exact extension requirements. Use runtime dispatch and CPUID/XGETBV/OS state gating on x86 (platform feature/OS checks on ARM). Compare equal-work variants on the real target across sizes; measure rather than assume frequency/downclock effects.",
         })

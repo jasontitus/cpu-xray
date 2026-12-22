@@ -47,6 +47,13 @@ class CPUProfile:
     # Fields read from the running host (Linux sysfs topology/cache sizes) when a
     # microarchitecture-level profile is resolved as `local`. Never product specs.
     host_measured_fields: tuple[str, ...] = ()
+    # Registers of `simd_width_bits` are executed as 128-bit halves, so widening
+    # a 128-bit loop saves instructions but adds little vector throughput.
+    splits_wide_vectors: bool = False
+
+    @property
+    def vector_datapath_bits(self) -> int:
+        return 128 if self.splits_wide_vectors else self.simd_width_bits
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -474,6 +481,142 @@ CPU_PROFILES["graviton4"] = replace(
     model_notes=("Only core count and per-core L2 are sourced here; other capacities and timings are inherited model assumptions, not Graviton4 measurements.",),
 )
 
+# Client, older server, efficiency-core and Arm models recognized by exact CPU
+# identity. Every number here is a model assumption unless a source is named;
+# topology, cache sizes and (where the driver reports it) peak clock come from
+# the running host when the profile is resolved as `local`.
+_UARCH_NOTE = "Microarchitecture-level model selected by CPU family/model identity, not by product SKU."
+_ASSUMED_NOTE = ("Every field not listed as a specification or host-measured value is an unverified model assumption, "
+                 "including widths, latencies, miss-buffer counts and bandwidths.")
+
+
+def _derive(base: str, cpu_id: str, display_name: str, uarch_family: str, llvm_mcpu: str,
+            *notes: str, sources: tuple[str, ...] = (), specification_fields: tuple[str, ...] = (),
+            **changes: Any) -> None:
+    CPU_PROFILES[cpu_id] = replace(
+        CPU_PROFILES[base], cpu_id=cpu_id, display_name=display_name, uarch_family=uarch_family,
+        llvm_mcpu=llvm_mcpu, sources=sources, specification_fields=specification_fields,
+        model_notes=(_UARCH_NOTE, _ASSUMED_NOTE, *notes), **changes)
+
+
+_AVX2_SET = ("AVX2", "FMA", "BMI1", "BMI2", "POPCNT", "LZCNT", "AES-NI")
+_ICL_SET = ("AVX2", "AVX512F", "AVX512BW", "AVX512VBMI", "AVX512VBMI2", "BMI2", "GFNI", "VAES", "VPCLMULQDQ")
+
+_derive("intel_kabylake", "intel_haswell", "Intel Haswell (4th Gen Core / Xeon v3)", "intel_haswell", "haswell",
+        rob_entries=192, simd_extensions=_AVX2_SET, l2_latency_cycles=12.0, l3_slc_latency_cycles=36.0,
+        single_core_bw_gbs=20.0, package_dram_bw_gbs=25.6, peak_ghz=3.9)
+_derive("intel_haswell", "intel_broadwell", "Intel Broadwell (5th Gen Core / Xeon v4)", "intel_broadwell", "broadwell",
+        l3_slc_latency_cycles=38.0, peak_ghz=3.7)
+_derive("intel_kabylake", "intel_skylake_client", "Intel Skylake-family client (6th-10th Gen Core)",
+        "intel_skylake", "skylake", simd_extensions=_AVX2_SET)
+_derive("intel_kabylake", "intel_skylake_server", "Intel Xeon Scalable 1st-3rd Gen (Skylake/Cascade/Cooper Lake)",
+        "intel_skylake_server", "skylake-avx512",
+        "Skylake, Cascade and Cooper Lake servers share one CPUID model; code is generated for their common subset, without VNNI or BF16.",
+        "Some SKUs have one 512-bit FMA unit instead of two.",
+        p_cores=28, simd_width_bits=512, simd_pipes=2,
+        simd_extensions=("AVX2", "AVX512F", "AVX512BW", "AVX512DQ", "AVX512VL", "BMI2", "AES-NI"),
+        l2_kb=1024, l3_or_slc_mb=38.5, mshrs_per_core=12, l2_latency_cycles=14.0, l3_slc_latency_cycles=70.0,
+        dram_latency_ns=90.0, single_core_bw_gbs=13.0, package_dram_bw_gbs=128.0, peak_ghz=3.8)
+
+_SUNNY_COVE_SOURCE = "https://en.wikipedia.org/wiki/Sunny_Cove_(microarchitecture)"
+_CLIENT_512_NOTE = ("Client parts have one 512-bit FMA unit (ports 0+1 fused); port 5 adds 512-bit integer and shuffle "
+                    "work only. LLVM prefers 256-bit vectors for this target unless -mprefer-vector-width=512 is given.")
+_derive("intel_kabylake", "intel_icelake_client", "Intel Ice Lake client (10th Gen Core, Sunny Cove)",
+        "intel_sunny_cove", "icelake-client", _CLIENT_512_NOTE,
+        "Latency and branch-miss values follow third-party Ice Lake i7-1065G7 measurements.",
+        sources=(_SUNNY_COVE_SOURCE, "https://www.7-cpu.com/cpu/Ice_Lake.html"),
+        decode_width=5, rob_entries=352, simd_width_bits=512, simd_pipes=2, simd_extensions=_ICL_SET,
+        l1d_kb=48, l2_kb=512, mshrs_per_core=12, stores_per_cycle=2.0, l1d_latency_cycles=5.0,
+        l2_latency_cycles=13.0, l3_slc_latency_cycles=42.0, dram_latency_ns=85.0,
+        package_dram_bw_gbs=51.2, branch_mispredict_cycles=17.0, peak_ghz=3.9)
+_derive("intel_icelake_client", "intel_rocketlake", "Intel Rocket Lake (11th Gen desktop, Cypress Cove)",
+        "intel_cypress_cove", "rocketlake", _CLIENT_512_NOTE, p_cores=8, l3_or_slc_mb=16.0,
+        l3_slc_latency_cycles=50.0, dram_latency_ns=70.0, peak_ghz=5.3)
+_derive("intel_icelake_client", "intel_tigerlake", "Intel Core i7-1165G7 class (Tiger Lake 4C/8T, Willow Cove)",
+        "intel_willow_cove", "tigerlake", _CLIENT_512_NOTE,
+        "Core width, ROB and branch cost are carried over from Sunny Cove. L1D/L2 latencies are consistent with a "
+        "pointer chase on an i7-1165G7; L3 and DRAM latencies remain assumptions.",
+        sources=("https://www.intel.com/content/www/us/en/products/sku/208921/"
+                 "intel-core-i71165g7-processor-12m-cache-up-to-4-70-ghz-with-ipu/specifications.html",
+                 "https://en.wikipedia.org/wiki/Willow_Cove", _SUNNY_COVE_SOURCE),
+        specification_fields=("p_cores", "e_cores", "l1i_kb", "l1d_kb", "l2_kb", "l3_or_slc_mb", "peak_ghz"),
+        l2_kb=1280, l3_or_slc_mb=12.0, l2_latency_cycles=14.0, l3_slc_latency_cycles=50.0,
+        dram_latency_ns=95.0, package_dram_bw_gbs=51.2, peak_ghz=4.7)
+_derive("intel_icelake_client", "intel_icelake_server", "Intel Xeon Scalable 3rd Gen (Ice Lake, Sunny Cove)",
+        "intel_sunny_cove_server", "icelake-server",
+        p_cores=40, l2_kb=1280, l3_or_slc_mb=60.0, l2_latency_cycles=14.0, l3_slc_latency_cycles=70.0,
+        dram_latency_ns=90.0, single_core_bw_gbs=14.0, package_dram_bw_gbs=204.8, peak_ghz=3.7)
+
+_HYBRID_NOTE = "Models the performance core only; efficiency cores differ in width, caches and vector throughput."
+_derive("intel_sapphirerapids", "intel_alderlake", "Intel Alder Lake (12th Gen Core, Golden Cove P-cores)",
+        "intel_golden_cove", "alderlake", _HYBRID_NOTE, "AVX-512 is not available on hybrid client parts.",
+        p_cores=8, e_cores=8, simd_width_bits=256, simd_pipes=3,
+        simd_extensions=("AVX2", "FMA", "AVX-VNNI", "BMI2", "GFNI", "VAES", "VPCLMULQDQ"),
+        l2_kb=1280, l3_or_slc_mb=30.0, l2_latency_cycles=15.0, l3_slc_latency_cycles=65.0,
+        dram_latency_ns=80.0, single_core_bw_gbs=35.0, package_dram_bw_gbs=76.8, peak_ghz=5.2)
+_derive("intel_alderlake", "intel_raptorlake", "Intel Raptor Lake (13th/14th Gen Core, Raptor Cove P-cores)",
+        "intel_raptor_cove", "raptorlake", _HYBRID_NOTE, "Some SKUs with these CPUID models reuse Golden Cove cores.",
+        e_cores=16, l2_kb=2048, l3_or_slc_mb=36.0, l2_latency_cycles=16.0, package_dram_bw_gbs=89.6, peak_ghz=5.8)
+_derive("intel_alderlake", "intel_meteorlake", "Intel Meteor Lake (Core Ultra Series 1, Redwood Cove P-cores)",
+        "intel_redwood_cove", "meteorlake", _HYBRID_NOTE, "Low-power SoC-tile cores may have no L3.",
+        p_cores=6, e_cores=10, l1i_kb=64, l2_kb=2048, l3_or_slc_mb=24.0, l2_latency_cycles=16.0,
+        l3_slc_latency_cycles=80.0, dram_latency_ns=120.0, peak_ghz=5.1)
+_derive("intel_alderlake", "intel_arrowlake", "Intel Arrow Lake (Core Ultra Series 2, Lion Cove P-cores)",
+        "intel_lion_cove", "arrowlake", _HYBRID_NOTE, "The 48 KiB first level is modeled; the 192 KiB mid-level cache is not.",
+        e_cores=16, decode_width=8, rob_entries=576, simd_pipes=4, l1i_kb=64, l2_kb=3072, l3_or_slc_mb=36.0,
+        l1d_latency_cycles=4.0, l2_latency_cycles=17.0, l3_slc_latency_cycles=84.0, dram_latency_ns=100.0,
+        package_dram_bw_gbs=102.4, peak_ghz=5.7)
+_derive("intel_arrowlake", "intel_lunarlake", "Intel Lunar Lake (Core Ultra 200V, Lion Cove P-cores)",
+        "intel_lion_cove", "lunarlake", _HYBRID_NOTE, "The 48 KiB first level is modeled; the 192 KiB mid-level cache is not.",
+        p_cores=4, e_cores=4, l2_kb=2560, l3_or_slc_mb=12.0, package_dram_bw_gbs=136.5, peak_ghz=5.1)
+_derive("intel_sapphirerapids", "intel_graniterapids", "Intel Xeon 6 P-core (Granite Rapids, Redwood Cove)",
+        "intel_redwood_cove_server", "graniterapids", p_cores=128, l1i_kb=64, l3_or_slc_mb=504.0,
+        package_dram_bw_gbs=614.0, peak_ghz=3.9)
+_derive("intel_alderlake", "intel_gracemont", "Intel Gracemont (Alder Lake-N, all efficiency cores)",
+        "intel_gracemont", "gracemont", "256-bit AVX2 operations are split across 128-bit vector pipes.",
+        "Efficiency cores are counted as the host's primary cores because it has no other kind.",
+        e_cores=0, rob_entries=256, simd_pipes=1, splits_wide_vectors=True, l1i_kb=64, l1d_kb=32, l2_kb=2048, l3_or_slc_mb=6.0,
+        loads_per_cycle=2.0, l1d_latency_cycles=3.0, l2_latency_cycles=17.0, package_dram_bw_gbs=38.4,
+        single_core_bw_gbs=15.0, peak_ghz=3.8)
+_derive("intel_gracemont", "intel_sierraforest", "Intel Xeon 6 E-core (Sierra Forest, Crestmont)",
+        "intel_crestmont_server", "sierraforest", "256-bit AVX2 operations are split across 128-bit vector pipes.",
+        p_cores=144, l2_kb=4096, l3_or_slc_mb=108.0, l3_slc_latency_cycles=110.0, dram_latency_ns=120.0,
+        package_dram_bw_gbs=409.6, peak_ghz=3.2)
+
+_derive("amd_zen3", "amd_zen1", "AMD Zen / Zen+ (Ryzen 1000-2000, EPYC 7001)", "amd_zen1", "znver1",
+        "256-bit AVX2 operations are split into two 128-bit halves; pdep/pext are microcoded.",
+        p_cores=8, rob_entries=192, simd_pipes=2, splits_wide_vectors=True, simd_extensions=_AVX2_SET, l1i_kb=64, l3_or_slc_mb=8.0, mshrs_per_core=22,
+        loads_per_cycle=2.0, stores_per_cycle=1.0, l2_latency_cycles=14.0, l3_slc_latency_cycles=39.0,
+        dram_latency_ns=85.0, single_core_bw_gbs=25.0, package_dram_bw_gbs=42.7, branch_mispredict_cycles=17.0,
+        peak_ghz=4.3)
+_derive("amd_zen1", "amd_zen2", "AMD Zen 2 (Ryzen 3000/4000, EPYC 7002)", "amd_zen2", "znver2",
+        "pdep/pext are microcoded.", "L3 is shared per four-core complex.",
+        rob_entries=224, simd_pipes=4, splits_wide_vectors=False, l1i_kb=32, l3_or_slc_mb=16.0, l2_latency_cycles=12.0, package_dram_bw_gbs=51.2, peak_ghz=4.6)
+
+_derive("neoverse_v2", "arm_neoverse_v2", "Arm Neoverse V2 server (unlisted product)", "arm_neoverse_v2",
+        "neoverse-v2", l3_or_slc_mb=32.0, p_cores=64)
+_NEON_SET = ("NEON", "DotProd", "FP16", "CRC32", "LSE", "AES", "PMULL")
+_derive("neoverse_v2", "arm_neoverse_n1", "Arm Neoverse N1 (Graviton2, Ampere Altra)", "arm_neoverse_n1", "neoverse-n1",
+        p_cores=64, decode_width=4, rob_entries=128, simd_pipes=2, simd_extensions=_NEON_SET, l3_or_slc_mb=32.0,
+        mshrs_per_core=20, loads_per_cycle=2.0, stores_per_cycle=1.0, dram_latency_ns=100.0,
+        single_core_bw_gbs=20.0, package_dram_bw_gbs=204.8, peak_ghz=2.5)
+_derive("neoverse_v2", "arm_neoverse_v1", "Arm Neoverse V1 (Graviton3)", "arm_neoverse_v1", "neoverse-v1",
+        "Vector width is modeled as 128-bit NEON on four pipes; the core also runs 256-bit SVE on two.",
+        p_cores=64, decode_width=5, rob_entries=256, simd_extensions=(*_NEON_SET, "SVE-256", "I8MM", "BF16"),
+        l3_or_slc_mb=32.0, dram_latency_ns=110.0, single_core_bw_gbs=30.0, package_dram_bw_gbs=307.0, peak_ghz=2.6)
+_derive("arm_neoverse_n1", "arm_neoverse_n2", "Arm Neoverse N2 (Azure Cobalt 100 class)", "arm_neoverse_n2",
+        "neoverse-n2", decode_width=5, rob_entries=160, simd_extensions=(*_NEON_SET, "SVE2-128", "I8MM", "BF16"),
+        p_cores=96, loads_per_cycle=3.0, stores_per_cycle=2.0, peak_ghz=3.4)
+_derive("arm_neoverse_n1", "arm_cortex_a76", "Arm Cortex-A76 (Raspberry Pi 5 class)", "arm_cortex_a76", "cortex-a76",
+        p_cores=4, l2_kb=512, l3_or_slc_mb=2.0, dram_latency_ns=120.0, single_core_bw_gbs=12.0,
+        package_dram_bw_gbs=17.0, peak_ghz=2.4)
+_derive("arm_neoverse_n1", "arm_cortex_a72", "Arm Cortex-A72 (Raspberry Pi 4 class)", "arm_cortex_a72", "cortex-a72",
+        "This core has no L3; the L3 tier is modeled at the L2 capacity and latency.",
+        p_cores=4, decode_width=3, simd_extensions=("NEON", "CRC32"), l1i_kb=48, l1d_kb=32, l2_kb=1024,
+        l3_or_slc_mb=1.0, mshrs_per_core=6, loads_per_cycle=1.0, l2_latency_cycles=20.0, l3_slc_latency_cycles=20.0,
+        dram_latency_ns=150.0, single_core_bw_gbs=4.0, package_dram_bw_gbs=8.0, branch_mispredict_cycles=15.0,
+        peak_ghz=1.8)
+
 HOST_CPUS_ENV = "CPU_XRAY_HOST_CPUS"
 
 HOST_ALIASES: dict[str, str] = {
@@ -501,20 +644,102 @@ HOST_ALIASES: dict[str, str] = {
     "sapphirerapids": "intel_sapphirerapids",
     "emr": "intel_emeraldrapids",
     "emeraldrapids": "intel_emeraldrapids",
+    "haswell": "intel_haswell",
+    "broadwell": "intel_broadwell",
+    "skx": "intel_skylake_server",
+    "cascadelake": "intel_skylake_server",
+    "icelake": "intel_icelake_client",
+    "icx": "intel_icelake_server",
+    "rocketlake": "intel_rocketlake",
+    "tgl": "intel_tigerlake",
+    "tigerlake": "intel_tigerlake",
+    "i7-1165g7": "intel_tigerlake",
+    "alderlake": "intel_alderlake",
+    "raptorlake": "intel_raptorlake",
+    "meteorlake": "intel_meteorlake",
+    "arrowlake": "intel_arrowlake",
+    "lunarlake": "intel_lunarlake",
+    "gnr": "intel_graniterapids",
+    "graniterapids": "intel_graniterapids",
+    "gracemont": "intel_gracemont",
+    "sierraforest": "intel_sierraforest",
+    "zen1": "amd_zen1",
+    "zen2": "amd_zen2",
+    "rome": "amd_zen2",
+    "graviton2": "arm_neoverse_n1",
+    "graviton3": "arm_neoverse_v1",
+    "cobalt100": "arm_neoverse_n2",
+    "rpi4": "arm_cortex_a72",
+    "rpi5": "arm_cortex_a76",
 }
 
 # (vendor_id, cpu family, model) -> microarchitecture profile. Matched only on
 # exact CPUID identity; unknown models stay unsupported rather than guessed.
-_LINUX_UARCH_MODELS: dict[tuple[str, int, int], str] = {
-    ("GenuineIntel", 6, 143): "intel_sapphirerapids",
-    ("GenuineIntel", 6, 207): "intel_emeraldrapids",
-    # AMD: Milan/Vermeer (Zen 3), Genoa/Raphael (Zen 4). Exact CPUID only.
-    ("AuthenticAMD", 25, 1): "amd_zen3",
-    ("AuthenticAMD", 25, 33): "amd_zen3",
-    ("AuthenticAMD", 25, 17): "amd_zen4",
-    ("AuthenticAMD", 25, 97): "amd_zen4",
+# Intel models: Linux arch/x86/include/asm/intel-family.h. AMD models: ranges on
+# which Linux arch/x86/kernel/cpu/amd.c and LLVM TargetParser/Host.cpp agree.
+_INTEL_FAMILY6: dict[str, tuple[int, ...]] = {
+    "intel_haswell": (0x3C, 0x3F, 0x45, 0x46),
+    "intel_broadwell": (0x3D, 0x47, 0x4F, 0x56),
+    "intel_skylake_client": (0x4E, 0x5E, 0x8E, 0x9E, 0xA5, 0xA6),
+    "intel_skylake_server": (0x55,),
+    "intel_icelake_client": (0x7D, 0x7E),
+    "intel_icelake_server": (0x6A, 0x6C),
+    "intel_rocketlake": (0xA7,),
+    "intel_tigerlake": (0x8C, 0x8D),
+    "intel_alderlake": (0x97, 0x9A),
+    "intel_raptorlake": (0xB7, 0xBA, 0xBF),
+    "intel_meteorlake": (0xAA, 0xAC),
+    "intel_arrowlake": (0xC5, 0xC6),
+    "intel_lunarlake": (0xBD,),
+    "intel_sapphirerapids": (0x8F,),
+    "intel_emeraldrapids": (0xCF,),
+    "intel_graniterapids": (0xAD, 0xAE),
+    "intel_gracemont": (0xBE,),
+    "intel_sierraforest": (0xAF,),
 }
-_UARCH_LEVEL_PROFILES = frozenset(_LINUX_UARCH_MODELS.values())
+_AMD_MODEL_RANGES: tuple[tuple[int, int, int, str], ...] = (
+    (0x17, 0x00, 0x2F, "amd_zen1"),
+    (0x17, 0x30, 0x3F, "amd_zen2"),
+    (0x17, 0x47, 0x47, "amd_zen2"),
+    (0x17, 0x60, 0x7F, "amd_zen2"),
+    (0x17, 0x90, 0x91, "amd_zen2"),
+    (0x17, 0xA0, 0xAF, "amd_zen2"),
+    (0x19, 0x00, 0x0F, "amd_zen3"),
+    (0x19, 0x20, 0x5F, "amd_zen3"),
+    (0x19, 0x10, 0x1F, "amd_zen4"),
+    (0x19, 0x60, 0x7F, "amd_zen4"),
+    (0x19, 0xA0, 0xAF, "amd_zen4"),
+    # Mobile parts in these ranges run 512-bit operations on narrower datapaths.
+    (0x1A, 0x00, 0x2F, "amd_zen5"),
+    (0x1A, 0x40, 0x4F, "amd_zen5"),
+    (0x1A, 0x60, 0x77, "amd_zen5"),
+    (0x1A, 0xD0, 0xD7, "amd_zen5"),
+)
+_LINUX_UARCH_MODELS: dict[tuple[str, int, int], str] = {
+    **{("GenuineIntel", 6, model): cpu_id for cpu_id, models in _INTEL_FAMILY6.items() for model in models},
+    **{("AuthenticAMD", family, model): cpu_id for family, first, last, cpu_id in _AMD_MODEL_RANGES
+       for model in range(first, last + 1)},
+}
+# (implementer, part) from /proc/cpuinfo: Linux arch/arm64/include/asm/cputype.h.
+_LINUX_ARM_PARTS: dict[tuple[int, int], str] = {
+    (0x41, 0xD08): "arm_cortex_a72",
+    (0x41, 0xD0B): "arm_cortex_a76",
+    (0x41, 0xD0C): "arm_neoverse_n1",
+    (0x41, 0xD40): "arm_neoverse_v1",
+    (0x41, 0xD49): "arm_neoverse_n2",
+    (0x6D, 0xD49): "arm_neoverse_n2",
+    (0x41, 0xD4F): "arm_neoverse_v2",
+}
+# Exact product names whose profile already describes that SKU.
+_EXACT_PRODUCTS = {
+    "amd ryzen 7 7700x 8-core processor": "amd_zen4",
+    "amd ryzen 7 9700x 8-core processor": "amd_zen5",
+    "intel(r) core(tm) i7-8809g cpu @ 3.10ghz": "intel_kabylake",
+    "11th gen intel(r) core(tm) i7-1165g7 @ 2.80ghz": "intel_tigerlake",
+    "nvidia grace": "neoverse_v2",
+    "aws graviton4": "graviton4",
+}
+_UARCH_LEVEL_PROFILES = frozenset(_LINUX_UARCH_MODELS.values()) | frozenset(_LINUX_ARM_PARTS.values())
 
 
 def _linux_cpuinfo() -> dict[str, str]:
@@ -530,6 +755,54 @@ def _linux_cpuinfo() -> dict[str, str]:
             if sep:
                 info.setdefault(key.strip().lower(), value.strip())
     return info
+
+
+def _linux_arm_cores() -> set[tuple[int, int]]:
+    """Every distinct (implementer, part) on the host; empty when not reported."""
+    cores: set[tuple[int, int]] = set()
+    implementer: int | None = None
+    try:
+        with open("/proc/cpuinfo", encoding="utf-8") as f:
+            for line in f:
+                key, _, value = line.partition(":")
+                key = key.strip().lower()
+                if key == "cpu implementer":
+                    implementer = int(value.strip(), 16)
+                elif key == "cpu part" and implementer is not None:
+                    cores.add((implementer, int(value.strip(), 16)))
+    except (OSError, ValueError):
+        return set()
+    return cores
+
+
+# Profile extension names -> /proc/cpuinfo flags. AMX and AVX512FP16 are omitted:
+# compilers do not emit them for ordinary code, and older kernels do not list them.
+_CPUINFO_FLAGS = {
+    "AVX2": "avx2", "FMA": "fma", "BMI1": "bmi1", "BMI2": "bmi2", "AVX512F": "avx512f", "AVX512BW": "avx512bw",
+    "AVX512DQ": "avx512dq", "AVX512VL": "avx512vl", "AVX512VBMI": "avx512vbmi", "AVX512VBMI2": "avx512_vbmi2",
+    "GFNI": "gfni", "VAES": "vaes", "VPCLMULQDQ": "vpclmulqdq",
+}
+
+
+def _missing_vector_flags(cpu_id: str, cpuinfo: dict[str, str]) -> list[str]:
+    """Vector features the profile generates code for but this host does not expose."""
+    if "flags" not in cpuinfo:
+        return []
+    flags = set(cpuinfo["flags"].split())
+    needed = [_CPUINFO_FLAGS[name] for name in CPU_PROFILES[cpu_id].simd_extensions if name in _CPUINFO_FLAGS]
+    return [flag for flag in needed if flag not in flags]
+
+
+def _cpu_list(path: Path) -> set[int]:
+    """Parse a sysfs CPU list such as ``0-7,16``; empty if absent or malformed."""
+    cpus: set[int] = set()
+    try:
+        for part in path.read_text().strip().split(","):
+            first, _, last = part.partition("-")
+            cpus.update(range(int(first), int(last or first) + 1))
+    except (OSError, ValueError):
+        return set()
+    return cpus
 
 
 def _sysfs_int(path: Path) -> int | None:
@@ -561,7 +834,11 @@ def _sysfs_cache_kb(cpu_dir: Path, level: int, kind: str | None) -> int | None:
 def _overlay_host_topology(profile: CPUProfile, sysfs_root: Path = Path("/sys/devices/system/cpu")) -> CPUProfile:
     """Replace SKU-dependent fields with this host's sysfs values where readable."""
     updates: dict[str, Any] = {}
-    cpu0 = sysfs_root / "cpu0"
+    notes: list[str] = []
+    # Hybrid Intel hosts list their P-cores under the `cpu_core` PMU; every other
+    # core, whatever its PMU is called, is an efficiency core.
+    performance = _cpu_list(sysfs_root.parent.parent / "cpu_core" / "cpus")
+    cpu0 = sysfs_root / f"cpu{min(performance) if performance else 0}"
     for field_name, level, kind in (("l1i_kb", 1, "Instruction"), ("l1d_kb", 1, "Data"), ("l2_kb", 2, None)):
         value = _sysfs_cache_kb(cpu0, level, kind)
         if value:
@@ -569,26 +846,51 @@ def _overlay_host_topology(profile: CPUProfile, sysfs_root: Path = Path("/sys/de
     l3 = _sysfs_cache_kb(cpu0, 3, None)
     if l3:
         updates["l3_or_slc_mb"] = round(l3 / 1024.0, 3)
+    modeled: dict[str, Any] = {}
+    if not l3 and updates.get("l2_kb", 0) > profile.l3_or_slc_mb * 1024.0:
+        # Keep the modeled tiers ordered; this is not a measured L3.
+        modeled["l3_or_slc_mb"] = round(updates["l2_kb"] / 1024.0, 3)
+        notes.append("This host reports no L3; that tier is modeled at the L2 capacity.")
     line = _sysfs_int(cpu0 / "cache" / "index0" / "coherency_line_size")
     if line:
         updates["cache_line_bytes"] = line
-    cores = set()
+    # One entry per SMT sibling group. Arm firmware may restart core_id in each
+    # cluster, so siblings identify a core more reliably than (package, core_id).
+    cores: set[Any] = set()
+    e_cores: set[Any] = set()
     for cpu in sysfs_root.glob("cpu[0-9]*"):
         package = _sysfs_int(cpu / "topology" / "physical_package_id")
         core = _sysfs_int(cpu / "topology" / "core_id")
-        if package is not None and core is not None:
-            cores.add((package, core))
-    if cores:
+        siblings = _cpu_list(cpu / "topology" / "thread_siblings_list")
+        identity = min(siblings) if siblings else (package, core) if None not in (package, core) else None
+        if identity is not None:
+            (e_cores if performance and int(cpu.name[3:]) not in performance else cores).add(identity)
+    if cores and (performance or not profile.e_cores):
         updates["p_cores"] = len(cores)
-        updates["e_cores"] = 0
+        updates["e_cores"] = len(e_cores)
+    elif cores:
+        notes.append(f"This host exposes {len(cores)} cores without their type, so the P/E split stays a model assumption.")
+    # Only drivers that report the boost limit here; acpi-cpufreq may report the base clock.
+    try:
+        driver = (cpu0 / "cpufreq" / "scaling_driver").read_text().strip()
+    except OSError:
+        driver = ""
+    if driver == "intel_pstate" or driver.startswith("amd-pstate") or driver.startswith("amd_pstate"):
+        # Favored cores can boost higher than others; E-cores are not modeled.
+        speeds = [_sysfs_int(cpu / "cpufreq" / "cpuinfo_max_freq") or 0 for cpu in sysfs_root.glob("cpu[0-9]*")
+                  if not performance or int(cpu.name[3:]) in performance]
+        if max(speeds, default=0) > 0:
+            updates["peak_ghz"] = round(max(speeds) / 1e6, 3)
     if not updates:
         return profile
     return replace(
         profile,
-        **updates,
+        **updates, **modeled,
         host_measured_fields=tuple(sorted(updates)),
-        model_notes=(*profile.model_notes,
-                     "Core count and cache capacities were read from this host's sysfs (VM shapes may differ from bare-metal SKUs)."),
+        # A value read from this host is no longer the product page's claim.
+        specification_fields=tuple(name for name in profile.specification_fields if name not in updates),
+        model_notes=(*profile.model_notes, *notes,
+                     "Core count, cache capacities and any driver-reported peak clock were read from this host's sysfs (VM shapes may differ from bare-metal SKUs)."),
     )
 
 
@@ -620,22 +922,32 @@ def detect_local_cpu_id() -> str:
         except OSError as exc:
             raise ValueError(f"Cannot detect local CPU profile: {exc}") from exc
         brand = (cpuinfo.get("model name") or cpuinfo.get("hardware") or "").lower()
+        if brand in _EXACT_PRODUCTS:
+            return _checked_vector_support(_EXACT_PRODUCTS[brand], cpuinfo)
         try:
             identity = (cpuinfo.get("vendor_id", ""), int(cpuinfo.get("cpu family", "")), int(cpuinfo.get("model", "")))
         except ValueError:
             identity = None
         if identity in _LINUX_UARCH_MODELS:
-            return _LINUX_UARCH_MODELS[identity]
-    products = {
-        "amd ryzen 7 7700x 8-core processor": "amd_zen4",
-        "amd ryzen 7 9700x 8-core processor": "amd_zen5",
-        "intel(r) core(tm) i7-8809g cpu @ 3.10ghz": "intel_kabylake",
-        "nvidia grace": "neoverse_v2",
-        "aws graviton4": "graviton4",
-    }
-    if brand in products:
-        return products[brand]
+            return _checked_vector_support(_LINUX_UARCH_MODELS[identity], cpuinfo)
+        if "cpu part" in cpuinfo and platform.machine().lower() in ("aarch64", "arm64"):
+            # Mixed-core Arm hosts have no single model, so they stay unsupported.
+            arm_cores = _linux_arm_cores()
+            if len(arm_cores) == 1:
+                core = next(iter(arm_cores))
+                if core in _LINUX_ARM_PARTS:
+                    return _LINUX_ARM_PARTS[core]
+            brand = brand or "arm " + ",".join(f"{i:#x}/{p:#x}" for i, p in sorted(arm_cores))
     raise ValueError(f"Unsupported local CPU {brand or 'unknown'!r}; select an explicit CPU model")
+
+
+def _checked_vector_support(cpu_id: str, cpuinfo: dict[str, str]) -> str:
+    missing = _missing_vector_flags(cpu_id, cpuinfo)
+    if missing:
+        raise ValueError(
+            f"Unsupported local CPU configuration: {cpu_id} code generation needs {', '.join(missing)}, which this "
+            f"host does not expose (fused off or masked by a hypervisor); set {_CPU_PROFILE_ENV} to choose a model")
+    return cpu_id
 
 
 def _apple_family_profile(cpu_id: str) -> CPUProfile:
@@ -667,8 +979,20 @@ def _local_profile() -> CPUProfile:
     if cpu_id not in CPU_PROFILES and platform.system().lower() == "darwin":
         return _apple_family_profile(cpu_id)
     profile = CPU_PROFILES[cpu_id]
+    # Notes on a product profile (one with sourced SKU facts) describe that product.
+    product_notes = profile.model_notes if _UARCH_NOTE not in profile.model_notes and profile.sources else ()
     if cpu_id in _UARCH_LEVEL_PROFILES and platform.system().lower() == "linux":
         profile = _overlay_host_topology(profile)
+        try:
+            brand = _linux_cpuinfo().get("model name", "")
+        except OSError:
+            brand = ""
+        if _EXACT_PRODUCTS.get(brand.lower()) != cpu_id:
+            # The profile's product facts describe another SKU of this microarchitecture.
+            profile = replace(profile, display_name=f"{brand} [{cpu_id} model]" if brand else profile.display_name,
+                              specification_fields=(), sources=(),
+                              model_notes=tuple(note for note in profile.model_notes if note not in product_notes)
+                              + (() if _UARCH_NOTE in profile.model_notes else (_UARCH_NOTE, _ASSUMED_NOTE)))
     return profile
 
 

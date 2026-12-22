@@ -35,6 +35,7 @@ import tempfile
 import time
 from typing import Any, Iterable
 
+from .install_hints import install_command
 from .hotspot import HotspotEntry, HotspotReport, _compute_amdahl, demangle_symbols, short_symbol_leaf
 from .profiler import exec_with_counters, safe_unlink_regular
 from .sampled_code import (
@@ -147,8 +148,14 @@ def perf_capabilities(perf: str) -> dict[str, Any]:
         detail = first
     except (OSError, subprocess.SubprocessError) as error:
         detail = str(error)
+    try:
+        usage = subprocess.run([perf, "record", "-h"], capture_output=True, text=True, timeout=20)
+        user_callchains = "--user-callchains" in usage.stdout + usage.stderr
+    except (OSError, subprocess.SubprocessError):
+        user_callchains = False
     return {
         "perf": perf,
+        "user_callchains": user_callchains,
         "hardware_cycles": hardware,
         "event": f"cycles{suffix}" if hardware else f"cpu-clock{suffix}",
         "user_only": user_only,
@@ -202,7 +209,7 @@ def record_command(
     warnings: list[str] = []
     perf = find_perf()
     if perf is None:
-        raise RuntimeError("Linux `perf` not found; install linux-tools (perf) or set CPU_XRAY_PERF")
+        raise RuntimeError(f"Linux `perf` not found ({install_command('perf')}); or set CPU_XRAY_PERF")
     caps = perf_capabilities(perf)
     command = [perf, "record", "-q", "-e", caps["event"], "-F", str(frequency), "-o", str(output)]
     if call_graph in ("dwarf", "auto"):
@@ -211,6 +218,11 @@ def record_command(
         command += ["-g"]
     elif call_graph != "none":
         raise ValueError("call_graph must be auto, dwarf, fp or none")
+    if call_graph != "none" and caps["user_only"] and caps.get("user_callchains"):
+        # Recent kernels refuse unprivileged call chains unless kernel frames are
+        # explicitly excluded from them, even when the event is already `:u`.
+        # Older perf rejects the option, and does not need it.
+        command += ["--user-callchains"]
     if warmup_seconds > 0:
         command += ["--delay", str(max(1, int(round(warmup_seconds * 1000))))]
     command += ["--", *argv]
@@ -264,7 +276,7 @@ def record_command(
 def run_perf_script(data: Path, *, timeout_s: float = 600.0) -> str:
     perf = find_perf()
     if perf is None:
-        raise RuntimeError("Linux `perf` not found; install linux-tools (perf) or set CPU_XRAY_PERF")
+        raise RuntimeError(f"Linux `perf` not found ({install_command('perf')}); or set CPU_XRAY_PERF")
     result = subprocess.run(
         [perf, "script", "-i", str(data), "-F", "pid,tid,time,period,event,ip,sym,dso",
          "--show-mmap-events", "--no-inline"],
@@ -892,7 +904,7 @@ def discover_hotspots_perf(
         return HotspotReport(mode="perf", total_weight=0.0, weight_unit="samples", exec_counters=counters,
                              warnings=[f"Target command exited with code {counters.exit_code}"])
     if find_perf() is None:
-        warnings.append("Linux `perf` not found; install linux-tools (perf) or set CPU_XRAY_PERF. "
+        warnings.append(f"Linux `perf` not found ({install_command('perf')}); or set CPU_XRAY_PERF. "
                         "Returning whole-process counters only.")
         return HotspotReport(mode="counters_only", total_weight=0.0, weight_unit="samples",
                              exec_counters=counters, warnings=warnings)
@@ -1143,7 +1155,7 @@ def discover_hot_instructions_perf(
         report.exec_counters = counters
         return report
     if find_perf() is None:
-        report = _unavailable("PERF_UNAVAILABLE: install linux-tools (perf) or set CPU_XRAY_PERF.")
+        report = _unavailable(f"PERF_UNAVAILABLE: {install_command('perf')}, or set CPU_XRAY_PERF.")
         report.exec_counters = counters
         return report
     with tempfile.TemporaryDirectory(prefix="cpu-xray-perf-") as temporary:

@@ -364,6 +364,36 @@ static void read_cpuinfo_brand(char *brand, size_t cap) {
     fclose(f);
 }
 
+static int parse_cpu_list(const char *text, cpu_set_t *set);
+
+/* Physical cores, counting each SMT sibling group once; only P-cores on hybrid
+   Intel hosts. Falls back to logical CPUs when sysfs topology is unreadable. */
+static long physical_core_count(long logical) {
+    long ncpu = sysconf(_SC_NPROCESSORS_CONF), cores = 0;
+    cpu_set_t performance;
+    int hybrid = 0;
+    FILE *pmu = fopen("/sys/devices/cpu_core/cpus", "r");
+    if (pmu) {
+        char list[1024];
+        if (fgets(list, sizeof(list), pmu)) {
+            list[strcspn(list, "\n")] = '\0';
+            hybrid = parse_cpu_list(list, &performance) == 0;
+        }
+        fclose(pmu);
+    }
+    for (long i = 0; i < ncpu; i++) {
+        if (hybrid && (i >= CPU_SETSIZE || !CPU_ISSET((int)i, &performance))) continue;
+        char path[128];
+        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%ld/topology/thread_siblings_list", i);
+        FILE *f = fopen(path, "r");
+        if (!f) continue; /* offline CPUs have no topology */
+        long first = -1;
+        if (fscanf(f, "%ld", &first) == 1 && first == i) cores++;
+        fclose(f);
+    }
+    return cores > 0 ? cores : (logical > 0 ? logical : 1);
+}
+
 /* Per-CPU cache size in bytes from sysfs (level 1 Data/Instruction, 2, 3). */
 static int64_t sysfs_cache_bytes(int level, const char *kind) {
     for (int index = 0; index < 16; index++) {
@@ -485,7 +515,7 @@ static int cmd_host_info(void) {
         ",\"task_clock_available\":%s,\"counter_source\":\"%s\"}\n",
         brand,
         mem_bytes,
-        ncores > 0 ? ncores : 1,
+        physical_core_count(ncores),
         homogeneous == 1 ? "0" : "null",
         homogeneous == 0 ? "true" : (homogeneous == 1 ? "false" : "null"),
         affinity_cpus,

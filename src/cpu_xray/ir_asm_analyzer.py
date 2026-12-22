@@ -1998,7 +1998,8 @@ def analyze_ir_function(
 # Native Assembly Extraction & `llvm-mca` Inner-Loop Simulation
 # ---------------------------------------------------------------------------
 
-_ASM_LABEL_DEF_RE = re.compile(r"^([A-Za-z0-9_$.]+):\s*(?:[;#@].*)?$")
+# ELF AArch64 comments start with `//`; Mach-O AArch64 with `;`; x86 with `#`.
+_ASM_LABEL_DEF_RE = re.compile(r"^([A-Za-z0-9_$.]+):\s*(?:(?://|[;#@]).*)?$")
 
 
 def _extract_asm_functions(asm_txt: str) -> dict[str, list[str]]:
@@ -2080,8 +2081,8 @@ def disassemble_binary_symbol(binary_path: str | Path, target_fn: str) -> tuple[
     return matched, asm_lines, isa
 
 
-_ASM_BB_LABEL_RE = re.compile(r"^(LBB\w+|\.LBB\w+):\s*(?:[;#@](.*))?$")
-_ASM_BB_COMMENT_RE = re.compile(r"^[;#]\s*%bb\.(\d+):\s*(?:[;#](.*))?$")
+_ASM_BB_LABEL_RE = re.compile(r"^(LBB\w+|\.LBB\w+):\s*(?:(?://|[;#@])(.*))?$")
+_ASM_BB_COMMENT_RE = re.compile(r"^(?://|[;#])\s*%bb\.(\d+):\s*(?:(?://|[;#])(.*))?$")
 _ASM_LOOP_HDR_REF_RE = re.compile(r"Header=BB(\d+_\d+)")
 _ASM_THIS_HDR_RE = re.compile(r"=>This (?:Inner )?Loop Header:\s*Depth=(\d+)")
 

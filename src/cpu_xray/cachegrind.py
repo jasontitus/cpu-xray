@@ -29,6 +29,7 @@ import subprocess
 import tempfile
 from typing import Any
 from .sinks import stdout_sink
+from .install_hints import install_command
 
 EVENT_ORDER = ("Ir", "I1mr", "ILmr", "Dr", "D1mr", "DLmr", "Dw", "D1mw", "DLmw", "Bc", "Bcm", "Bi", "Bim")
 
@@ -142,7 +143,7 @@ def simulate_command(argv: list[str], *, cwd: str | Path | None = None, top_k: i
     report = SimulationReport(available=False, command=list(argv))
     valgrind = find_valgrind()
     if valgrind is None:
-        report.unavailable_reason = "valgrind is not installed (apt install valgrind)"
+        report.unavailable_reason = f"valgrind is not installed ({install_command('valgrind')})"
         return report
     with tempfile.TemporaryDirectory(prefix="cpu-xray-cachegrind-") as temporary:
         output = Path(temporary) / "cachegrind.out"
@@ -638,7 +639,7 @@ def callgrind_command(argv: list[str], *, cwd: str | Path | None = None, timeout
     """
     valgrind = find_valgrind()
     if valgrind is None:
-        return None, "valgrind is not installed (apt install valgrind)", None
+        return None, f"valgrind is not installed ({install_command('valgrind')})", None
     with tempfile.TemporaryDirectory(prefix="cpu-xray-callgrind-") as temporary:
         command = [valgrind, "--tool=callgrind", f"--callgrind-out-file={temporary}/callgrind.out.%p",
                    "--compress-strings=no", "--compress-pos=no", "--separate-recs=1", "--trace-children=yes",

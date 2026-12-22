@@ -227,7 +227,7 @@ class CPUDetectionTests(unittest.TestCase):
 
     def test_unknown_cpu_still_fails_closed(self):
         with self.assertRaisesRegex(ValueError, "Unsupported local CPU"):
-            self.detect("AuthenticAMD", 23, 49, "AMD EPYC 7742 64-Core Processor")
+            self.detect("AuthenticAMD", 21, 2, "AMD FX(tm)-8350 Eight-Core Processor")
 
     def test_sysfs_topology_overlay_is_labelled(self):
         with tempfile.TemporaryDirectory() as d:

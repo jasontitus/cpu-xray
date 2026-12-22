@@ -22,6 +22,7 @@ import tempfile
 from typing import Any
 
 from .cachegrind import find_valgrind
+from .install_hints import install_command
 
 _ALLOCATOR = re.compile(
     r"^(?:malloc|calloc|realloc|reallocarray|free|memalign|posix_memalign|aligned_alloc|valloc|pvalloc|"
@@ -124,7 +125,7 @@ def profile_memory(argv: list[str], *, cwd: str | Path | None = None, stdin_path
         }
     valgrind = find_valgrind()
     if valgrind is None:
-        report["unavailable_reason"] = "valgrind is not installed (apt install valgrind)"
+        report["unavailable_reason"] = f"valgrind is not installed ({install_command('valgrind')})"
         return report
     stdin_handle = None
     with tempfile.TemporaryDirectory(prefix="cpu-xray-dhat-") as temporary:

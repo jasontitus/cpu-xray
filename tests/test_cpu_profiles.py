@@ -60,9 +60,9 @@ class Zen3ProfileTests(unittest.TestCase):
     def test_unknown_amd_cpuid_still_fails_closed(self):
         info = {
             "vendor_id": "AuthenticAMD",
-            "cpu family": "23",
-            "model": "49",
-            "model name": "AMD EPYC 7742 64-Core Processor",
+            "cpu family": "21",
+            "model": "2",
+            "model name": "AMD FX(tm)-8350 Eight-Core Processor",
         }
         with mock.patch.object(cpu_profiles, "_linux_cpuinfo", return_value=info), \
                 mock.patch.object(cpu_profiles.platform, "system", return_value="Linux"):
