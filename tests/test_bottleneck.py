@@ -1,6 +1,7 @@
 """Measured bottleneck evidence: parsing, idiom detection and advice."""
 from __future__ import annotations
 
+import collections
 import os
 from pathlib import Path
 import platform
@@ -94,6 +95,99 @@ class IdiomTests(unittest.TestCase):
         self.assertTrue(bottleneck._emulated_multiply_at(code, code.index(0x1080)))
         self.assertFalse(bottleneck._emulated_multiply_at(code, code.index(0x10c2)))
 
+    def _flagged(self, *lines):
+        text = "\n0000000000001000 <f>:\n" + "\n".join(
+            f"    {0x1000 + 4 * i:x}: {line}" for i, line in enumerate(lines)) + "\n"
+        return "emulated_multiply" in _scan(text, {0x1000: 1}, 1)
+
+    def test_product_tracking(self):
+        two = ("pmuludq\t%xmm3, %xmm0", "pmuludq\t%xmm3, %xmm1")
+        low = ("pshufd\t$0xe8, %xmm0, %xmm0", "pshufd\t$0xe8, %xmm1, %xmm1")
+        self.assertTrue(self._flagged(*two, *low))
+        self.assertTrue(self._flagged(*two, "movdqa\t%xmm0, (%rdi)", *low))
+        self.assertTrue(self._flagged(*two, "movdqa\t%xmm0, %xmm5", "pshufd\t$0xe8, %xmm5, %xmm0", low[1]))
+        # One multiply is not the idiom, and narrowing other data is not a low half.
+        self.assertFalse(self._flagged(two[0], "pshufd\t$0xe8, %xmm0, %xmm1", "pshufd\t$0xe8, %xmm0, %xmm2"))
+        self.assertFalse(self._flagged(*two, "pshufd\t$0xe8, %xmm6, %xmm6", "pshufd\t$0xe8, %xmm7, %xmm7"))
+        self.assertFalse(self._flagged(*two, "shufps\t$0x88, %xmm6, %xmm7"))
+        self.assertFalse(self._flagged(*two, "paddq\t%xmm6, %xmm0", "paddq\t%xmm6, %xmm1", *low))
+        for high in ("pshufd\t$0xf5, %xmm0, %xmm2", "pshufd\t$0xd, %xmm0, %xmm2", "pshufd\t$0xed, %xmm0, %xmm2",
+                     "shufps\t$0xdd, %xmm1, %xmm0", "psrlq\t$0x20, %xmm0", "psllq\t$0x20, %xmm0",
+                     "psrldq\t$0x4, %xmm0", "pslldq\t$0x4, %xmm0"):
+            with self.subTest(high=high):
+                self.assertFalse(self._flagged(*two, high, *low, *two, *low))
+
+    def test_loops_stay_in_one_function_and_the_innermost_wins(self):
+        code = bottleneck._Disassembly("""
+0000000000001000 <f>:
+    1000: nop
+    1001: nop
+    1002: jne\t0x1001
+    1004: jne\t0x1000
+0000000000001006 <g>:
+    1006: nop
+    1007: jne\t0x1000
+""")
+        self.assertEqual(code.innermost_loop(1), (1, 2))
+        self.assertEqual(code.innermost_loop(0), (0, 3))
+        self.assertIsNone(code.innermost_loop(5))
+
+    def test_baseline_claim_needs_most_of_the_time(self):
+        scan = {"legacy_sse": True, "beyond_baseline": False}
+        self.assertEqual(bottleneck.code_advice({**scan, "executable_share": 0.4}, cpu_has_avx=True), [])
+        self.assertEqual(len(bottleneck.code_advice({**scan, "executable_share": 0.6}, cpu_has_avx=True)), 1)
+
+    def test_bmi_is_not_baseline(self):
+        for name in ("blsiq", "blsmskl", "bextrq", "shlxq", "mulxq", "andnl"):
+            self.assertTrue(bottleneck._uses_modern_isa(name, "%rax, %rcx"), name)
+        self.assertFalse(bottleneck._uses_modern_isa("tzcntq", "%rax, %rcx"))  # also `rep bsf`
+
+    LOW_LOOPS = {
+        "mul": "d[i] = a[i] * b[i]",
+        "scale": "d[i] = a[i] * 2654435761u",
+        "poly": "d[i] = (a[i] * 31u + b[i]) * 17u",
+    }
+    OTHER_LOOPS = {
+        "high": "d[i] = ((u64)a[i] * b[i]) >> 32",
+        "fixed15": "d[i] = ((u64)a[i] * b[i] + 16384) >> 15",
+        "carry": "d[i] = ((u64)a[i] * b[i] + d[i]) >> 32",
+        "blend": "d[i] = ((u64)a[i] * t + (u64)b[i] * (65536 - t)) >> 16",
+        "weights": "d[i] = ((u64)a[i] * 3000000000u + (u64)b[i] * 1000000000u) >> 32",
+        "signed16": "d[i] = ((long long)(int)a[i] * (int)b[i]) >> 16",
+        "high64": "d[i] = (x[i] * y[i]) >> 32",
+        "widen": "x[i] = (u64)a[i] * b[i]; d[i] = (u32)y[i]",
+        "sum": "s += (u64)a[i] * b[i]; d[i] = (u32)y[i]",
+        "fold": "u64 m = (u64)a[i] * b[i]; d[i] = (u32)m ^ (u32)(m >> 32)",
+        "tenth": "d[i] = a[i] / 10",
+    }
+
+    @unittest.skipUnless(platform.machine() == "x86_64", "x86-64 code")
+    def test_compiled_loops(self):
+        objdump = bottleneck._binary_tool("objdump")
+        compilers = [name for name in ("gcc", "clang") if shutil.which(name)]
+        if not objdump or not compilers:
+            self.skipTest("compiler and objdump required")
+        loops = {**self.LOW_LOOPS, **self.OTHER_LOOPS}
+        source = "typedef unsigned u32; typedef unsigned long long u64;\n" + "".join(
+            f"u64 {name}(u32 *restrict d, const u32 *restrict a, const u32 *restrict b, u64 *restrict x, "
+            f"const u64 *restrict y, u32 t, long n) {{ u64 s = 0; for (long i = 0; i < n; i++) {{ {body}; }} "
+            "return s; }\n" for name, body in loops.items())
+        with tempfile.TemporaryDirectory() as tmp:
+            path, obj = Path(tmp) / "loops.c", Path(tmp) / "loops.o"
+            path.write_text(source)
+            for compiler in compilers:
+                for flags in (["-O2"], ["-O3"], ["-O3", "-mssse3"], ["-O3", "-msse4.1"], ["-O3", "-funroll-loops"]):
+                    subprocess.run([compiler, "-std=gnu11", "-c", *flags, str(path), "-o", str(obj)], check=True)
+                    text = subprocess.run([objdump, "-d", "--no-show-raw-insn", str(obj)], check=True,
+                                          capture_output=True, text=True).stdout
+                    code = bottleneck._Disassembly(text)
+                    flagged = {code.symbols[i] for i in range(len(code.addresses))
+                               if bottleneck._emulated_multiply_at(code, i)}
+                    emulated = {code.symbols[i] for i, name in enumerate(code.mnemonics) if name == "pmuludq"}
+                    with self.subTest(compiler=compiler, flags=flags):
+                        self.assertEqual(flagged & set(self.OTHER_LOOPS), set())
+                        self.assertEqual(flagged & set(self.LOW_LOOPS), emulated & set(self.LOW_LOOPS))
+
     def test_window_does_not_cross_functions(self):
         self.assertFalse(bottleneck._emulated_multiply_at(self.code, self.code.index(0x2000)))
 
@@ -152,6 +246,33 @@ class CounterTests(unittest.TestCase):
         branches = " ".join(bottleneck.counter_advice({"bad_spec_share": 0.2, "branch_mpki": 5.0}))
         self.assertIn("mispredicted branches", branches)
 
+    def test_counted_clears_decide(self):
+        def advice(**summary):
+            return " ".join(bottleneck.counter_advice(summary))
+        # False sharing beside a few hard branches: neither prefetching nor the branches are the fix.
+        text = advice(bad_spec_share=0.19, branch_mpki=3.5, clear_mpki=3.0, l2_miss_stall_share=0.15)
+        self.assertIn("3.0 machine clears", text)
+        self.assertNotIn("can recover", text)
+        self.assertNotIn("branchless", text)
+        # Clears are named even when slots were not counted.
+        self.assertIn("machine clears", advice(clear_mpki=3.0))
+        text = advice(bad_spec_share=0.19, branch_mpki=9.0, clear_mpki=1.5, l2_miss_stall_share=0.15)
+        self.assertNotIn("machine clears", text)
+        self.assertIn("can recover", text)
+        self.assertIn("9.0 mispredicted branches", text)
+        self.assertEqual(advice(bad_spec_share=0.19, branch_mpki=0.1, clear_mpki=0.1), "")
+        self.assertEqual(bottleneck.summarize_counters(
+            {"instructions": 1000.0, "machine_clears.count": 2.0})["clear_mpki"], 2.0)
+
+    def test_thresholds(self):
+        for summary, words in (({"fe_bound_share": 0.25}, "instruction fetch"),
+                               ({"l2_miss_stall_share": 0.12}, "prefetching"),
+                               ({"be_bound_share": 0.4, "l2_miss_stall_share": 0.05}, "dependency chains")):
+            self.assertIn(words, " ".join(bottleneck.counter_advice(summary)))
+        self.assertEqual(bottleneck.counter_advice(
+            {"fe_bound_share": 0.15, "l2_miss_stall_share": 0.05, "be_bound_share": 0.3, "bad_spec_share": 0.1,
+             "branch_mpki": 5.0}), [])
+
     def test_uncounted_mispredicts_support_no_claim(self):
         self.assertEqual(bottleneck.counter_advice({"bad_spec_share": 0.3}), [])
 
@@ -177,6 +298,32 @@ class ReportTests(unittest.TestCase):
         text = "\n".join(bottleneck.render_bottleneck({"available": False, "reason": "no perf"}))
         self.assertIn("Unavailable: no perf", text)
         self.assertEqual(bottleneck.render_bottleneck(None), [])
+
+    def test_nothing_to_report_is_said(self):
+        text = "\n".join(bottleneck.render_bottleneck({"available": True, "counters": {}}))
+        self.assertIn("do not identify a limiting factor", text)
+
+    def test_samples_outside_the_executable_are_not_attributed(self):
+        from cpu_xray import linux_perf
+        exe, other = Path("/x/exe"), Path("/x/libother.so")
+        mappings = {0x1000: SimpleNamespace(path=str(exe)), 0x2000: SimpleNamespace(path=str(other))}
+        index = SimpleNamespace(find=lambda pid, ip, when: mappings.get(ip))
+        samples = [SimpleNamespace(pid=1, time_ns=0, period=5, frames=[SimpleNamespace(ip=ip)])
+                   for ip in (0x1000, 0x2000, 0x3000)]
+        with mock.patch.object(linux_perf, "_MappingIndex", return_value=index), \
+                mock.patch.object(linux_perf, "_same_file", side_effect=lambda path, target: path == str(target)), \
+                mock.patch.object(linux_perf, "_object_address", side_effect=lambda mapping, metadata, ip: ip):
+            self.assertEqual(dict(bottleneck._addresses_in(samples, [], exe, None)), {0x1000: 5})
+
+    def test_mispredicts_are_charged_to_the_project_line(self):
+        from cpu_xray import linux_perf
+        def frame(function, line):
+            return SimpleNamespace(function=function, file="a.rs", line=line)
+        chains = {1: [frame("core", 1), frame("mine", 7)], 2: [frame("core", 1), frame("rare", 9)]}
+        with mock.patch.object(linux_perf, "_symbolize", return_value=chains), \
+                mock.patch.object(linux_perf, "_inline_project_index", return_value=1):
+            sites = bottleneck._mispredict_sites(collections.Counter({1: 98, 2: 2}), 100, Path("x"), 6)
+        self.assertEqual(sites, [{"function": "mine", "source": "a.rs:7", "share": 0.98}])
 
     def test_failure_never_fails_the_hunt(self):
         with mock.patch.object(autopilot, "measure_bottleneck", side_effect=ZeroDivisionError("x")):

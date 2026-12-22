@@ -34,7 +34,7 @@ from .profiler import safe_unlink_regular
 from .sinks import stdout_sink
 
 _TOPDOWN = ("topdown-retiring", "topdown-bad-spec", "topdown-fe-bound", "topdown-be-bound")
-_COUNTERS = ("cycles", "instructions", "branch-misses")
+_COUNTERS = ("cycles", "instructions", "branch-misses", "machine_clears.count")
 # Cycles with no uop executed while a load was outstanding past the named level.
 _INTEL_STALLS = ("cycle_activity.stalls_l2_miss", "cycle_activity.stalls_l3_miss")
 
@@ -178,6 +178,8 @@ def summarize_counters(values: dict[str, float]) -> dict[str, Any]:
     instructions = values.get("instructions", 0.0)
     if instructions > 0 and "branch-misses" in values:
         summary["branch_mpki"] = values["branch-misses"] / instructions * 1000.0
+    if instructions > 0 and "machine_clears.count" in values:
+        summary["clear_mpki"] = values["machine_clears.count"] / instructions * 1000.0
     return summary
 
 
@@ -186,11 +188,17 @@ def counter_advice(summary: dict[str, Any]) -> list[str]:
     stalls = summary.get("l2_miss_stall_share")
     mispredicts = summary.get("branch_mpki")  # None when it was not counted
     bad_speculation = summary.get("bad_spec_share", 0.0) >= _BAD_SPEC_SHARE
-    machine_clears = bad_speculation and mispredicts is not None and mispredicts < _MIN_BRANCH_MPKI
+    clears = summary.get("clear_mpki")  # None when it was not counted
+    if clears is not None:
+        machine_clears = clears >= _MIN_BRANCH_MPKI and clears >= 0.5 * (mispredicts or 0.0)
+        cause = f"{clears:.1f} machine clears per 1000 instructions"
+    else:
+        machine_clears = bad_speculation and mispredicts is not None and mispredicts < _MIN_BRANCH_MPKI
+        cause = (f"{summary.get('bad_spec_share', 0.0):.0%} of slots are bad speculation with few mispredicted "
+                 "branches, which suggests machine clears")
     if machine_clears:
         advice.append(
-            f"{summary['bad_spec_share']:.0%} of slots are bad speculation, but branches are rarely mispredicted: "
-            "suspect machine clears, for example threads writing to the same cache line."
+            f"{cause}: look for threads writing to the same cache line, or loads that overtake a conflicting store."
             + (" The L2 stalls may then be coherence misses, which prefetching does not help."
                if stalls is not None and stalls >= _STALL_SHARE else ""))
     elif stalls is not None and stalls >= _STALL_SHARE:
@@ -201,9 +209,10 @@ def counter_advice(summary: dict[str, Any]) -> list[str]:
         advice.append(
             f"{summary['be_bound_share']:.0%} of slots wait on the back end but only {stalls:.0%} of cycles on "
             "L2 misses: look for dependency chains, L1 latency and port limits. Prefetching is unlikely to help.")
-    if bad_speculation and mispredicts is not None and not machine_clears:
+    if bad_speculation and not machine_clears and (mispredicts or 0.0) >= _MIN_BRANCH_MPKI:
         advice.append(
-            f"{summary['bad_spec_share']:.0%} of slots are lost to bad speculation, mostly mispredicted branches. "
+            f"{summary['bad_spec_share']:.0%} of slots are lost to bad speculation, with {mispredicts:.1f} "
+            "mispredicted branches per 1000 instructions. "
             "Do not make a branch branchless when its result feeds the loop's own cursor or the next lookup: a "
             "predicted branch lets the next pass start early, a select makes it wait for the load.")
     if summary.get("fe_bound_share", 0.0) >= _FRONTEND_SHARE:
@@ -291,9 +300,9 @@ class _Disassembly:
 def _emulated_multiply_at(code: _Disassembly, position: int) -> bool:
     """SSE2 has no 32-bit low multiply, so compilers build one from two `pmuludq`
     (even and odd lanes) and keep the LOW half of each product. Keeping the high
-    half is division by a constant or a fixed-point multiply, and keeping whole
-    products is a widening multiply; neither is improved by scalar code, so
-    neither may match."""
+    half is division by a constant or a fixed-point multiply, and keeping or
+    summing whole products is a widening multiply; the advice for low multiplies
+    does not apply to those, so neither may match."""
     symbol = code.symbols[position]
     loop = code.innermost_loop(position)
     low, high = ((loop[0], loop[1] + 1) if loop
@@ -305,15 +314,18 @@ def _emulated_multiply_at(code: _Disassembly, position: int) -> bool:
             continue
         shuffle = re.match(r"\$(0x[0-9a-f]+)", operands) if mnemonic in ("pshufd", "shufps") else None
         control = int(shuffle.group(1), 16) if shuffle else None
+        registers = re.findall(r"%xmm\d+", operands)
+        # Only shuffles of a product count: the loop may also narrow other data.
         if mnemonic == "pmuludq":
             multiplies += 1
         elif (mnemonic, control) in (("pshufd", 0x08), ("pshufd", 0xE8)):
-            low_halves += 1
+            low_halves += bool(registers) and registers[0] in products
         elif (mnemonic, control) == ("shufps", 0x88):
-            low_halves += 2
+            low_halves += 2 * (len(registers) == 2 and products.issuperset(registers))
+        elif (mnemonic, control) == ("pshufd", 0xF5) and registers and registers[0] in products:
+            return False  # the odd lanes of a product are its high halves
         elif (mnemonic, control) in (("pshufd", 0x0D), ("pshufd", 0xED), ("shufps", 0xDD)):
             return False
-        registers = re.findall(r"%xmm\d+", operands)
         if not registers:
             continue
         target = registers[-1]  # AT&T order: the destination comes last
@@ -334,7 +346,8 @@ def _emulated_multiply_at(code: _Disassembly, position: int) -> bool:
 def _uses_modern_isa(mnemonic: str, operands: str) -> bool:
     """An instruction outside baseline x86-64: VEX/EVEX vector code or BMI."""
     return ((mnemonic.startswith("v") and "mm" in operands)
-            or mnemonic.rstrip("lq") in ("shrx", "shlx", "sarx", "rorx", "mulx", "andn", "bzhi", "pext", "pdep", "blsr"))
+            or mnemonic.rstrip("lq") in ("shrx", "shlx", "sarx", "rorx", "mulx", "andn", "bzhi", "pext", "pdep", "blsr",
+                                             "blsi", "blsmsk", "bextr"))
 
 
 def scan_hot_code(code: _Disassembly, weights: dict[int, int], total: int) -> dict[str, Any]:
@@ -371,8 +384,10 @@ def code_advice(scan: dict[str, Any], *, cpu_has_avx: bool) -> list[str]:
     if emulated:
         advice.append(
             f"{emulated['share']:.0%} of sampled cycles are in `{emulated['function']}`, in SSE2 code that emulates "
-            "a 32-bit low multiply (`pmuludq` pairs, then the low halves are shuffled together). Compare it with a "
-            "scalar build of the same loop, which was about 2x faster for XXH32, before adding wider SIMD.")
+            "a 32-bit low multiply (`pmuludq` pairs, then the low halves are shuffled together). If each lane "
+            "depends on its own previous value, as in a hash like XXH32, compare it with a scalar build (about 2x "
+            "faster there). If the elements are independent, SSE4.1 `pmulld` or AVX2 is the better fix, and scalar "
+            "code can be slower.")
     if cpu_has_avx and scan.get("executable_share", 0.0) >= _MIN_EXECUTABLE_SHARE \
             and scan["legacy_sse"] and not scan["beyond_baseline"]:
         advice.append(
@@ -539,6 +554,10 @@ def measure_bottleneck(argv: list[str], *, exe: Path, cwd: str | Path | None = N
                 if listing is not None:
                     report["code"] = scan_hot_code(listing, weights, sum(s.period for s in samples))
                     report["advice"] += code_advice(report["code"], cpu_has_avx=cpu_has_avx)
+                    if report["code"]["executable_share"] < _MIN_EXECUTABLE_SHARE:
+                        report["notes"].append(
+                            f"only {report['code']['executable_share']:.0%} of sampled cycles were matched to code in "
+                            "this executable; the rest may be in libraries, forked workers or assembly without sizes")
                     report["available"] = True
             else:
                 report["notes"].append(f"only {len(samples)} samples; the hot code was not inspected")
@@ -577,6 +596,8 @@ def render_bottleneck(report: dict[str, Any] | None) -> list[str]:
         ("stalled past L2", "l2_miss_stall_share"), ("stalled past L3", "l3_miss_stall_share")) if key in counters]
     if "branch_mpki" in counters:
         rest.append(f"{counters['branch_mpki']:.1f} mispredicts per 1000 instructions")
+    if counters.get("clear_mpki", 0.0) >= _MIN_BRANCH_MPKI:
+        rest.append(f"{counters['clear_mpki']:.1f} machine clears per 1000 instructions")
     if rest:
         lines.append("- **Counters:** " + ", ".join(rest))
     if report.get("mispredict_sites"):
@@ -584,5 +605,7 @@ def render_bottleneck(report: dict[str, Any] | None) -> list[str]:
             f"`{Path(site['source']).name}` in `{site['function']}` {site['share']:.0%}"
             for site in report["mispredict_sites"]))
     lines += [f"- {text}" for text in report.get("advice") or []]
+    if len(lines) == 2:
+        lines.append("- The available counters do not identify a limiting factor.")
     lines += [f"- **Note:** {text}" for text in report.get("notes") or []]
     return lines

@@ -2284,8 +2284,8 @@ def _check_cases(session: dict[str, Any], *, cand_exe: str, work_cwd: Path, stdi
 def _forensics_compiler_note(exe: Path, bottleneck: dict[str, Any]) -> str | None:
     if recorded_compiler(exe) != "gcc":
         return None
-    return ("The forensics below come from a clang rebuild of this function, but the release binary was built "
-            "with GCC, whose code can differ."
+    return ("The forensics below come from a clang rebuild of this function, but the release binary appears "
+            "to be built with GCC, whose code can differ."
             + (" Trust the measured section where they disagree." if bottleneck.get("available") else ""))
 
 

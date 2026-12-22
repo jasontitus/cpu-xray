@@ -40,7 +40,7 @@ All four ended `SHIP_READY`, but both zstd rows are second runs:
 
 - **lz4** ([patch](lz4-xxh32-scalar.patch)): GCC vectorized the four XXH32
   lanes. Baseline SSE2 has no 32-bit low multiply, so each became two
-  `pmuludq` plus shuffles, and 47% of the decompressor's sampled cycles were
+  `pmuludq` plus shuffles, and about 45% of the decompressor's sampled cycles were
   in that code. An empty `asm` keeps the lanes in scalar registers.
 - **zstd** ([patch](zstd-opt-lazy-prefetch.patch)): the binary-tree match
   finders prefetch the hash cell four positions ahead, and the tree node and
@@ -59,7 +59,7 @@ lz4r got one more each and zstd two more.
 |---|---|---|
 | lz4 | Keep XXH32 scalar | accepted, 1.312x cycles |
 | lz4 | Prepare XXH32 input products with SSE2 | rejected, near parity |
-| lz4 | HC: skip the backward count when it cannot help | rejected, 1.004x |
+| lz4 | HC: skip the backward count when it cannot help | rejected, 1.003x |
 | lz4 | HC: merge two unpredictable branches | regression, 0.969x |
 | lz4 | Branch-free match length | regression, 0.776x |
 | lz4r | Hash as blocks are decoded | rejected, 1.011x |
