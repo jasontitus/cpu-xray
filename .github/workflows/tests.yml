@@ -40,13 +40,23 @@ jobs:
         run: PYTHONPATH=src python -m cpu_xray.cli doctor
       - name: Unit and integration tests
         run: PYTHONPATH=src python -m unittest discover -s tests -p "test_*.py"
+      - name: Known hotspots (macOS)
+        # The unit tests replace the samplers. These Macs have no hardware counters to accept a fix with.
+        if: ${{ runner.os == 'macOS' && !cancelled() }}
+        run: python benchmarks/known_speedups/run_corpus.py --hunt-only
 
   known-speedups:
     # Minutes of timing on a shared runner: run on demand only.
     if: github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04, cpu: amd_zen4}
+          - {os: ubuntu-24.04-arm, cpu: neoverse_v2}
     env:
-      CPU_XRAY_CPU_PROFILE: amd_zen4
+      CPU_XRAY_CPU_PROFILE: ${{ matrix.cpu }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -61,5 +71,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: known-speedups
+          name: known-speedups-${{ matrix.os }}
           path: corpus.json

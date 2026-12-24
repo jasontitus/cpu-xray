@@ -12,6 +12,7 @@ Small C programs, each with a known bottleneck (`slow.c`) and a known fix
 ```bash
 python3 benchmarks/known_speedups/run_corpus.py                       # all cases, evidence auto
 python3 benchmarks/known_speedups/run_corpus.py --cases strlen_loop --aa-runs 5 --json /tmp/corpus.json
+python3 benchmarks/known_speedups/run_corpus.py --hunt-only           # hotspots only, e.g. on a virtual Mac
 ```
 
 `--evidence auto` uses hardware counters when `cpu-xray doctor` reports them

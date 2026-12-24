@@ -57,7 +57,7 @@ def git(repo: Path, *args: str) -> None:
 
 
 def run_case(case_dir: Path, work: Path, *, evidence: str, rounds: int, aa_runs: int,
-             compiler: str) -> dict:
+             compiler: str, hunt_only: bool = False) -> dict:
     spec = json.loads((case_dir / "case.json").read_text())
     repo = work / "repo"
     repo.mkdir()
@@ -91,6 +91,8 @@ def run_case(case_dir: Path, work: Path, *, evidence: str, rounds: int, aa_runs:
     result["advice"] = advice
     result["advice_hit"] = (result["hotspot_hit"] and result["regime"] == spec["expected_regime"]
                             and spec["advice_keyword"] in advice.lower())
+    if hunt_only:
+        return {**result, "fix_verdict": "not tried", "fix_accepted": None, "aa_runs": [], "false_accepts": 0}
 
     shutil.copy(case_dir / "fast.c", repo / "prog.c")
     started = time.monotonic()
@@ -138,6 +140,8 @@ def main() -> int:
     parser.add_argument("--evidence", choices=["auto", "hardware", "cpu-time"], default="auto")
     parser.add_argument("--rounds", type=int, default=6)
     parser.add_argument("--aa-runs", type=int, default=2)
+    parser.add_argument("--hunt-only", action="store_true",
+                        help="Only check the hotspots, for hosts whose evidence cannot accept a fix (see `cpu-xray doctor`)")
     parser.add_argument("--compiler", default=os.environ.get("CC", "cc"))
     parser.add_argument("--json", help="Write results to this file")
     parser.add_argument("--keep", action="store_true", help="Keep work directories")
@@ -152,7 +156,7 @@ def main() -> int:
         work = Path(tempfile.mkdtemp(prefix=f"cpu-xray-corpus-{case_dir.name}-"))
         try:
             results.append(run_case(case_dir, work, evidence=evidence, rounds=args.rounds,
-                                    aa_runs=args.aa_runs, compiler=args.compiler))
+                                    aa_runs=args.aa_runs, compiler=args.compiler, hunt_only=args.hunt_only))
         except (subprocess.SubprocessError, OSError, ValueError) as error:
             results.append({"case": case_dir.name, "error": str(error)})
         finally:
@@ -168,7 +172,7 @@ def main() -> int:
         "errors": len(results) - len(scored),
         "hotspot_hit_rate": (sum(r["hotspot_hit"] for r in scored) / len(scored)) if scored else None,
         "advice_hit_rate": (sum(r["advice_hit"] for r in scored) / len(scored)) if scored else None,
-        "fix_accept_rate": (sum(r["fix_accepted"] for r in scored) / len(scored)) if scored else None,
+        "fix_accept_rate": (sum(r["fix_accepted"] for r in scored) / len(scored)) if scored and not args.hunt_only else None,
         "aa_false_accepts": sum(r["false_accepts"] for r in scored),
         "aa_runs": aa_total,
         "aa_errors": sum(r.get("aa_errors", 0) for r in scored),
@@ -188,7 +192,7 @@ def main() -> int:
         Path(args.json).write_text(json.dumps({"summary": summary, "results": results}, indent=2))
     ok = (summary["errors"] == 0 and summary["aa_false_accepts"] == 0 and summary["aa_errors"] == 0
           and summary["fix_errors"] == 0
-          and summary["hotspot_hit_rate"] == 1.0 and summary["fix_accept_rate"] == 1.0)
+          and summary["hotspot_hit_rate"] == 1.0 and (args.hunt_only or summary["fix_accept_rate"] == 1.0))
     return 0 if ok else 1
 
 
