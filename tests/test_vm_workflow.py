@@ -441,6 +441,7 @@ class HuntWithoutHotspotsTests(unittest.TestCase):
              patch.object(autopilot, "discover_hotspots_live", return_value=empty), \
              patch.object(trace_instructions, "discover_hot_instructions_live", **fallback), \
              patch.object(autopilot, "_cachegrind_hotspots", return_value=(list(counted), [])):
+            # On macOS this is a protected system file, which `hunt` must be able to copy.
             autopilot.hunt_command([shutil.which("true")], output=Path(td) / "session", repo=td, build_cmd="true")
             return json.loads((Path(td) / "session" / "session.json").read_text())["warnings"]
 

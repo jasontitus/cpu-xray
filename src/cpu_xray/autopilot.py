@@ -2542,7 +2542,7 @@ def hunt_command(
         # 1. Freeze unmodified baseline binary FIRST (+ adjacent .dSYM if present),
         #    preserving multicall argv[0] basename (e.g. unzstd -> zstd).
         frozen_exe = base_dir / invoked_name
-        shutil.copy2(exe_path, frozen_exe)
+        shutil.copy(exe_path, frozen_exe)  # not copy2: macOS forbids copying the flags of its own programs
         frozen_sha = _sha256(frozen_exe)
         frozen_dsym: Path | None = None
         orig_dsym = Path(str(exe_path) + ".dSYM")
