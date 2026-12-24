@@ -105,6 +105,21 @@ def _native_caller(native, physical):
     return NativeCaller(expected_return, image_uuid, architecture, load)
 
 
+def _link_register_callers(binary_path, addresses: collections.Counter, image, total: int, debug_file) -> dict[int, str]:
+    """The artifact's function that each return address belongs to, if a call instruction ends there."""
+    report = resolve_sampled_code(
+        binary_path, {address - 4: weight for address, weight in addresses.items()},
+        runtime_load_address=int(image.get("load-addr"), 0), image_uuid=image.get("UUID"),
+        architecture=image.get("arch"), total_sample_weight=total, debug_file=debug_file,
+    )
+    callers = {}
+    for site in report.sites if report.available else []:
+        if (site.instruction or "").split()[:1] in (["bl"], ["blr"]):
+            chain = site.inline_frames
+            callers[int(site.runtime_address, 16) + 4] = chain[_inline_project_index(chain)].function if chain else site.symbol
+    return callers
+
+
 def _unavailable(reason: str) -> HotspotReport:
     return HotspotReport(mode="xctrace:instructions", total_weight=0, weight_unit="samples", warnings=[reason])
 
@@ -180,7 +195,7 @@ def parse_instruction_tables(raw_xml: str, profile_xml: str, binary_path: str | 
         leaf_physical = next((i for i, frame in enumerate(frames)
                               if frame.get("inlined") != "true"), len(frames))
         names = tuple(f.get("name", "?") for f in frames)
-        helper = None
+        helper = called_from = None
         if attribute_library and _is_system_image(leaf_image):
             # The images say who called: a name alone would not. An inlined frame may be the toolchain's.
             called = next((i for i, image in enumerate(frame_images) if not _is_system_image(image)), len(frames))
@@ -188,7 +203,8 @@ def parse_instruction_tables(raw_xml: str, profile_xml: str, binary_path: str | 
             if owner is not None and id(frame_images[called]) in images and id(frame_images[owner]) in images:
                 helper, names, leaf_image = names[called - 1], names[owner:], frame_images[owner]
                 leaf_physical = len(frames)
-        record = (names, leaf_image, tuple(f.get("name", "?") for f in frames[leaf_physical + 1:]), helper)
+                called_from = frames[owner].get("addr")
+        record = (names, leaf_image, tuple(f.get("name", "?") for f in frames[leaf_physical + 1:]), helper, called_from)
         previous = derived.get(key)
         if key in derived and (previous is None or previous[0] != record[0]
                                or previous[2:] != record[2:]
@@ -234,6 +250,8 @@ def parse_instruction_tables(raw_xml: str, profile_xml: str, binary_path: str | 
     callers = collections.defaultdict(collections.Counter)
     symbol_images = {}
     used_images = {}
+    links = collections.Counter()
+    linked_image = None
     total = missing = 0
     latest = max(key[2] for key in samples)
     for key, pc in samples.items():
@@ -244,10 +262,17 @@ def parse_instruction_tables(raw_xml: str, profile_xml: str, binary_path: str | 
         if pc is None or record is None or key in conflicting:
             missing += 1
             continue
-        names, image, caller_names, helper = record
+        names, image, caller_names, helper, called_from = record
         image_name = image.get("name", "?") if image is not None else "?"
         in_target = id(image) in images and helper is None  # whether the PC itself is in the artifact
-        attribution[(pc, names, caller_names, image_name, in_target, helper)] += 1
+        # `strlen` keeps no frame on arm64: its caller is only in the link register, and the stack starts one call higher.
+        link = ()
+        if helper is not None and image.get("arch") in ("arm64", "arm64e") and native_stacks[key]:
+            load, known = int(image.get("load-addr"), 0), int(called_from or "0", 0) + 1
+            link = tuple(sorted({value for value in native_stacks[key][1] if value > load and value != known}))
+            links.update(link)
+            linked_image = image
+        attribution[(pc, names, caller_names, image_name, in_target, helper, link)] += 1
         if in_target:
             identity = (image.get("UUID"), image.get("arch"), image.get("load-addr"))
             used_images[identity] = image
@@ -280,7 +305,11 @@ def parse_instruction_tables(raw_xml: str, profile_xml: str, binary_path: str | 
     sites = {int(site.runtime_address, 16): site for site in evidence.sites} if evidence and evidence.available else {}
     helpers = collections.defaultdict(collections.Counter)
     locations = collections.defaultdict(collections.Counter)
-    for (pc, names, caller_names, image_name, target, helper), weight in attribution.items():
+    linked = _link_register_callers(binary_path, links, linked_image, total, debug_file) if links else {}
+    for (pc, names, caller_names, image_name, target, helper, link), weight in attribution.items():
+        direct = {linked[address] for address in link if address in linked}
+        if len(direct) == 1:
+            names = (*direct, *names)
         if helper is not None:
             helpers[names[0]][helper] += weight
         site = sites.get(pc) if target else None
