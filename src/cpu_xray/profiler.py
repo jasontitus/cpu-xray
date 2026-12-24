@@ -1533,7 +1533,10 @@ def _run_abba_comparison_inner(
         if controls[0].verdict == "CHILD_CPU_UNACCOUNTED":
             return failed([], 0, "macOS counters exclude child work. Run the executable directly.",
                           "CHILD_CPU_UNACCOUNTED")
-        return failed([], 0, "Candidate was not measured: baseline A/A control failed", "CONTROL_FAILED")
+        reason = "baseline A/A control failed"
+        if controls[0].ok and not any(s.pmu_ok or s.task_clock_ms for s in controls[0].samples):
+            reason = "this host reports neither cycles nor CPU time (`cpu-xray doctor` says why)"
+        return failed([], 0, f"Candidate was not measured: {reason}", "CONTROL_FAILED")
     veto = before_veto(schedule[0] if schedule else rounds) if control else None
     if veto:
         return failed([], 0, f"Candidate was not measured: {veto}, so the CPU-time gate cannot pass. "

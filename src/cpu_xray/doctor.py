@@ -190,8 +190,9 @@ def diagnose() -> dict[str, Any]:
         advice.append(f"perf_event_paranoid={paranoid} blocks unprivileged counters; 2 or lower is needed "
                       "(sysctl kernel.perf_event_paranoid=2).")
     if runner.get("ok") and not runner.get("hardware_counters"):
-        advice.append("No hardware PMU is exposed (common in VMs). Acceptance falls back to CPU time with A/A "
-                      "controls; use bare metal for hardware-grade evidence.")
+        advice.append("No hardware PMU is exposed (common in VMs). "
+                      + ("Acceptance falls back to CPU time with A/A controls; use bare metal for hardware-grade evidence."
+                         if runner.get("task_clock") else "Without CPU time either, `iterate` cannot accept a change here."))
     if not vg["cachegrind"] and not is_darwin_arm64:
         advice.append("Install valgrind for deterministic instruction counts (simulate) and DHAT allocation "
                       "profiles (memory).")

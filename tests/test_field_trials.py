@@ -393,6 +393,7 @@ class NoPmuControlTests(unittest.TestCase):
         result = self.compare(samples)
         self.assertEqual(result.verdict, "CONTROL_FAILED")
         self.assertEqual(result.samples, [])
+        self.assertIn("neither cycles nor CPU time (`cpu-xray doctor` says why)", " ".join(result.warnings))
 
 
 class CachegrindDisplayTests(unittest.TestCase):

@@ -15,7 +15,7 @@ import subprocess
 import tempfile
 import xml.etree.ElementTree as ET
 
-from .hotspot import HotspotEntry, HotspotReport, demangle_symbols, short_symbol_leaf
+from .hotspot import _SYSTEM_BINS, HotspotEntry, HotspotReport, demangle_symbols, short_symbol_leaf
 from .linux_perf import _inline_project_index
 from .profiler import exec_with_counters, safe_unlink_regular
 from .sampled_code import NativeCaller, read_artifact_identity, resolve_sampled_code
@@ -56,6 +56,12 @@ class _TraceTable:
 
 def _image_identity(image):
     return tuple(image.get(key) for key in ("UUID", "arch", "load-addr")) if image is not None else None
+
+
+def _is_system_image(image) -> bool:
+    if image is None:
+        return False
+    return image.get("path", "").startswith(("/usr/lib/", "/System/")) or image.get("name") in _SYSTEM_BINS
 
 
 def _native_returns(table, stack):
@@ -106,8 +112,12 @@ def _unavailable(reason: str) -> HotspotReport:
 def parse_instruction_tables(raw_xml: str, profile_xml: str, binary_path: str | Path,
                              *, warmup_seconds: float = 0.0,
                              sample_seconds: float | None = None, top_k: int = 12,
-                             debug_file: str | Path | None = None) -> HotspotReport:
+                             debug_file: str | Path | None = None,
+                             attribute_library: bool = False) -> HotspotReport:
     """Join raw periodic samples and image metadata by PID/TID/timestamp.
+
+    With `attribute_library`, time in the system's libraries (`strlen`, `memmove`) is
+    charged to the function of the artifact that called them.
 
     Warmup starts at the target's first running periodic sample, excluding
     recorder startup. Samples outside the requested window never affect heat.
@@ -169,11 +179,18 @@ def parse_instruction_tables(raw_xml: str, profile_xml: str, binary_path: str | 
         leaf_image = frame_images[0]
         leaf_physical = next((i for i, frame in enumerate(frames)
                               if frame.get("inlined") != "true"), len(frames))
-        record = (tuple(f.get("name", "?") for f in frames), leaf_image,
-                  tuple(f.get("name", "?") for f in frames[leaf_physical + 1:]))
+        names = tuple(f.get("name", "?") for f in frames)
+        helper = None
+        if attribute_library and _is_system_image(leaf_image):
+            # The images say who called: a name alone would not.
+            owner = next((i for i, image in enumerate(frame_images) if not _is_system_image(image)), None)
+            if owner is not None and id(frame_images[owner]) in images:
+                helper, names, leaf_image = names[0], names[owner:], frame_images[owner]
+                leaf_physical = len(frames)
+        record = (names, leaf_image, tuple(f.get("name", "?") for f in frames[leaf_physical + 1:]), helper)
         previous = derived.get(key)
         if key in derived and (previous is None or previous[0] != record[0]
-                               or previous[2] != record[2]
+                               or previous[2:] != record[2:]
                                or _image_identity(previous[1]) != _image_identity(leaf_image)):
             derived[key] = None
         else:
@@ -226,10 +243,11 @@ def parse_instruction_tables(raw_xml: str, profile_xml: str, binary_path: str | 
         if pc is None or record is None or key in conflicting:
             missing += 1
             continue
-        names, image, caller_names = record
+        names, image, caller_names, helper = record
         image_name = image.get("name", "?") if image is not None else "?"
-        attribution[(pc, names, caller_names, image_name, id(image) in images)] += 1
-        if id(image) in images:
+        in_target = id(image) in images and helper is None  # whether the PC itself is in the artifact
+        attribution[(pc, names, caller_names, image_name, in_target, helper)] += 1
+        if in_target:
             identity = (image.get("UUID"), image.get("arch"), image.get("load-addr"))
             used_images[identity] = image
             weights[pc] += 1
@@ -261,7 +279,9 @@ def parse_instruction_tables(raw_xml: str, profile_xml: str, binary_path: str | 
     sites = {int(site.runtime_address, 16): site for site in evidence.sites} if evidence and evidence.available else {}
     helpers = collections.defaultdict(collections.Counter)
     locations = collections.defaultdict(collections.Counter)
-    for (pc, names, caller_names, image_name, target), weight in attribution.items():
+    for (pc, names, caller_names, image_name, target, helper), weight in attribution.items():
+        if helper is not None:
+            helpers[names[0]][helper] += weight
         site = sites.get(pc) if target else None
         chain = site.inline_frames if site else []
         skip = _inline_project_index(chain)
@@ -308,11 +328,12 @@ def _export(trace_path: str | Path, schema: str) -> str:
 
 
 def parse_instruction_trace(trace_path, binary_path, *, warmup_seconds=0.0, sample_seconds=None,
-                            top_k=12, debug_file: str | Path | None = None):
+                            top_k=12, debug_file: str | Path | None = None, attribute_library: bool = False):
     try:
         return parse_instruction_tables(_export(trace_path, "time-sample"), _export(trace_path, "time-profile"),
                                         binary_path, warmup_seconds=warmup_seconds,
-                                        sample_seconds=sample_seconds, top_k=top_k, debug_file=debug_file)
+                                        sample_seconds=sample_seconds, top_k=top_k, debug_file=debug_file,
+                                        attribute_library=attribute_library)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, ET.ParseError) as exc:
         return _unavailable(f"INSTRUCTION_TRACE_UNAVAILABLE: {exc}")
 
@@ -322,8 +343,12 @@ def discover_hot_instructions_live(argv: list[str], *, cwd=None, sample_seconds=
                                   debug_file: str | Path | None = None,
                                   call_graph: str = "dwarf",
                                   clean_outputs: list[Path] | None = None,
-                                  timeout_s: float | None = None) -> HotspotReport:
-    """Capture a launched process with Time Profiler (macOS) or perf (Linux); never sample a shell substitute."""
+                                  timeout_s: float | None = None,
+                                  attribute_library: bool = False) -> HotspotReport:
+    """Capture a launched process with Time Profiler (macOS) or perf (Linux); never sample a shell substitute.
+
+    `attribute_library` applies to macOS only (see `parse_instruction_tables`).
+    """
     if platform.system() == "Linux":
         from .linux_perf import discover_hot_instructions_perf
 
@@ -375,7 +400,8 @@ def discover_hot_instructions_live(argv: list[str], *, cwd=None, sample_seconds=
             report = _unavailable(detail)
         else:
             report = parse_instruction_trace(trace, binary, warmup_seconds=warmup_seconds,
-                                             sample_seconds=sample_seconds, top_k=top_k, debug_file=debug_file)
+                                             sample_seconds=sample_seconds, top_k=top_k, debug_file=debug_file,
+                                             attribute_library=attribute_library)
             if failure:
                 report.warnings.append(failure)
             elif result is not None and result.returncode:

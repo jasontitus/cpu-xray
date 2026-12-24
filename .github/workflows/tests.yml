@@ -66,6 +66,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y clang llvm valgrind
+      - name: Allow perf and CPU-time counters (Ubuntu's default is 4)
+        run: sudo sysctl kernel.perf_event_paranoid=2
       - name: Known-speedup corpus
         run: python benchmarks/known_speedups/run_corpus.py --aa-runs 3 --json corpus.json
       - uses: actions/upload-artifact@v4

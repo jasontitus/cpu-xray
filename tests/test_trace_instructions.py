@@ -43,6 +43,11 @@ def fixture(events):
                                 f'<frame name="{event.get("name", "compute")}" addr="{hex(pc + 1)}"><binary name="renamed" UUID="{UUID}" '
                                 f'arch="arm64" load-addr="{load}" path="/old/artifact"/></frame>'
                                 f'{inline}{caller}</tagged-backtrace></row>')
+            if 'library' in event:
+                name, path = event['library']
+                system = (f'<frame name="{name}" addr="{hex(pc + 1)}"><binary name="{Path(path).name}" UUID="{UUID[::-1]}" '
+                          f'arch="arm64" load-addr="0x180000000" path="{path}"/></frame>')
+                profile_rows[-1] = profile_rows[-1].replace('<tagged-backtrace>', '<tagged-backtrace>' + system)
     return (table(['time','thread','thread-state','cp-kernel-callstack','cp-user-callstack','sample-type'], raw_rows),
             table(['time','thread','stack'], profile_rows))
 
@@ -71,6 +76,20 @@ class TestInstructionTrace(unittest.TestCase):
              patch('cpu_xray.trace_instructions.demangle_symbols', side_effect=lambda names: dict(zip(names, names))):
             report = parse_instruction_tables(raw, profile, '/release/bench')
         return report, resolve.call_args
+
+    def test_system_library_time_is_charged_to_the_calling_function(self):
+        strlen = ('_platform_strlen', '/usr/lib/system/libsystem_platform.dylib')
+        events = [{'time': 0, 'pc': 0x180000040, 'library': strlen}, {'time': 1, 'pc': 0x180000044, 'library': strlen},
+                  {'time': 2, 'pc': 0x104000080}, {'time': 3, 'pc': 0x104000080, 'name': 'main'},
+                  {'time': 4, 'pc': 0x170000000, 'library': ('zip_read', '/opt/lib/libzip.dylib')}]
+        report = self.parse(events, attribute_library=True)
+        self.assertEqual([(h.symbol, h.binary, h.exclusive_weight) for h in report.hotspots],
+                         [('compute', 'renamed', 3), ('main', 'renamed', 1), ('zip_read', 'libzip.dylib', 1)])
+        self.assertEqual(report.hotspots[0].inclusive_weight, 4)
+        self.assertEqual(report.hotspots[0].inlined_library_helpers, [{'function': '_platform_strlen', 'exclusive_pct': 40.0}])
+        # Only instructions of the artifact itself count as its instruction heat.
+        self.assertEqual({site.runtime_address: site.sample_weight for site in report.sampled_code.sites}, {'0x104000080': 2})
+        self.assertEqual(self.parse(events).hotspots[0].symbol, '_platform_strlen')
 
     def test_native_register_caller_join_skips_inline_frames_without_adding_heat(self):
         pc, ret = 0x104000080, 0x104000104

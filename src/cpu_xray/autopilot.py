@@ -1454,15 +1454,9 @@ def _extract_target_brief(
     except Exception as exc:
         target["notes"].append(f"CPU guardrails unavailable: {exc}")
 
-    if saved_profile:
-        try:
-            target["forensics"] = render_compact_turn2_digest(
-                src_path, fn_name, "local", working_set_kb=ws_kb,
-                sampled_profile=saved_profile,
-            )
-        except Exception as exc:
-            target["notes"].append(f"Sampled release forensics unavailable: {exc}")
-    elif lang != "zig":
+    # Avoidable work shows in the source, whether or not the release code was sampled too.
+    rerun = "" if saved_profile else "; re-run `hunt --instructions` for release-binary ASM/MCA forensics"
+    if lang != "zig":
         try:
             analyze_target = chunk_root if lang == "rust" else src_path
             sprof = analyze_source_function(analyze_target, chunk_fn, cpu="local", **cc_kwargs)
@@ -1472,8 +1466,7 @@ def _extract_target_brief(
             if not sprof.available or not est.evidence_available:
                 reason = est.unavailable_reason or sprof.unavailable_reason or "synthetic build failed"
                 target["notes"].append(
-                    f"Synthetic IR/MCA cost analysis unavailable ({reason}); "
-                    "re-run `hunt --instructions` for release-binary ASM/MCA forensics."
+                    f"Synthetic IR/MCA cost analysis unavailable ({reason}){rerun}."
                 )
             else:
                 target["regime"] = est.primary_regime
@@ -1485,13 +1478,21 @@ def _extract_target_brief(
                     )
                     if est.secondary_advice:
                         target["forensics"] += "\nAlso consider: " + est.secondary_advice
-                if sprof.mca.loop_asm_preview:
+                if sprof.mca.loop_asm_preview and not saved_profile:
                     target["forensics"] += "\nHeuristic assembly preview: " + " ; ".join(sprof.mca.loop_asm_preview)
         except Exception as exc:
             target["notes"].append(
-                f"Synthetic IR/MCA cost analysis unavailable ({exc}); "
-                "re-run `hunt --instructions` for release-binary ASM/MCA forensics."
+                f"Synthetic IR/MCA cost analysis unavailable ({exc}){rerun}."
             )
+    if saved_profile:
+        try:
+            digest = render_compact_turn2_digest(
+                src_path, fn_name, "local", working_set_kb=ws_kb,
+                sampled_profile=saved_profile,
+            )
+            target["forensics"] = "\n\n".join(filter(None, (target["forensics"], digest)))
+        except Exception as exc:
+            target["notes"].append(f"Sampled release forensics unavailable: {exc}")
     return target
 
 
@@ -2663,7 +2664,7 @@ def hunt_command(
                 inst_rep = discover_hot_instructions_live(
                     baseline_argv, cwd=work_cwd, sample_seconds=sample_seconds,
                     warmup_seconds=warmup_seconds, debug_file=frozen_dsym,
-                    clean_outputs=clean_outputs, timeout_s=timeout_seconds,
+                    clean_outputs=clean_outputs, timeout_s=timeout_seconds, attribute_library=True,
                 )
                 extra_map, extra_paths = _index_sampled_site_locations(inst_rep)
                 site_locs.update(extra_map)
@@ -2741,7 +2742,7 @@ def hunt_command(
         bottleneck = _measure_bottleneck(baseline_argv, exe=frozen_exe, wall_ms=sample.wall_ms, cwd=work_cwd,
                                          stdin_path=frozen_stdin, clean_outputs=clean_outputs,
                                          timeout_s=timeout_seconds)
-        if target.get("forensics") and not saved_profile:
+        if target.get("regime") and target.get("forensics"):
             note = _forensics_compiler_note(frozen_exe, bottleneck)
             if note:
                 target["notes"].append(note)

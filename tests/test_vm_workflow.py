@@ -234,8 +234,8 @@ class SourceLookupTests(unittest.TestCase):
     def resolve(self, hot):
         return autopilot._resolve_hotspot_file(hot, self.repo, exe_path=self.tmp / "tool")[0]
 
-    def brief(self, hot):
-        return autopilot._extract_target_brief([hot], self.repo, self.tmp / "tool", None, 1)
+    def brief(self, hot, **options):
+        return autopilot._extract_target_brief([hot], self.repo, self.tmp / "tool", None, 1, **options)
 
     def test_dependency_source_is_not_mistaken_for_the_projects(self):
         crate = "home/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/md5-0.8.1/src/lib.rs"
@@ -293,6 +293,16 @@ class SourceLookupTests(unittest.TestCase):
         first, second = self.brief(hot)["forensics"].split("\n")[:2]
         self.assertIn("top advice: Load address scales by 16384 bytes", first)
         self.assertIn("Also consider: Caller main passes loop-invariant arguments", second)
+        # A sampled release profile adds to the advice instead of replacing it.
+        with patch.object(autopilot, "render_compact_turn2_digest", return_value="RELEASE DIGEST") as digest:
+            target = self.brief(hot, saved_profile="profile.json")
+        self.assertEqual(digest.call_args.kwargs["sampled_profile"], "profile.json")
+        self.assertEqual(target["regime"], "STRIDED_ACCESS_LAYOUT")
+        self.assertEqual(target["forensics"].split("\n"), [first, second, "", "RELEASE DIGEST"])
+        with patch.object(autopilot, "render_compact_turn2_digest", side_effect=ValueError("no profile")):
+            target = self.brief(hot, saved_profile="profile.json")
+        self.assertEqual(target["forensics"].split("\n"), [first, second])
+        self.assertIn("Sampled release forensics unavailable: no profile", target["notes"])
 
     def test_dependency_paths(self):
         cargo = "registry/src/index.crates.io-1949cf8c6b5b557f/memchr-2.7.4/src/lib.rs"
