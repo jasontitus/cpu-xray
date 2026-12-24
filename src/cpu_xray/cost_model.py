@@ -157,6 +157,11 @@ def _work_hypotheses(code: StaticCodeProfile, cpu: CPUProfile) -> list[tuple[str
             "The inner loop steps by a row width known only at run time while an outer loop picks the column. "
             f"If a row is longer than {cpu.cache_line_bytes} bytes, try loop interchange for contiguous traversal "
             "or blocking if dependencies allow reordering.")))
+    elif code.row_pointer_step:
+        found.append(("STRIDED_ACCESS_LAYOUT", (
+            "The inner loop goes to another row through its own pointer at every step while an outer loop picks the "
+            "column. If it visits many rows, try loop interchange so that each row is read along, or blocking, "
+            "if dependencies allow reordering.")))
     if code.nested_search:
         found.append(("NESTED_LINEAR_SEARCH", (
             "An inner loop searches an array from the start for each item of an outer loop. "

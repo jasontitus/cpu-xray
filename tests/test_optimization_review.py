@@ -51,11 +51,18 @@ class AdviceTests(unittest.TestCase):
 
     @staticmethod
     def leads(source, *flags):
-        """Column steps, record steps and whether a run-time row width was seen."""
-        ir = subprocess.run(["clang", "-O2", *flags, "-x", "c", "-S", "-emit-llvm", "-", "-o", "-"],
-                            input=source, text=True, capture_output=True, check=True).stdout
-        info = analyze_ir_function(ir, "f")
-        return info["load_index_scales"], info["record_steps"], info["runtime_row_step"]
+        """Column steps, record steps and whether a run-time row width (True) or a pointer to each row was seen."""
+        return AdviceTests.leads_in(AdviceTests.compiled(source, *flags), "f")
+
+    @staticmethod
+    def compiled(source, *flags):
+        return subprocess.run(["clang", "-O2", *flags, "-x", "c", "-S", "-emit-llvm", "-", "-o", "-"],
+                              input=source, text=True, capture_output=True, check=True).stdout
+
+    @staticmethod
+    def leads_in(ir, function):
+        info = analyze_ir_function(ir, function)
+        return info["load_index_scales"], info["record_steps"], info["row_pointer_step"] and "pointers" or info["runtime_row_step"]
 
     @unittest.skipUnless(shutil.which("clang"), "needs native clang")
     def test_column_walks_are_found_for_every_type_shape_and_target(self):
@@ -293,6 +300,66 @@ out:
                                                 f" long n) {{ {body} }}".replace("long", index), *march), ([], [], True))
 
     @unittest.skipUnless(shutil.which("clang"), "needs native clang")
+    def test_loops_that_step_by_a_row_or_load_row_pointers(self):
+        total, width, pointers = "double s = 0;", ([], [], True), ([], [], "pointers")
+        cases = {
+            "pointer from each column": (width, "const double *m, long n, long w", f"{total} for (long j = 0; j < w; j++) {{"
+                " const double *p = m + j; for (long i = 0; i < n; i++, p += w) s += *p; } return s;"),
+            "row pointer, column index": (width, "const double *m, long n, long w", f"{total} for (long j = 0; j < w; j++) {{"
+                " const double *r = m; for (long i = 0; i < n; i++, r += w) s += r[j]; } return s;"),
+            "the column is a pointer too": (width, "const double *m, const double *e, long w", f"{total}"
+                " for (const double *c = m; c != m + w; c++) for (const double *p = c; p < e; p += w) s += *p; return s;"),
+            "index from each column": (width, "const double *m, long n, long w",
+                f"{total} for (long j = 0; j < w; j++) for (long i = j; i < n; i += w) s += m[i]; return s;"),
+            "one vector with a step": (quiet := ([], [], False), "const double *p, long n, long w",
+                f"{total} for (long i = 0; i < n; i++, p += w) s += *p; return s;"),
+            "rows": (quiet, "const double *m, long n, long w", f"{total} for (long t = 0; t < 9; t++) {{ const double *p = m;"
+                " for (long i = 0; i < n; i++, p += w) for (long j = 0; j < w; j++) s += p[j] * t; } return s;"),
+            "row reduced by one of its items": (quiet, "double *m, long n, long w", "for (long k = 0; k < w; k++) {"
+                " double *r = m; for (long i = 0; i < n; i++, r += w) { double q = r[k];"
+                " if (i != k) for (long j = 0; j < w; j++) r[j] -= q * m[k * w + j]; } } return 0;"),
+            "sieve": (quiet, "char *c, long n, long w", f"{total} for (long i = 2; i < n; i++)"
+                " for (long j = i; j < n; j += i) s += c[j]; return s;"),
+            "sieve by pointer": (quiet, "char *c, long n, long w", f"{total} for (long i = 2; i < n; i++)"
+                " for (char *p = c + i; p < c + n; p += i) s += *p; return s;"),
+            "a step for each start": (quiet, "char *c, long n, const long *w", f"{total} for (long i = 0; i < n; i++)"
+                " for (long j = i; j < n; j += w[i]) s += c[j]; return s;"),
+            "shell sort": (quiet, "double *a, long n, long g", "for (long i = g; i < n; i++) { double t = a[i]; long j = i;"
+                " for (; j >= g && a[j - g] > t; j -= g) a[j] = a[j - g]; a[j] = t; } return 0;"),
+            "eight columns at once": (quiet, "int *restrict d, const unsigned char *a, long n, long w",
+                "for (long x = 0; x < n; x += 8) { const unsigned char *p = a + x; for (long y = 0; y < 16; y++, p += w)"
+                " for (int k = 0; k < 8; k++) d[k] += p[k]; } return 0;"),
+            "column of row pointers": (pointers, "double **m, long n, long w",
+                f"{total} for (long j = 0; j < w; j++) for (long i = 0; i < n; i++) s += m[i][j]; return s;"),
+            "column of a list of rows": (pointers, "double **m, double **e, long w",
+                f"{total} for (long j = 0; j < w; j++) for (double **r = m; r != e; r++) s += (*r)[j]; return s;"),
+            "column of rows in structs": (pointers, "struct { double *x; long n; } *m, long n, long w",
+                f"{total} for (long j = 0; j < w; j++) for (long i = 0; i < n; i++) s += m[i].x[j]; return s;"),
+            "column of a list of structs": (pointers, "struct R { double *x; long n; } *m, struct R *e, long w",
+                f"{total} for (long j = 0; j < w; j++) for (struct R *r = m; r != e; r++) s += r->x[j]; return s;"),
+            "column of a changing matrix": (pointers, "double ***m, long n, long w", f"{total}"
+                " for (long j = 0; j < w; j++) for (long i = 0; i < n; i++) { (*m)[i][j] += 1; s += (*m)[i][j]; } return s;"),
+            "rows by pointer": (quiet, "double **m, long n, long w", f"{total} for (long t = 0; t < 9; t++)"
+                " for (long i = 0; i < n; i++) for (long j = 0; j < w; j++) s += m[i][j] * t; return s;"),
+            "one item of each row": (quiet, "double **m, long n, long w",
+                f"{total} for (long t = 0; t < n; t++) for (long i = 0; i < n; i++) s = s * 2 + m[i][w]; return s;"),
+            "product with rows inside": (quiet, "double **a, double **b, double **c, long n", "for (long k = 0; k < n; k++)"
+                " for (long i = 0; i < n; i++) { double x = a[i][k]; for (long j = 0; j < n; j++) c[i][j] += x * b[k][j]; } return 0;"),
+            "rows in another order": (quiet, "double **m, const long *o, long n, long w",
+                f"{total} for (long j = 0; j < w; j++) for (long i = 0; i < n; i++) s += m[o[i]][j]; return s;"),
+            "linked list": (quiet, "struct N { struct N *n; double *r; } *h, long w", f"{total}"
+                " for (long j = 0; j < w; j++) for (struct N *p = h; p; p = p->n) s += p->r[j]; return s;"),
+            "row copied when one item is set": (quiet, "char *o, char **m, long n, long w", "for (long k = 0; k < w; k++)"
+                " for (long i = 0; i < n; i++) if (m[i][k]) __builtin_memcpy(o + i * w, m[i], w); return 0;"),
+        }
+        source = "\n".join(f"double f{k}({parameters}) {{ {body} }}" for k, (_, parameters, body) in enumerate(cases.values()))
+        for march, index in itertools.product(MARCHES, ("long", "int")):
+            ir = self.compiled(source.replace("long", index), *march)
+            for k, (name, (expected, _, _)) in enumerate(cases.items()):
+                with self.subTest(name, march=march, index=index):
+                    self.assertEqual(self.leads_in(ir, f"f{k}"), expected)
+
+    @unittest.skipUnless(shutil.which("clang"), "needs native clang")
     def test_run_time_steps_that_are_not_column_walks_stay_quiet(self):
         quiet = {
             "vector with a step, as in BLAS":
@@ -405,6 +472,10 @@ out:
         self.assertEqual(width.primary_regime, "STRIDED_ACCESS_LAYOUT")
         self.assertIn("loop interchange", width.prescriptions[0])
         self.assertIn("If a row is longer than 128 bytes", width.prescriptions[0])
+        rows = cost_model.evaluate_cpu_cost(replace(code, record_steps=[], row_pointer_step=True), "m1")
+        self.assertEqual(rows.primary_regime, "STRIDED_ACCESS_LAYOUT")
+        self.assertIn("through its own pointer", rows.prescriptions[0])
+        self.assertIn("loop interchange", rows.prescriptions[0])
 
     def test_pointer_starts_take_linear_time(self):
         blocks = ["define i32 @f(ptr %p0, ptr %q0, i1 %c) {\nentry:\n  br label %b0", "b0:\n  br i1 %c, label %l0, label %r0"]
@@ -481,6 +552,7 @@ out:
         if platform.machine() in ("x86_64", "AMD64"):
             cpus = ["x86-64", "haswell", "skylake-avx512", "znver4"]
         column, record, quiet = ([4096], [], False), ([], [256], False), ([], [], False)
+        width, pointers = ([], [], True), ([], [], "pointers")
         cases = {
             "column of row arrays": (column, "m: &[[f64; 512]], j: usize) -> f64 {"
                                      " let mut s = 0.0; for r in m { s += r[j]; } s"),
@@ -495,6 +567,19 @@ out:
             "rows hashed one item at a time": (quiet, "m: &[[u64; 512]], k: usize) -> u64 { let mut s = 0u64;"
                                                " for r in m { let q = r[k & 511]; for x in r { s = (s.rotate_left(5) ^ x)"
                                                ".wrapping_mul(q); } } s"),
+            "every column, by step": (width, "m: &[f64], w: usize) -> f64 {"
+                                      " let mut s = 0.0; for j in 0..w { for x in m[j..].iter().step_by(w) { s += x; } } s"),
+            "every column, by index step": (width, "m: &[f64], w: usize) -> f64 {"
+                                            " let mut s = 0.0; for j in 0..w { for i in (j..m.len()).step_by(w) { s += m[i]; } } s"),
+            "every column of chunks": (width, "m: &[f64], w: usize) -> f64 {"
+                                       " let mut s = 0.0; for j in 0..w { for r in m.chunks_exact(w) { s += r[j]; } } s"),
+            "every column of vectors": (pointers, "m: &[Vec<f64>], w: usize) -> f64 {"
+                                        " let mut s = 0.0; for j in 0..w { for r in m { s += r[j]; } } s"),
+            "every column of vectors, by index": (pointers, "m: &Vec<Vec<f64>>, w: usize) -> f64 {"
+                                                  " let mut s = 0.0; for j in 0..w { for i in 0..m.len() { s += m[i][j]; } } s"),
+            "rows of vectors": (quiet, "m: &[Vec<f64>]) -> f64 { let mut s = 0.0; for r in m { for x in r { s += x; } } s"),
+            "elimination in vectors": (quiet, "a: &mut Vec<Vec<f64>>) { let n = a.len(); for k in 0..n { for i in k + 1..n {"
+                                       " let q = a[i][k] / a[k][k]; for j in k..n { let t = a[k][j]; a[i][j] -= q * t; } } }"),
             "elimination": (quiet, "m: &mut [[f64; 256]], p: &[f64; 256], k: usize) {"
                             " for r in m { let q = r[k]; for (x, y) in r.iter_mut().zip(p) { *x -= q * y; } }"),
             "whole small records": (quiet, "m: &[[u64; 16]]) -> u64 {"
@@ -526,7 +611,8 @@ out:
                     subprocess.run(["rustc", "-O", "-C", f"target-cpu={cpu}", "--emit=llvm-ir", "-o",
                                     str(source.with_suffix(".ll")), str(source)], check=True, capture_output=True)
                     info = analyze_ir_function(source.with_suffix(".ll").read_text(), "f")
-                    self.assertEqual((info["load_index_scales"], info["record_steps"], info["runtime_row_step"]), expected)
+                    self.assertEqual((info["load_index_scales"], info["record_steps"],
+                                      info["row_pointer_step"] and "pointers" or info["runtime_row_step"]), expected)
                     self.assertEqual(info["pairwise_scan"], name.startswith("PAIRS"))
                     self.assertEqual(info["nested_search"], name.startswith("SEARCH"))
 

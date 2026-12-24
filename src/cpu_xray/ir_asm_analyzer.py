@@ -132,6 +132,7 @@ class StaticCodeProfile:
     load_index_scales: list[int] = field(default_factory=list)  # bytes per step along a column
     record_steps: list[int] = field(default_factory=list)       # the same, without a second index
     runtime_row_step: bool = False                              # a column walk whose step is a run-time value
+    row_pointer_step: bool = False                              # a column walk over rows that are arrays of their own
     loop_dependent_gather_loads: int = 0
     has_loop_carried_load_chain: bool = False
     has_loop_carried_cursor_chain: bool = False
@@ -1784,6 +1785,7 @@ _BINARY = re.compile(rf"(add|sub|mul|shl|or disjoint|or) (?:n[us]w )*{_INT_TYPE}
 _RESIZE = re.compile(rf"(?:sext|zext)(?: nneg)? {_INT_TYPE} {_VALUE} to |trunc (?:n[us]w )*i64 {_VALUE} to i32|"
                      rf"and i64 {_VALUE}, 4294967295(?:, !|$)")
 _GEP = re.compile(rf"getelementptr (?:(?:inbounds|nuw|nusw) )*{_IR_TYPE}, {_PTR_TYPE} {_VALUE}((?:, {_INT_TYPE} {_VALUE})+)(?:, !|$)")
+_RECORD = re.compile(rf"getelementptr (?:(?:inbounds|nuw|nusw) )*%(?:\"[^\"]*\"|[\w.$]+), ptr {_VALUE}, {_INT_TYPE} {_VALUE}")
 _SPLAT = re.compile(r"shufflevector <[^<>]*> (%[\w.$]+), <[^<>]*> \w+, <[^<>]*> zeroinitializer")
 _INSERT = re.compile(rf"insertelement <[^<>]*> (?:poison|undef), \w+ {_VALUE}, i\d+ 0(?:, !|$)")
 _LOAD = re.compile(rf"load (?:atomic )?(?:volatile )?{_IR_TYPE}, ptr {_VALUE}")
@@ -1931,12 +1933,19 @@ def _load_patterns(block_insns, loops, header_phis) -> dict[str, Any]:
     terms_passed: dict[str, set] = {header: set() for header in regions}
     counters: dict[str, str] = {}               # integer phi -> its loop
     pointers: dict[str, tuple[str, int]] = {}   # pointer phi -> its loop and bytes per iteration
+    striders: dict[str, tuple[str, set]] = {}   # phi with a run-time step (`p += width`) -> its loop and that step
     for header, nodes in regions.items():
         for var, rhs in header_phis.get(header, []):
             values = [(addresses.of(value), block in nodes) for value, block in _INCOMING.findall(rhs)]
             steps = {v.offset if v and [t for t in v.terms if _LANE not in t[0]] == [((var,), 1)] else 0
                      for v, again in values if again}
             if not steps or 0 in steps:
+                strides = {frozenset(t for t in v.terms if t != ((var,), 1)) if v and ((var,), 1) in v.terms else None
+                           for v, again in values if again}
+                stride = strides.pop() if len(strides) == 1 else None
+                # Not backwards: a shell sort's `j -= gap` has no other order.
+                if stride and all(count > 0 and home.get(v) not in nodes for vs, count in stride for v in vs):
+                    striders[var] = header, {v for vs, _ in stride for v in vs}
                 continue
             if not rhs.startswith("ptr "):
                 counters[var] = header
@@ -1963,15 +1972,63 @@ def _load_patterns(block_insns, loops, header_phis) -> dict[str, Any]:
                     continue
                 terms = tuple(t for t in start.terms if t[0][0] not in counters)
                 indexes.update(t for t in start.terms if t not in terms)
-                if len(terms) == 1 and terms[0][1] == 1 and ssa.get(terms[0][0][0], "").startswith("phi ptr "):
+                indexes.update(t for t in terms if t[0][0] in pointers)
+                if len(terms) == 1 and terms[0][1] == 1 and ssa.get(terms[0][0][0], "").startswith(("phi ptr ", "phi i")):
                     todo.append((terms[0][0][0], offset + start.offset))
                 else:
                     found.add((terms, offset + start.offset))
         return found, indexes
 
-    def picks_column(terms, nodes: frozenset[str]) -> bool:
-        return any(len(values) == 1 and values[0] in counters and nodes <= regions[counters[values[0]]]
-                   and abs(count) <= 64 for values, count in terms)
+    def picks_column(terms, nodes: frozenset[str], width: set[str] = frozenset()) -> bool:
+        """Whether an outer loop moves the address a little. A row width does not change in that loop."""
+        for values, count in terms:
+            if len(values) == 1 and values[0] in counters:
+                region = regions[counters[values[0]]]
+            elif len(values) == 1 and values[0] in pointers and nodes < regions[pointers[values[0]][0]]:
+                region, count = regions[pointers[values[0]][0]], count * pointers[values[0]][1]
+            else:
+                continue
+            if nodes <= region and abs(count) <= 64 and not any(home.get(v) in region for v in width):
+                return True
+        return False
+
+    def steps_in(value: str, header: str) -> bool:
+        """Whether the value is the loop's own index."""
+        return header in (counters.get(value), pointers.get(value, ("",))[0], striders.get(value, ("",))[0])
+
+    def loaded_from(value: str) -> _Address | None:
+        load = _LOAD.match(ssa.get(value, ""))
+        return addresses.of(load[2]) if load and load[1] == "ptr" else None
+
+    def row_pointer(terms) -> str | None:
+        """The loaded base of an address: `m[i]` in `m[i][j]` when each row is an array of its own."""
+        return next((values[0] for values, count in terms if len(values) == 1 and count == 1 and loaded_from(values[0])), None)
+
+    def walks_records(value: str, header: str) -> bool:
+        """Whether the value is a pointer that the loop moves by whole structs (`for (auto &row : rows)`)."""
+        again = [v for v, block in _INCOMING.findall(ssa[value]) if block in regions[header]] if home[value] == header else []
+        for _ in range(64):  # unrolled copies
+            records = [_RECORD.match(ssa.get(v, "")) for v in again]
+            if not again or not all(record and record[2].lstrip("-").isdigit() for record in records):
+                return False
+            again = [record[1] for record in records if record[1] != value]
+            if not again:
+                return True
+        return False
+
+    def next_row(pointer: str, header: str) -> bool:
+        """Whether the loop loads the pointer from the next element of an array each time."""
+        todo, stepped = [loaded_from(pointer)], False
+        for address in todo:
+            for value in moves(tuple(v for values, _ in address.terms for v in values), header) if address else [header]:
+                record, fixed = _RECORD.match(ssa.get(value, "")), loaded_from(value)
+                if steps_in(value, header) or walks_records(value, header):
+                    stepped = True
+                elif record and len(todo) < 8:
+                    todo += [addresses.of(record[1]), addresses.of(record[2])]
+                elif not fixed or any(moves(values, header) for values, _ in fixed.terms):
+                    return False
+        return stepped
 
     def depends_on(names: list[str], stops: set[str], header: str) -> bool:
         """Whether one of the names, as it was when the loop started, was computed from one of the stops."""
@@ -1995,6 +2052,7 @@ def _load_patterns(block_insns, loops, header_phis) -> dict[str, Any]:
     elements = {}  # loaded value -> (bytes per step, where that step starts, its loop, its counter)
     # (loop, bytes per step or None, address terms) -> {offset: (bytes read, vector lanes)}
     loads: dict[tuple, dict[int, tuple[int, int]]] = {}
+    hops: dict[tuple, dict[int, tuple[int, int]]] = {}  # (loop, row pointer, address terms) -> as `loads`
     innermost = {block: header for header in sorted(regions, key=lambda h: -len(regions[h])) for block in regions[header]}
     for block in innermost:
         for line in block_insns[block]:
@@ -2021,21 +2079,25 @@ def _load_patterns(block_insns, loops, header_phis) -> dict[str, Any]:
             elements[name] = abs(item), starts, loop, address.terms[0][0][0]
 
         moving = [(moves(values, header), values, count) for values, count in address.terms if moves(values, header)]
-        if any(len(vs) != 1 or counters.get(vs[0], pointers.get(vs[0], ("",))[0]) != header for vs, _, _ in moving):
+        lanes = re.match(r"<(\d+) x", match[1])
+        size = _type_bytes(match[1]), int(lanes[1]) if lanes else 0
+        row = row_pointer(address.terms)
+        if row and [vs for vs, _, _ in moving] == [[row]] and next_row(row, header):
+            hops.setdefault((header, row, address.terms), {})[address.offset] = size
+            continue
+        if any(len(vs) != 1 or not steps_in(vs[0], header) for vs, _, _ in moving):
             continue
         across = [(values, count) for values, count in address.terms if _LANE in values] if gather else [
             (values, count) for _, values, count in moving]
         if len(across) != 1:
             continue
         values, count = across[0]
-        step = None if len(values) > 1 else abs(count * pointers[values[0]][1] if values[0] in pointers else count)
+        step = None if len(values) > 1 or values[0] in striders else abs(count * pointers[values[0]][1] if values[0] in pointers else count)
         offset = address.offset % step if step else address.offset
-        lanes = re.match(r"<(\d+) x", match[1])
-        size = _type_bytes(match[1]), int(lanes[1]) if lanes else 0
         read = loads.setdefault((header, step, address.terms), {})
         read[offset] = max(read.get(offset, size), size)
 
-    rows, records, runtime = set(), set(), False
+    rows, records, runtime, separate = set(), set(), False, False
     for header, nodes in regions.items():
         groups = []
         for (h, step, terms), read in loads.items():
@@ -2062,8 +2124,13 @@ def _load_patterns(block_insns, loops, header_phis) -> dict[str, Any]:
             if step is None:
                 # `x[i * step]` often has a step of 1. `m[i * width + j]` is a matrix when an outer loop moves `j`,
                 # unless that is the width, as in `sieve[i * j + 2 * j]`.
-                width = {v for values, _ in moving for v in values}
-                runtime |= picks_column([term for term in other if term[0][0] not in width], nodes)
+                moved = [(v, count) for values, count in moving for v in values]
+                width = {v for v, _ in moved if home.get(v) not in nodes}
+                for v, count in moved:
+                    if v in striders:
+                        width |= striders[v][1]
+                        other += [(values, n * count) for values, n in origins(v)[1]]
+                runtime |= picks_column(other, nodes, width)
                 continue
             # Swapping with a loop that takes even larger steps would not help.
             other = [(values, count) for values, count in other if not (
@@ -2074,6 +2141,11 @@ def _load_patterns(block_insns, loops, header_phis) -> dict[str, Any]:
             elif not nested:
                 # With no second index (`m[i][i]`, `items[i].size`) nothing says that another order exists.
                 records.add(step)
+    for (header, row, terms), read in hops.items():
+        # One load per row costs little next to an inner loop or a call that does the row's work.
+        nodes = regions[header]
+        separate |= (not any(other < nodes for other in regions.values()) and ((row,), 1) not in terms_passed[header]
+                     and not _reads_whole_lines(None, read) and picks_column(terms, nodes))
     pairwise = search = False
     for name, rhs in ssa.items():
         if rhs.startswith(("icmp eq ", "icmp ne ")):
@@ -2087,7 +2159,7 @@ def _load_patterns(block_insns, loops, header_phis) -> dict[str, Any]:
                 array = [v for terms, _ in first for values, _ in terms for v in values]
                 search = search or leaves_when_equal(name, rhs, inner) and not depends_on(
                     [counter, *array], {outer, counter}, inner)
-    return {"load_index_scales": sorted(rows), "record_steps": sorted(records), "runtime_row_step": runtime,
+    return {"load_index_scales": sorted(rows), "record_steps": sorted(records), "runtime_row_step": runtime, "row_pointer_step": separate,
             "pairwise_scan": pairwise, "nested_search": search and not pairwise}
 
 
@@ -2107,7 +2179,7 @@ def _reads_whole_lines(step: int | None, read: dict[int, tuple[int, int]]) -> bo
     for offset, (size, count) in sorted(read.items()):
         if end is None or offset + size > end:
             touched, end = touched + 64, max(offset, end or offset) + 64
-        lanes, lanes_end = (lanes if offset == lanes_end else 0) + count, offset + size
+        lanes, lanes_end = (lanes if offset == lanes_end else 0) + (count or 1), offset + size
         if lanes >= 8:
             return True
     return 2 * sum(size for size, _ in read.values()) >= min(step or touched, touched)
@@ -2987,6 +3059,7 @@ def analyze_source_function(
         load_index_scales=ir_info.get("load_index_scales", []),
         record_steps=ir_info.get("record_steps", []),
         runtime_row_step=ir_info.get("runtime_row_step", False),
+        row_pointer_step=ir_info.get("row_pointer_step", False),
         loop_metrics=ir_info.get("loop_metrics", []),
         pairwise_scan=ir_info.get("pairwise_scan", False),
         nested_search=ir_info.get("nested_search", False),
