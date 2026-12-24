@@ -914,9 +914,9 @@ def detect_local_cpu_id() -> str:
         if brand in apple_products:
             return apple_products[brand]
         # A virtual Mac names its core only: "apple m1 (virtual)".
-        match = re.fullmatch(r"apple (m[1-5])(?: (pro|max|ultra)| \((virtual)\))?", brand)
-        if match:
-            return "_".join(filter(None, match.groups()))
+        cpu_id = re.sub(r"\W+", "_", brand.removeprefix("apple ")).strip("_")
+        if brand.startswith("apple ") and _UNLISTED_APPLE_ID.fullmatch(cpu_id):
+            return cpu_id
     elif sysname == "linux":
         try:
             cpuinfo = _linux_cpuinfo()
@@ -949,6 +949,9 @@ def _checked_vector_support(cpu_id: str, cpuinfo: dict[str, str]) -> str:
             f"Unsupported local CPU configuration: {cpu_id} code generation needs {', '.join(missing)}, which this "
             f"host does not expose (fused off or masked by a hypervisor); set {_CPU_PROFILE_ENV} to choose a model")
     return cpu_id
+
+
+_UNLISTED_APPLE_ID = re.compile(r"m[1-5](_pro|_max|_ultra|_virtual)?")
 
 
 def _apple_family_profile(cpu_id: str) -> CPUProfile:
@@ -1056,6 +1059,13 @@ def resolve_cpu_profile(name_or_host: str | None = None) -> CPUProfile:
             f"Unknown CPU profile {mapped!r} configured in {HOST_CPUS_ENV} for host {name_or_host!r}; "
             f"choose from {', '.join(CPU_PROFILES)}"
         )
+    if _UNLISTED_APPLE_ID.fullmatch(key) and platform.system().lower() == "darwin":
+        try:
+            own_name = detect_local_cpu_id() == key
+        except ValueError:
+            own_name = False
+        if own_name:
+            return _local_profile()
     if key in HOST_ALIASES:
         return CPU_PROFILES[HOST_ALIASES[key]]
     raise ValueError(f"Unknown CPU profile or alias {name_or_host!r}; choose from {', '.join(CPU_PROFILES)}")

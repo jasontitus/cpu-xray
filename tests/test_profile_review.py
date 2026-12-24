@@ -54,7 +54,9 @@ class ProfileIdentityTests(unittest.TestCase):
     def test_unlisted_apple_variants_require_host_topology(self):
         for brand in ("Apple M1 Pro", "Apple M2", "Apple M3 Max", "Apple M4 Max"):
             with self.subTest(brand=brand), patch.object(cpu_profiles.platform, "system", return_value="Darwin"), patch.object(
-                cpu_profiles.subprocess, "check_output", side_effect=[brand, "8", "4", "131072", "196608", "16777216", "128"]
+                cpu_profiles.subprocess, "check_output",
+                side_effect=[brand, "8", "4", "131072", "196608", "16777216", "128"] + [brand] * 2
+                + ["8", "4", "131072", "196608", "16777216", "128"] + ["Apple M4 Pro"],
             ):
                 profile = cpu_profiles.resolve_cpu_profile("local")
                 self.assertEqual(profile.llvm_mcpu, "apple-" + brand.split()[1].lower())
@@ -62,6 +64,15 @@ class ProfileIdentityTests(unittest.TestCase):
                 self.assertEqual((profile.p_cores, profile.l1d_kb, profile.l2_kb), (8, 128, 16384))
                 self.assertIn("l2_kb", profile.host_measured_fields)
                 self.assertFalse(profile.specification_fields)
+                self.assertEqual(cpu_profiles.resolve_cpu_profile(profile.cpu_id), profile)  # as commands pass it on
+                if profile.cpu_id not in cpu_profiles.HOST_ALIASES:
+                    with self.assertRaisesRegex(ValueError, "Unknown CPU profile"):  # another Mac
+                        cpu_profiles.resolve_cpu_profile(profile.cpu_id)
+
+        with patch.object(cpu_profiles.platform, "system", return_value="Darwin"), patch.object(
+            cpu_profiles.subprocess, "check_output", return_value="Intel(R) Core(TM) i9-9980HK CPU @ 2.40GHz\n"
+        ):
+            self.assertEqual(cpu_profiles.resolve_cpu_profile("m2").cpu_id, "m2_max")
 
     def test_supported_product_detection_is_exact(self):
         with patch.object(cpu_profiles.platform, "system", return_value="Darwin"), patch.object(
