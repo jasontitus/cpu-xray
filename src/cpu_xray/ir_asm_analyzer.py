@@ -1944,7 +1944,7 @@ def _load_patterns(block_insns, loops, header_phis) -> dict[str, Any]:
                            for v, again in values if again}
                 stride = strides.pop() if len(strides) == 1 else None
                 # Not backwards: a shell sort's `j -= gap` has no other order.
-                if stride and all(count > 0 and home.get(v) not in nodes for vs, count in stride for v in vs):
+                if stride and all(count > 0 for _, count in stride):
                     striders[var] = header, {v for vs, _ in stride for v in vs}
                 continue
             if not rhs.startswith("ptr "):
@@ -2006,27 +2006,23 @@ def _load_patterns(block_insns, loops, header_phis) -> dict[str, Any]:
 
     def walks_records(value: str, header: str) -> bool:
         """Whether the value is a pointer that the loop moves by whole structs (`for (auto &row : rows)`)."""
-        again = [v for v, block in _INCOMING.findall(ssa[value]) if block in regions[header]] if home[value] == header else []
-        for _ in range(64):  # unrolled copies
-            records = [_RECORD.match(ssa.get(v, "")) for v in again]
-            if not again or not all(record and record[2].lstrip("-").isdigit() for record in records):
-                return False
-            again = [record[1] for record in records if record[1] != value]
-            if not again:
-                return True
-        return False
+        again = [_RECORD.match(ssa.get(v, "")) for v, block in _INCOMING.findall(ssa[value]) if block in regions[header]]
+        return bool(again) and all(
+            record and record[1] == value and record[2].lstrip("-").isdigit() for record in again)
 
     def next_row(pointer: str, header: str) -> bool:
         """Whether the loop loads the pointer from the next element of an array each time."""
         todo, stepped = [loaded_from(pointer)], False
         for address in todo:
-            for value in moves(tuple(v for values, _ in address.terms for v in values), header) if address else [header]:
-                record, fixed = _RECORD.match(ssa.get(value, "")), loaded_from(value)
+            if address is None:
+                return False
+            for value in moves(tuple(v for values, _ in address.terms for v in values), header):
+                record = _RECORD.match(ssa.get(value, ""))
                 if steps_in(value, header) or walks_records(value, header):
                     stepped = True
-                elif record and len(todo) < 8:
-                    todo += [addresses.of(record[1]), addresses.of(record[2])]
-                elif not fixed or any(moves(values, header) for values, _ in fixed.terms):
+                elif len(todo) < 8 and (record or loaded_from(value)):  # `rows[i]->items`, or `m` loaded again
+                    todo += [addresses.of(record[1]), addresses.of(record[2])] if record else [loaded_from(value)]
+                else:
                     return False
         return stepped
 
@@ -2052,7 +2048,7 @@ def _load_patterns(block_insns, loops, header_phis) -> dict[str, Any]:
     elements = {}  # loaded value -> (bytes per step, where that step starts, its loop, its counter)
     # (loop, bytes per step or None, address terms) -> {offset: (bytes read, vector lanes)}
     loads: dict[tuple, dict[int, tuple[int, int]]] = {}
-    hops: dict[tuple, dict[int, tuple[int, int]]] = {}  # (loop, row pointer, address terms) -> as `loads`
+    hops: dict[tuple, dict[int, tuple[int, int]]] = {}  # (loop, address of the row pointer, other terms) -> as `loads`
     innermost = {block: header for header in sorted(regions, key=lambda h: -len(regions[h])) for block in regions[header]}
     for block in innermost:
         for line in block_insns[block]:
@@ -2083,7 +2079,9 @@ def _load_patterns(block_insns, loops, header_phis) -> dict[str, Any]:
         size = _type_bytes(match[1]), int(lanes[1]) if lanes else 0
         row = row_pointer(address.terms)
         if row and [vs for vs, _, _ in moving] == [[row]] and next_row(row, header):
-            hops.setdefault((header, row, address.terms), {})[address.offset] = size
+            if ((row,), 1) not in terms_passed[header]:
+                others = tuple(t for t in address.terms if t[0] != (row,))
+                hops.setdefault((header, loaded_from(row), others), {})[address.offset] = size
             continue
         if any(len(vs) != 1 or not steps_in(vs[0], header) for vs, _, _ in moving):
             continue
@@ -2141,10 +2139,10 @@ def _load_patterns(block_insns, loops, header_phis) -> dict[str, Any]:
             elif not nested:
                 # With no second index (`m[i][i]`, `items[i].size`) nothing says that another order exists.
                 records.add(step)
-    for (header, row, terms), read in hops.items():
-        # One load per row costs little next to an inner loop or a call that does the row's work.
+    for (header, _, terms), read in hops.items():
+        # One load per row costs little next to an inner loop that does the row's work (above: or a call).
         nodes = regions[header]
-        separate |= (not any(other < nodes for other in regions.values()) and ((row,), 1) not in terms_passed[header]
+        separate |= (not any(other < nodes for other in regions.values())
                      and not _reads_whole_lines(None, read) and picks_column(terms, nodes))
     pairwise = search = False
     for name, rhs in ssa.items():
@@ -2173,13 +2171,16 @@ def _undo_unrolling(step: int, read: dict[int, tuple[int, int]]) -> tuple[int, d
 
 
 def _reads_whole_lines(step: int | None, read: dict[int, tuple[int, int]]) -> bool:
-    """Blocked loops and unrolled rows use most of every cache line they touch, or already read vectors along the row."""
+    """Blocked loops and unrolled rows use most of every cache line they touch, or already read vectors along the row.
+
+    Eight single values in a row count as a vector if the step is a run-time value: a block of that many columns.
+    """
     touched, end = 0, None
     lanes, lanes_end = 0, None  # of vectors that follow each other
     for offset, (size, count) in sorted(read.items()):
         if end is None or offset + size > end:
             touched, end = touched + 64, max(offset, end or offset) + 64
-        lanes, lanes_end = (lanes if offset == lanes_end else 0) + (count or 1), offset + size
+        lanes, lanes_end = (lanes if offset == lanes_end else 0) + (count or step is None), offset + size
         if lanes >= 8:
             return True
     return 2 * sum(size for size, _ in read.values()) >= min(step or touched, touched)

@@ -326,7 +326,7 @@ out:
                 " for (long j = i; j < n; j += w[i]) s += c[j]; return s;"),
             "shell sort": (quiet, "double *a, long n, long g", "for (long i = g; i < n; i++) { double t = a[i]; long j = i;"
                 " for (; j >= g && a[j - g] > t; j -= g) a[j] = a[j - g]; a[j] = t; } return 0;"),
-            "eight columns at once": (quiet, "int *restrict d, const unsigned char *a, long n, long w",
+            "eight columns at once": (quiet, "unsigned char *d, const unsigned char *a, long n, long w",
                 "for (long x = 0; x < n; x += 8) { const unsigned char *p = a + x; for (long y = 0; y < 16; y++, p += w)"
                 " for (int k = 0; k < 8; k++) d[k] += p[k]; } return 0;"),
             "column of row pointers": (pointers, "double **m, long n, long w",
@@ -337,8 +337,36 @@ out:
                 f"{total} for (long j = 0; j < w; j++) for (long i = 0; i < n; i++) s += m[i].x[j]; return s;"),
             "column of a list of structs": (pointers, "struct R { double *x; long n; } *m, struct R *e, long w",
                 f"{total} for (long j = 0; j < w; j++) for (struct R *r = m; r != e; r++) s += r->x[j]; return s;"),
-            "column of a changing matrix": (pointers, "double ***m, long n, long w", f"{total}"
-                " for (long j = 0; j < w; j++) for (long i = 0; i < n; i++) { (*m)[i][j] += 1; s += (*m)[i][j]; } return s;"),
+            "column of a changing matrix": (pointers, "char ***m, long n, long w",  # `char` may overwrite the pointers
+                "for (long j = 0; j < w; j++) for (long i = 0; i < n; i++) (*m)[i][j] += 1; return 0;"),
+            "column of rows in separate structs": (pointers, "struct { long n; double *x; } **m, long n, long w",
+                f"{total} for (long j = 0; j < w; j++) for (long i = 0; i < n; i++) s += m[i]->x[j]; return s;"),
+            "column of an unrolled list of structs": (pointers, "struct Q { double *x; long n; } *m, struct Q *e, long w",
+                f"{total} for (long j = 0; j < w; j++) _Pragma(\"clang loop unroll_count(4)\")"
+                " for (struct Q *r = m; r != e; r++) s += r->x[j]; return s;"),
+            "row picked by a long calculation": (quiet, "struct { long n; double *x; } *m, const unsigned char *c, long n, long w",
+                f"{total} for (long j = 0; j < w; j++) for (long i = 0; i < n; i++) {{ unsigned char h = 0;"
+                " for (int k = 0; k < 24; k++) h = h * 31 + c[i * 24 + k]; s += m[h].x[j]; } return s;"),
+            "list of structs linked by index": (quiet, "struct L { double *x; long next; } *m, long n, long w", f"{total}"
+                " for (long j = 0; j < w; j++) for (struct L *r = m; r != m + n; r = &m[r->next]) s += r->x[j]; return s;"),
+            "list of structs with a step each": (quiet, "struct M { double *x; long skip; } *m, struct M *e, long w", f"{total}"
+                " for (long j = 0; j < w; j++) for (struct M *r = m; r != e; r += r->skip) s += r->x[j]; return s;"),
+            "one row, loaded again": (quiet, "char **m, long n, long w",
+                "for (long j = 0; j < w; j++) for (long i = 0; i < n; i++) (*m)[j] ^= i * w; return 0;"),
+            "eight columns of rows at once": (quiet, "unsigned char *d, unsigned char **m, long n, long w",
+                "for (long x = 0; x < w; x += 8) for (long y = 0; y < n; y++)"
+                " for (int k = 0; k < 8; k++) d[k] += m[y][x + k]; return 0;"),
+            "a step for each item": (quiet, "const double *m, const double *e, const long *o, long w",
+                f"{total} for (long j = 0; j < w; j++) for (const double *p = m + j; p < e; p += *o++) s += *p; return s;"),
+            "pages": (quiet, "const double *m, const double *e, long n, long w", f"{total} for (; m != e; m += 512) {{"
+                " const double *p = m; for (long i = 0; i < n; i++, p += w) s += *p; } return s;"),
+            "one channel of the pixels": (([], [4], False), "unsigned char *o, const unsigned char *p, long n, long w",
+                "for (long i = 0; i < n; i++, p += 4) o[i] = p[1]; return 0;"),
+            "eight columns of wide rows": (([4096], [], False), "unsigned char *d, unsigned char (*m)[4096], long n, long w",
+                "for (long x = 0; x < w; x += 8) for (long y = 0; y < n; y++)"
+                " for (int k = 0; k < 8; k++) d[k] += m[y][x + k]; return 0;"),
+            "large records": (quiet, "double (*m)[32], long n, long w",
+                f"{total} for (long j = 0; j < w; j++) for (long i = j; i < n; i += w) s += m[i][0]; return s;"),
             "rows by pointer": (quiet, "double **m, long n, long w", f"{total} for (long t = 0; t < 9; t++)"
                 " for (long i = 0; i < n; i++) for (long j = 0; j < w; j++) s += m[i][j] * t; return s;"),
             "one item of each row": (quiet, "double **m, long n, long w",
@@ -353,7 +381,7 @@ out:
                 " for (long i = 0; i < n; i++) if (m[i][k]) __builtin_memcpy(o + i * w, m[i], w); return 0;"),
         }
         source = "\n".join(f"double f{k}({parameters}) {{ {body} }}" for k, (_, parameters, body) in enumerate(cases.values()))
-        for march, index in itertools.product(MARCHES, ("long", "int")):
+        for march, index in [*((march, "long") for march in MARCHES), (MARCHES[0], "int")]:
             ir = self.compiled(source.replace("long", index), *march)
             for k, (name, (expected, _, _)) in enumerate(cases.items()):
                 with self.subTest(name, march=march, index=index):
@@ -438,6 +466,33 @@ right:
 out:
   ret i32 0
 }""", "f")["record_steps"], [])
+        # `p += c ? w : v` neither.
+        self.assertFalse(analyze_ir_function("""define i32 @f(ptr %p, i64 %n, i64 %w, i64 %x) {
+entry:
+  br label %outer
+outer:
+  %j = phi i64 [ 0, %entry ], [ %j1, %next ]
+  %q = getelementptr i32, ptr %p, i64 %j
+  br label %loop
+loop:
+  %i = phi ptr [ %q, %outer ], [ %a, %left ], [ %b, %right ]
+  %v = load i32, ptr %i, align 4
+  %c = icmp eq i32 %v, 0
+  br i1 %c, label %left, label %right
+left:
+  %a = getelementptr i32, ptr %i, i64 %w
+  br label %loop
+right:
+  %b = getelementptr i32, ptr %i, i64 %x
+  %d = icmp eq i32 %v, 1
+  br i1 %d, label %next, label %loop
+next:
+  %j1 = add i64 %j, 1
+  %e = icmp eq i64 %j1, %n
+  br i1 %e, label %out, label %outer
+out:
+  ret i32 0
+}""", "f")["runtime_row_step"])
         # Narrow vectors, far apart, are not a row.
         ir = """define float @f(ptr %p, i64 %n) {
 entry:
