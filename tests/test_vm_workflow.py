@@ -285,6 +285,15 @@ class SourceLookupTests(unittest.TestCase):
         self.write("repo/tools/src/lib.rs", "// second\n")
         self.assertEqual(self.resolve(_hot("lib.rs:2", "src/lib.rs")), self.repo / "src/lib.rs")
 
+    @unittest.skipUnless(shutil.which("clang"), "needs clang")
+    def test_both_independent_leads_reach_the_brief(self):
+        corpus = Path(__file__).resolve().parents[1] / "benchmarks/known_speedups/column_major/slow.c"
+        source = self.write("repo/prog.c", corpus.read_text())
+        hot = _hot("prog.c:12", str(source), symbol="sum_matrix", demangled="sum_matrix", bare_name="sum_matrix")
+        first, second = self.brief(hot)["forensics"].split("\n")[:2]
+        self.assertIn("top advice: Load address scales by 16384 bytes", first)
+        self.assertIn("Also consider: Caller main passes loop-invariant arguments", second)
+
     def test_dependency_paths(self):
         cargo = "registry/src/index.crates.io-1949cf8c6b5b557f/memchr-2.7.4/src/lib.rs"
         for path in ("/root/.cargo/" + cargo, "/usr/local/cargo/" + cargo, "/usr/include/c++/13/bits/stl_algo.h",

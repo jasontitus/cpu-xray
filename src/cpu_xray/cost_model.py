@@ -40,6 +40,7 @@ class CPUCostEstimate:
     primary_regime: str
     bottleneck_flags: list[str] = field(default_factory=list)
     prescriptions: list[str] = field(default_factory=list)
+    secondary_advice: str = ""          # a second independent lead, which prescriptions[1] repeats
     static_profile: StaticCodeProfile | None = None
     evidence_available: bool = False
     ranking_eligible: bool = False
@@ -119,17 +120,7 @@ def _append_forensic_safety_flags(
         )
 
 
-def _work_hypothesis(code: StaticCodeProfile, cpu: CPUProfile) -> tuple[str, str] | None:
-    """Check for avoidable work before considering instruction scheduling."""
-    scale = max(code.load_index_scales, default=0)
-    if scale > cpu.cache_line_bytes:
-        return "STRIDED_ACCESS_LAYOUT", (
-            f"Load address scales by {scale} bytes per index unit vs {cpu.cache_line_bytes} bytes per cache line. "
-            "Try loop interchange for contiguous traversal or blocking if dependencies allow reordering.")
-    if code.pairwise_scan:
-        return "PAIRWISE_SCAN_ALGORITHM", (
-            "Nested loops compare elements of the same array. Check for quadratic work. "
-            "Try sorting a copy and scanning adjacent values, or use a set if order and memory allow.")
+def _loop_call_hypothesis(code: StaticCodeProfile) -> tuple[str, str] | None:
     calls = set(code.loop_callees)
     if calls & {"malloc", "calloc", "realloc", "free"}:
         return "ALLOCATION_IN_LOOP", "Check allocation frequency and reuse scratch storage if lifetimes allow."
@@ -145,15 +136,38 @@ def _work_hypothesis(code: StaticCodeProfile, cpu: CPUProfile) -> tuple[str, str
         return "CALLS_IN_LOOP", (
             f"Profile {', '.join(code.loop_callees) or 'indirect calls'} inside the loop. "
             "Consider batching or inlining if call overhead dominates.")
-    if code.repeated_callers:
-        return "REDUNDANT_PASS", (
-            f"Caller {code.repeated_callers[0]} has multiple calls to {code.function_name} with the same arguments. "
-            "Check for a redundant pass and reuse the previous result if inputs and side effects permit.")
-    if code.invariant_callers:
-        return "CALLER_INVARIANT_ARGUMENTS", (
-            f"Caller {code.invariant_callers[0]} passes loop-invariant arguments to {code.function_name}. "
-            "Hoist the call and cache its result only if data and side effects permit, preserving zero-trip behavior.")
     return None
+
+
+def _work_hypotheses(code: StaticCodeProfile, cpu: CPUProfile) -> list[tuple[str, str]]:
+    """Check for avoidable work before considering instruction scheduling.
+
+    Independent leads are all returned: the function's own access pattern and
+    algorithm first, then calls it makes, then how often it is called.
+    """
+    found = []
+    scale = max(code.load_index_scales, default=0)
+    if scale > cpu.cache_line_bytes:
+        found.append(("STRIDED_ACCESS_LAYOUT", (
+            f"Load address scales by {scale} bytes per index unit vs {cpu.cache_line_bytes} bytes per cache line. "
+            "Try loop interchange for contiguous traversal or blocking if dependencies allow reordering. "
+            "If no loop or caller moves along the row, keep the values read here in a compact array.")))
+    if code.pairwise_scan:
+        found.append(("PAIRWISE_SCAN_ALGORITHM", (
+            "Nested loops compare elements of the same array. Check for quadratic work. "
+            "Try sorting a copy and scanning adjacent values, or use a set if order and memory allow.")))
+    calls = _loop_call_hypothesis(code)
+    if calls:
+        found.append(calls)
+    if code.repeated_callers:
+        found.append(("REDUNDANT_PASS", (
+            f"Caller {code.repeated_callers[0]} has multiple calls to {code.function_name} with the same arguments. "
+            "Check for a redundant pass and reuse the previous result if inputs and side effects permit.")))
+    elif code.invariant_callers:
+        found.append(("CALLER_INVARIANT_ARGUMENTS", (
+            f"Caller {code.invariant_callers[0]} passes loop-invariant arguments to {code.function_name}. "
+            "Hoist the call and cache its result only if data and side effects permit, preserving zero-trip behavior.")))
+    return found
 
 
 def _capacity_text(est: CPUCostEstimate, cpu: CPUProfile) -> str:
@@ -222,7 +236,8 @@ def evaluate_cpu_cost(
                 "Different selected cycles are not comparable whole-function work units.",
             ],
         )
-    work = _work_hypothesis(static_prof, prof) if codegen_available else None
+    work = _work_hypotheses(static_prof, prof) if codegen_available else []
+    leads = [advice for _, advice in work]
     if codegen_available and static_prof.loop_calls:
         flags.append(f"NON_INLINED_CALLS_IN_LOOP({static_prof.loop_calls})")
     if codegen_available and static_prof.loop_callees:
@@ -254,15 +269,16 @@ def evaluate_cpu_cost(
             if fl_existing not in cap_flags:
                 cap_flags.append(fl_existing)
         cap_flags.append("STATIC_CYCLE_ESTIMATE_UNAVAILABLE")
-        cap_presc = ([work[1], *safety_presc] if work else [*safety_presc, "Capacity hypothesis only; obtain matching function codegen and CPU model before static ranking."])
+        cap_presc = ([*leads, *safety_presc] if work else [*safety_presc, "Capacity hypothesis only; obtain matching function codegen and CPU model before static ranking."])
         return CPUCostEstimate(
             cpu_id=prof.cpu_id, cpu_display_name=prof.display_name,
             function_name=static_prof.function_name, working_set_kb=round(ws_kb, 1) if ws_kb is not None else None,
             cache_residency_tier=cache_tier, modeled_random_load_cycles=load_lat_cyc,
             est_cycles_per_iter=None, est_effective_ipc=None, simd_utilization_ratio=0.0,
-            primary_regime=work[0] if work else "UNRESOLVED_OR_INLINED_SYMBOL" if missing_symbol else "CAPACITY_ONLY_UNAVAILABLE_TARGET_EVIDENCE",
+            primary_regime=work[0][0] if work else "UNRESOLVED_OR_INLINED_SYMBOL" if missing_symbol else "CAPACITY_ONLY_UNAVAILABLE_TARGET_EVIDENCE",
             bottleneck_flags=cap_flags,
             prescriptions=cap_presc,
+            secondary_advice=leads[1] if len(leads) > 1 else "",
             static_profile=static_prof, evidence_available=codegen_available, unavailable_reason=reason,
         )
 
@@ -273,7 +289,7 @@ def evaluate_cpu_cost(
         _append_forensic_safety_flags(static_prof, sl_flags, sl_safety_presc)
         sl_flags.append("NO_LOOP_IN_FUNCTION")
         sl_presc = (
-            [work[1], *sl_safety_presc] if work else [
+            [*leads, *sl_safety_presc] if work else [
                 *sl_safety_presc,
                 "Function has no natural loops in IR (likely an outer wrapper or straight-line helper); "
                 "inspect its loop-bearing callees instead.",
@@ -289,9 +305,10 @@ def evaluate_cpu_cost(
             est_cycles_per_iter=round(static_prof.mca.mca_cycles_per_iter, 2),
             est_effective_ipc=round(static_prof.mca.mca_ipc, 2),
             simd_utilization_ratio=min(1.0, float(static_prof.max_simd_bits) / float(max(128, prof.vector_datapath_bits))),
-            primary_regime=work[0] if work else "STRAIGHT_LINE_NO_LOOP",
+            primary_regime=work[0][0] if work else "STRAIGHT_LINE_NO_LOOP",
             bottleneck_flags=sl_flags,
             prescriptions=sl_presc,
+            secondary_advice=leads[1] if len(leads) > 1 else "",
             static_profile=static_prof,
             evidence_available=True,
             ranking_eligible=True,
@@ -431,8 +448,8 @@ def evaluate_cpu_cost(
         prescriptions.insert(0, "No supported loop regime identified; inspect the loop and workload before prescribing SIMD or bandwidth optimizations.")
 
     if work:
-        regime, recommendation = work
-        prescriptions = [recommendation]
+        regime = work[0][0]
+        prescriptions = leads
     return CPUCostEstimate(
         cpu_id=prof.cpu_id,
         cpu_display_name=prof.display_name,
@@ -446,6 +463,7 @@ def evaluate_cpu_cost(
         primary_regime=regime,
         bottleneck_flags=flags,
         prescriptions=prescriptions[:4],
+        secondary_advice=leads[1] if len(leads) > 1 else "",
         static_profile=static_prof,
         evidence_available=True,
         ranking_eligible=True,
@@ -566,6 +584,8 @@ def render_compact_turn2_digest(
         lines.append("Actionable Flags: " + ", ".join(est.bottleneck_flags[:5]))
     if est.prescriptions:
         lines.append("Top Prescription: " + est.prescriptions[0])
+    if est.secondary_advice:
+        lines.append("Also Consider: " + est.secondary_advice)
     return "\n".join(lines)
 
 
@@ -790,7 +810,7 @@ def render_synthesis_dossier(
             lines.append("  Unavailable cycle evidence: " + est.unavailable_reason)
         if est.bottleneck_flags:
             lines.append("  Flags: " + ", ".join(est.bottleneck_flags))
-        for p_idx, presc in enumerate(est.prescriptions[:2], start=1):
+        for p_idx, presc in enumerate(est.prescriptions[:3 if est.secondary_advice else 2], start=1):
             lines.append(f"  Action {p_idx}: {presc}")
         if include_extracted_chunk and target_chunk and target_chunk.language != "rust":
             lines.append(f"\n--- Active source context [{ch.cpu_id}] ---\n" + target_chunk.assembled_prompt_chunk)

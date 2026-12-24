@@ -21,6 +21,7 @@ import collections
 from dataclasses import asdict, dataclass, field, replace
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -1770,44 +1771,204 @@ def _caller_hints(functions, target):
     return repeated, invariant
 
 
-def _load_patterns(ssa, loops, header_phis):
-    """Recognize simple integer GEP scales and nested comparisons of two array elements.
+_VALUE = r"(%[\w.$]+|@[\w.$]+|-?\d+|zeroinitializer|splat \(i\d+ -?\d+\)|<i\d+ [^<>]*>)"
+_INT_TYPE = r"(?:i\d+|<(?:vscale x )?\d+ x i\d+>)"
+_PTR_TYPE = r"(?:ptr|<(?:vscale x )?\d+ x ptr>)"
+_IR_TYPE = r"((?:\[\d+ x )*(?:i\d+|half|bfloat|float|double|ptr)\]*|<(?:vscale x )?\d+ x (?:i\d+|half|bfloat|float|double|ptr)>)"
+_BINARY = re.compile(rf"(add|sub|mul|shl|or disjoint|or) (?:n[us]w )*{_INT_TYPE} {_VALUE}, {_VALUE}(?:, !|$)")
+_WIDEN = re.compile(rf"(?:sext|zext)(?: nneg)? {_INT_TYPE} {_VALUE} to ")
+_GEP = re.compile(rf"getelementptr (?:(?:inbounds|nuw|nusw) )*{_IR_TYPE}, {_PTR_TYPE} {_VALUE}((?:, {_INT_TYPE} {_VALUE})+)(?:, !|$)")
+_SPLAT = re.compile(r"shufflevector <[^<>]*> (%[\w.$]+), <[^<>]*> \w+, <[^<>]*> zeroinitializer")
+_INSERT = re.compile(rf"insertelement <[^<>]*> (?:poison|undef), \w+ {_VALUE}, i\d+ 0(?:, !|$)")
+_LOAD = re.compile(rf"load (?:atomic )?(?:volatile )?{_IR_TYPE}, ptr {_VALUE}")
+_GATHER = re.compile(rf"(?:tail )?call (?:\w+ )*<\d+ x (\w+)> @llvm\.masked\.gather[\w.]*\({_PTR_TYPE}(?: align \d+)? {_VALUE}")
+_CALL = re.compile(r"(?:%\S+ = )?(?:(?:tail|musttail|notail) )?(?:call|invoke) (?!.*@llvm\.(?:prefetch|assume)\b)")
+_POINTER_ARGUMENT = re.compile(r"[(,] ?ptr (?:[^,()]|\([^()]*\))*?(%[\w.$]+)")
+_INCOMING = re.compile(rf"\[ {_VALUE}, %([\w.$]+) \]")
 
-    Report bytes per index unit, not bytes per unrolled iteration. Ignore complex GEPs.
+
+def _type_bytes(text: str) -> int:
+    counts = re.findall(r"(\d+) x ", text)
+    scalar = re.sub(r"^.* x |[\]>]", "", text)
+    bits = int(scalar[1:]) if scalar[0] == "i" else {"half": 16, "bfloat": 16, "float": 32}.get(scalar, 64)
+    return math.prod(map(int, counts)) * ((bits + 7) // 8)
+
+
+@dataclass(frozen=True)
+class _Address:
+    """`sum(terms[value] * factor) + offset`, plus `lane` more per vector lane."""
+    terms: tuple[tuple[str, int], ...] = ()
+    offset: int = 0
+    lane: int = 0
+
+    def plus(self, other: _Address, factor: int = 1) -> _Address:
+        terms = dict(self.terms)
+        for name, count in other.terms:
+            terms[name] = terms.get(name, 0) + count * factor
+        return _Address(tuple(sorted((k, v) for k, v in terms.items() if v)),
+                        self.offset + other.offset * factor, self.lane + other.lane * factor)
+
+
+class _Addresses:
+    """Express SSA integers and pointers as linear functions of values that cannot be followed further."""
+
+    def __init__(self, ssa: dict[str, str], back_edges: dict[str, frozenset[str]]):
+        self.ssa = ssa
+        self.back_edges = back_edges  # phi -> blocks whose incoming value belongs to a later iteration
+        self.known: dict[str, _Address | None] = {}
+
+    def of(self, value: str, depth: int = 0) -> _Address | None:
+        """None when a vector's lanes are not evenly spaced, or not known to be."""
+        if value.startswith("@"):
+            return _Address(((value, 1),))
+        if value.startswith("%"):
+            if value not in self.known:
+                self.known[value] = None if depth > 40 else self._instruction(value, depth + 1)
+            return self.known[value]
+        if value == "zeroinitializer":
+            return _Address()
+        numbers = [int(n) for n in re.findall(r"(?:^|i\d+ )(-?\d+)", value)]
+        steps = {b - a for a, b in zip(numbers, numbers[1:])} or {0}
+        if not numbers or len(steps) > 1 or value.startswith("<") and value.count(",") != len(numbers) - 1:
+            return None
+        return _Address((), numbers[0], steps.pop())
+
+    def _instruction(self, name: str, depth: int) -> _Address | None:
+        text = self.ssa.get(name, "")
+        itself = _Address(((name, 1),))
+        binary = _BINARY.match(text)
+        if binary:
+            left, right = self.of(binary[2], depth), self.of(binary[3], depth)
+            if left is None or right is None:
+                return None
+            if binary[1] in ("add", "or disjoint"):
+                return left.plus(right)
+            if binary[1] == "sub":
+                return left.plus(right, -1)
+            if binary[1] == "or":  # LLVM before 18 does not say "disjoint"
+                step = math.gcd(left.offset, left.lane, *(count for _, count in left.terms))
+                spare_bits = not right.terms and not right.lane and 0 <= right.offset < (step & -step)
+                return left.plus(right) if spare_bits else self._opaque(name, text)
+            if binary[1] == "mul" and not left.terms and not left.lane:
+                left, right = right, left
+            if not right.terms and not right.lane and (binary[1] == "mul" or 0 <= right.offset < 64):
+                return _Address().plus(left, right.offset if binary[1] == "mul" else 1 << right.offset)
+        widen = _WIDEN.match(text)
+        if widen:
+            return self.of(widen[1], depth)
+        gep = _GEP.match(text)
+        if gep:
+            address, unit = self.of(gep[2], depth), gep[1]
+            for index in re.findall(rf", {_INT_TYPE} {_VALUE}", gep[3]):
+                part = self.of(index, depth)
+                if address is None or part is None or not unit:
+                    return None
+                address = address.plus(part, _type_bytes(unit))
+                inner = re.match(r"\[\d+ x (.*)\]$", unit)
+                unit = inner[1] if inner else ""
+            return address
+        splat = _SPLAT.match(text)
+        if splat:
+            insert = _INSERT.match(self.ssa.get(splat[1], ""))
+            return self.of(insert[1], depth) if insert else None
+        lane = re.match(r"extractelement <[^<>]*> (%[\w.$]+), i\d+ (\d+)", text)
+        if lane:
+            vector = self.of(lane[1], depth)
+            return replace(vector, offset=vector.offset + vector.lane * int(lane[2]), lane=0) if vector else itself
+        if re.match(r"phi <", text):
+            # Lanes keep the spacing they start with: only phis stepped by a constant are used.
+            starts = [self.of(value, depth) for value, block in _INCOMING.findall(text)
+                      if block not in self.back_edges.get(name, ())]
+            lanes = {start.lane if start else None for start in starts}
+            return replace(itself, lane=lanes.pop()) if len(lanes) == 1 and None not in lanes else None
+        return self._opaque(name, text)
+
+    @staticmethod
+    def _opaque(name: str, text: str) -> _Address | None:
+        return None if re.match(r"(?:\w+ )*?<", text) else _Address(((name, 1),))
+
+
+def _load_patterns(block_insns, loops, header_phis):
+    """Steps, in bytes, that use little of each cache line, and nested comparisons of two array elements.
+
+    Report bytes per index unit, not bytes per unrolled iteration. Ignore addresses that also
+    depend on something else the loop computes, such as `m[i][column[i]]`, and steps not known
+    at compile time, such as `m[i * width]`.
     """
+    ssa, home = {}, {}
+    for block, lines in block_insns.items():
+        for line in lines:
+            name, assign, rhs = line.partition(" = ")
+            if assign and _REGISTER.fullmatch(name):
+                ssa[name], home[name] = rhs, block
+    regions = {h: frozenset(nodes) for h, _, nodes in loops}
+    addresses = _Addresses(ssa, {name: regions.get(block, frozenset()) for name, block in home.items()})
     induction = {}
-    for h, _, _ in loops:
-        for var, rhs in header_phis.get(h, []):
-            if any(re.match(r"add .*?" + re.escape(var) + r", -?\d+\b", ssa.get(reg, ""))
-                   for reg in _REGISTER.findall(rhs)):
-                induction[var] = h
-    loads = {}
+    for header, nodes in regions.items():
+        for var, rhs in header_phis.get(header, []):
+            steps = [addresses.of(value) for value, block in _INCOMING.findall(rhs) if block in nodes]
+            if steps and not rhs.startswith("phi ptr") and all(
+                    s and s.terms == ((var, 1),) and s.offset for s in steps):
+                induction[var] = header
+
+    elements = {}
+    terms_read: dict[str, set] = {header: set() for header in regions}
+    terms_passed: dict[str, set] = {header: set() for header in regions}
+    loads: dict[tuple, dict[int, int]] = {}  # (loop, bytes per step, address terms) -> {offset: bytes read}
+    innermost = {block: header for header in sorted(regions, key=lambda h: -len(regions[h])) for block in regions[header]}
+    for block in innermost:
+        for line in block_insns[block]:
+            if _CALL.match(line):
+                for pointer in _POINTER_ARGUMENT.findall(line):
+                    address = addresses.of(pointer)
+                    terms_passed[innermost[block]].update(address.terms if address else ())
+    for name, rhs in ssa.items():
+        header = innermost.get(home[name])
+        match = (_LOAD.match(rhs) or _GATHER.match(rhs)) if header is not None else None
+        address = addresses.of(match[2]) if match else None
+        if address is None:
+            continue
+        terms_read[header].update(address.terms)
+        indexes = [(var, count) for var, count in address.terms if var in induction]
+        if len(indexes) == 1:
+            (var, item), = indexes
+            elements[name] = (item, tuple(t for t in address.terms if t[0] != var)), address.offset, induction[var]
+        moving = [(var, count) for var, count in address.terms if home.get(var) in regions[header]]
+        stride = address.lane if "masked.gather" in rhs else moving[0][1] if len(moving) == 1 else 0
+        if stride and all(induction.get(var) == header for var, _ in moving):
+            read = loads.setdefault((header, abs(stride), address.terms), {})
+            offset = address.offset % abs(stride)
+            read[offset] = max(read.get(offset, 0), _type_bytes(match[1]))
+
+    def dense(stride: int, read: dict[int, int]) -> bool:
+        """Blocked loops and unrolled rows use most of every cache line they touch."""
+        touched, end = 0, None
+        for offset in sorted(read):
+            if end is None or offset + read[offset] > end:
+                touched, end = touched + 64, max(offset, end or 0) + 64
+        return 2 * sum(read.values()) >= min(stride, touched)
+
     scales = set()
-    for dest, rhs in ssa.items():
-        address = re.match(r"load [^,]+, ptr (%[\w.$]+)", rhs)
-        if not address:
-            continue
-        gep = re.match(r"getelementptr (?:\w+ )*?(?:\[(\d+) x i8\]|i(\d+)), ptr (%[\w.$]+), i\d+ (%[\w.$]+)(?:, !|$)",
-                       ssa.get(address[1], ""))
-        if not gep:
-            continue
-        scale = int(gep[1]) if gep[1] else int(gep[2]) // 8
-        index = gep[4]
-        factor = re.match(r"(mul|shl) .*?(%[\w.$]+), (\d+)\b", ssa.get(index, ""))
-        if factor and int(factor[3]) < 2**63:
-            if factor[1] == "shl" and int(factor[3]) >= 64:
-                continue
-            scale *= 1 << int(factor[3]) if factor[1] == "shl" else int(factor[3])
-            index = factor[2]
-        if index in induction:
-            scales.add(scale)
-            loads[dest] = (gep[3], induction[index])
-    regions = {h: nodes for h, _, nodes in loops}
+    for header, nodes in regions.items():
+        groups = [(stride, terms, dense(stride, read)) for (h, stride, terms), read in loads.items() if h == header]
+        # A load per row is no column walk when an inner loop, a callee (`memcpy(out, m[i], n)`)
+        # or an unrolled loop also uses the same rows.
+        along = {term for other in regions if regions[other] < nodes for term in terms_read[other] | terms_passed[other]}
+        along |= terms_passed[header]
+        along.update(term for _, terms, whole in groups if whole for term in terms)
+        nested = any(other < nodes for other in regions.values())
+        for stride, terms, whole in groups:
+            moving = {term for term in terms if home.get(term[0]) in nodes}
+            # With no second index (`m[i][0]`, `m[i][i]`) nothing says that another order exists,
+            # so at least no inner loop may be doing the real work.
+            if not whole and not moving & along and (len(terms) - len(moving) > 1 or not nested):
+                scales.add(stride)
     for rhs in ssa.values():
         if rhs.startswith(("icmp eq ", "icmp ne ")):
-            pair = [loads[r] for r in _REGISTER.findall(rhs) if r in loads]
-            if len(pair) == 2 and pair[0][0] == pair[1][0]:
-                x, y = (regions[h] for _, h in pair)
+            pair = [elements[r] for r in _REGISTER.findall(rhs) if r in elements]
+            # `a[i]` and `a[j + 1]` share an array. Further apart they may be two arrays in one object.
+            if len(pair) == 2 and pair[0][0] == pair[1][0] and abs(pair[0][1] - pair[1][1]) in (0, abs(pair[0][0][0])):
+                x, y = (regions[h] for _, _, h in pair)
                 if x < y or y < x:
                     return sorted(scales), True
     return sorted(scales), False
@@ -1938,7 +2099,7 @@ def analyze_ir_function(
             callees.add(name)
             if not local.intersection(_REGISTER.findall(call[2])):
                 invariant.add(name)
-    scales, pairwise = _load_patterns(ssa_rhs, loops, header_phis)
+    scales, pairwise = _load_patterns(block_insns, loops, header_phis)
     repeated, invariant_callers = _caller_hints(all_funcs, matched)
 
     # Detect loop-carried memory chain (`phi` -> `gep` -> `load` -> back into `phi`)

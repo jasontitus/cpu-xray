@@ -1483,6 +1483,8 @@ def _extract_target_brief(
                         f"flags: {', '.join(est.bottleneck_flags[:4]) or 'none'} | "
                         f"top advice: {(est.prescriptions or ['n/a'])[0]}"
                     )
+                    if est.secondary_advice:
+                        target["forensics"] += "\nAlso consider: " + est.secondary_advice
                 if sprof.mca.loop_asm_preview:
                     target["forensics"] += "\nHeuristic assembly preview: " + " ; ".join(sprof.mca.loop_asm_preview)
         except Exception as exc:
