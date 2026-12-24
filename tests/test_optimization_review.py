@@ -327,6 +327,9 @@ out:
                 " c += s[j * i]; return c; }",
             "diagonal":
                 "double f(double *m, long n) { double s = 0; for (long i = 0; i < n; i++) s += m[i * n + i]; return s; }",
+            "row read by pointer up to a zero":
+                "long f(const long *m, const long *e, long k) { long s = 0; for (const long *r = m; r != e; r += 512) {"
+                " long q = r[k]; for (const long *x = r; *x; x++) s = (s ^ *x) * q; } return s; }",
             "row copied when one item is set":
                 "void *memcpy(void *, const void *, unsigned long); void f(char *o, char *m, long n, long w) {"
                 " for (long k = 0; k < w; k++) for (long i = 0; i < n; i++)"
