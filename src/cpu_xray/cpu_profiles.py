@@ -913,9 +913,10 @@ def detect_local_cpu_id() -> str:
         }
         if brand in apple_products:
             return apple_products[brand]
-        match = re.fullmatch(r"apple (m[1-5])(?: (pro|max|ultra))?", brand)
+        # A virtual Mac names its core only: "apple m1 (virtual)".
+        match = re.fullmatch(r"apple (m[1-5])(?: (pro|max|ultra)| \((virtual)\))?", brand)
         if match:
-            return brand.removeprefix("apple ").replace(" ", "_")
+            return "_".join(filter(None, match.groups()))
     elif sysname == "linux":
         try:
             cpuinfo = _linux_cpuinfo()

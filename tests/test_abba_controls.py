@@ -109,7 +109,8 @@ class TestABBAControls(unittest.TestCase):
     def test_wait_resets_on_busy_observation(self):
         now = [0.0]
         def sleep(seconds):
-            now[0] += seconds
+            if seconds >= 1:  # not `subprocess` polling a child, as on macOS
+                now[0] += seconds
         hosts = [{'quiet_for_timing': q} for q in (True, False, True, True, True, True)]
         with patch.object(profiler.time, 'monotonic', side_effect=lambda: now[0]), patch.object(
             profiler.time, 'sleep', side_effect=sleep,
