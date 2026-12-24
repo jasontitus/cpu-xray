@@ -2029,8 +2029,6 @@ def _load_patterns(block_insns, loops, header_phis) -> dict[str, Any]:
             continue
         values, count = across[0]
         step = None if len(values) > 1 else abs(count * pointers[values[0]][1] if values[0] in pointers else count)
-        if gather and any(moves(tuple(v for v in values if v != _LANE), header)):
-            continue
         offset = address.offset % step if step else address.offset
         lanes = re.match(r"<(\d+) x", match[1])
         size = _type_bytes(match[1]), int(lanes[1]) if lanes else 0
@@ -2066,7 +2064,11 @@ def _load_patterns(block_insns, loops, header_phis) -> dict[str, Any]:
                 # unless that is the width, as in `sieve[i * j + 2 * j]`.
                 width = {v for values, _ in moving for v in values}
                 runtime |= picks_column([term for term in other if term[0][0] not in width], nodes)
-            elif len(other) > 1 or any(
+                continue
+            # Swapping with a loop that takes even larger steps would not help.
+            other = [(values, count) for values, count in other if not (
+                values[0] in counters and nodes <= regions[counters[values[0]]] and abs(count) >= step)]
+            if len(other) > 1 or any(
                     v in pointers and picks_column(origins(v)[1], nodes) for (v, *_), _ in moving):
                 rows.add(step)
             elif not nested:
@@ -2084,8 +2086,8 @@ def _load_patterns(block_insns, loops, header_phis) -> dict[str, Any]:
                 # or the loop goes on from where it last stopped (a merge).
                 array = [v for terms, _ in first for values, _ in terms for v in values]
                 search = search or leaves_when_equal(name, rhs, inner) and not depends_on(
-                    [counter, *array], {pair[1], outer, counter}, inner)
-    return {"load_index_scales": sorted(rows), "record_steps": sorted(records - rows), "runtime_row_step": runtime,
+                    [counter, *array], {outer, counter}, inner)
+    return {"load_index_scales": sorted(rows), "record_steps": sorted(records), "runtime_row_step": runtime,
             "pairwise_scan": pairwise, "nested_search": search and not pairwise}
 
 

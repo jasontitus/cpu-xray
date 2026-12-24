@@ -4,6 +4,7 @@ import itertools
 import json
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import tempfile
@@ -258,6 +259,12 @@ out:
         self.assertEqual(of(*lines), sum_of(-6, i_w=1, w=3, i=-2))
         self.assertEqual(of(*lines, value="%x"), sum_of(i_w=1, lane_w=1))
         self.assertEqual(of(*lines, value="%y"), sum_of(i_w=1, w=2))
+        # LLVM may calculate an `int` index in either width.
+        for product in ("%t = trunc nuw nsw i64 %i to i32", "%m = mul i32 %t, %w", "%v = zext i32 %m to i64"), (
+                "%m = mul nsw i64 %i, %w", "%v = and i64 %m, 4294967295"):
+            self.assertEqual(of(*product), sum_of(i_w=1))
+        self.assertEqual(of("%v = and i64 %i, 255"), sum_of(v=1))
+        self.assertEqual(of("%v = trunc i64 %i to i8"), sum_of(v=1))
         powers = ["%0 = mul i64 %p, %q"] + [f"%{n + 1} = mul i64 %{n}, %{n}" for n in range(30)]
         self.assertIsNotNone(of(*powers, value="%30"))  # no explosion
 
@@ -337,9 +344,30 @@ out:
                  " return s; }", 4104),
                 ("int f(int m[][512], long n) { int s = 0; for (long i = 0; i < n; i++) s += m[i][3]; return s; }", 2048),
                 ("int f(int *p, int *end) { int s = 0; for (; p != end; p += 64) s += p[3]; return s; }", 256),
+                ("int f(const int *m, long n) { int s = 0; for (long j = 0; j < n; j++) { const int *p = m + j * 8192;"
+                 " for (long i = 0; i < 128; i++, p += 64) s += *p; } return s; }", 256),  # the outer loop picks a page
         ), MARCHES):
             with self.subTest(source, march=march):
                 self.assertEqual(self.leads(source, *march), ([], [step], False))
+        # `p += c ? 64 : 128` has no single step.
+        self.assertEqual(analyze_ir_function("""define i32 @f(ptr %p, ptr %e) {
+entry:
+  br label %loop
+loop:
+  %i = phi ptr [ %p, %entry ], [ %a, %left ], [ %b, %right ]
+  %v = load i32, ptr %i, align 4
+  %c = icmp eq i32 %v, 0
+  br i1 %c, label %left, label %right
+left:
+  %a = getelementptr i8, ptr %i, i64 256
+  br label %loop
+right:
+  %b = getelementptr i8, ptr %i, i64 512
+  %d = icmp eq ptr %b, %e
+  br i1 %d, label %out, label %loop
+out:
+  ret i32 0
+}""", "f")["record_steps"], [])
         # Narrow vectors, far apart, are not a row.
         ir = """define float @f(ptr %p, i64 %n) {
 entry:
@@ -431,8 +459,13 @@ out:
                 with self.subTest(name, march=march):
                     ir = subprocess.run(["clang", *march, "-O2", "-S", "-emit-llvm", "-x", "c", "-", "-o", "-"],
                                         input=source, text=True, capture_output=True, check=True).stdout
-                    info = analyze_ir_function(ir, "f")
-                    self.assertEqual((info["nested_search"], info["pairwise_scan"]), (expected, False))
+                    # The same test the other way round.
+                    turned = re.sub(r"icmp eq (i32 .*\n\s+br i1 %\S+), label (\S+), label (\S+)",
+                                    r"icmp ne \1, label \3, label \2", ir)
+                    self.assertTrue(turned != ir or not expected)
+                    for text in (ir, turned):
+                        info = analyze_ir_function(text, "f")
+                        self.assertEqual((info["nested_search"], info["pairwise_scan"]), (expected, False))
         code = StaticCodeProfile("f", "f", "clang", "aarch64", target_cpu_id="m1", num_basic_blocks=3, num_loops=2,
                                  nested_search=True)
         lead = cost_model.evaluate_cpu_cost(code, "m1")
@@ -456,6 +489,9 @@ out:
             "rows": (quiet, "m: &[[f64; 512]]) -> f64 { let mut s = 0.0; for r in m { for x in r { s += x; } } s"),
             "rows scaled by one item": (quiet, "m: &mut [[f32; 1024]], k: usize) {"
                                         " for r in m { let q = r[k]; for x in r.iter_mut() { *x /= q; } }"),
+            "rows hashed one item at a time": (quiet, "m: &[[u64; 512]], k: usize) -> u64 { let mut s = 0u64;"
+                                               " for r in m { let q = r[k & 511]; for x in r { s = (s.rotate_left(5) ^ x)"
+                                               ".wrapping_mul(q); } } s"),
             "elimination": (quiet, "m: &mut [[f64; 256]], p: &[f64; 256], k: usize) {"
                             " for r in m { let q = r[k]; for (x, y) in r.iter_mut().zip(p) { *x -= q * y; } }"),
             "whole small records": (quiet, "m: &[[u64; 16]]) -> u64 {"
