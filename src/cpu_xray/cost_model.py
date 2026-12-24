@@ -143,15 +143,24 @@ def _work_hypotheses(code: StaticCodeProfile, cpu: CPUProfile) -> list[tuple[str
     """Check for avoidable work before considering instruction scheduling.
 
     Independent leads are all returned: the function's own access pattern and
-    algorithm first, then calls it makes, then how often it is called.
+    algorithm first, then calls it makes, how often it is called, and last a
+    layout change that pays off only when the loop runs often.
     """
     found = []
     scale = max(code.load_index_scales, default=0)
     if scale > cpu.cache_line_bytes:
         found.append(("STRIDED_ACCESS_LAYOUT", (
             f"Load address scales by {scale} bytes per index unit vs {cpu.cache_line_bytes} bytes per cache line. "
-            "Try loop interchange for contiguous traversal or blocking if dependencies allow reordering. "
-            "If no loop or caller moves along the row, keep the values read here in a compact array.")))
+            "Try loop interchange for contiguous traversal or blocking if dependencies allow reordering.")))
+    elif code.runtime_row_step:
+        found.append(("STRIDED_ACCESS_LAYOUT", (
+            "The inner loop steps by a row width known only at run time while an outer loop picks the column. "
+            f"If a row is longer than {cpu.cache_line_bytes} bytes, try loop interchange for contiguous traversal "
+            "or blocking if dependencies allow reordering.")))
+    if code.nested_search:
+        found.append(("NESTED_LINEAR_SEARCH", (
+            "An inner loop searches an array from the start for each item of an outer loop. "
+            "If the array can grow long, look the item up in a hash set or a sorted array instead.")))
     if code.pairwise_scan:
         found.append(("PAIRWISE_SCAN_ALGORITHM", (
             "Nested loops compare elements of the same array. Check for quadratic work. "
@@ -167,6 +176,12 @@ def _work_hypotheses(code: StaticCodeProfile, cpu: CPUProfile) -> list[tuple[str
         found.append(("CALLER_INVARIANT_ARGUMENTS", (
             f"Caller {code.invariant_callers[0]} passes loop-invariant arguments to {code.function_name}. "
             "Hoist the call and cache its result only if data and side effects permit, preserving zero-trip behavior.")))
+    record = max(code.record_steps, default=0)
+    if record > cpu.cache_line_bytes:
+        found.append(("SPARSE_RECORD_ACCESS", (
+            f"Each iteration moves {record} bytes but reads little of each {cpu.cache_line_bytes}-byte cache line. "
+            "If this loop runs often, keep the values it reads in a compact array. "
+            "If a caller repeats it for neighbouring values, handle those together instead.")))
     return found
 
 

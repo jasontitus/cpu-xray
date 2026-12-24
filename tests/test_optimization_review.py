@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 from cpu_xray import autopilot, autotuner, cost_model, diff_tester, hotspot, profiler
 from cpu_xray.cpu_profiles import CPU_PROFILES
-from cpu_xray.ir_asm_analyzer import StaticCodeProfile, MCALoopSimulation, _Address, _Addresses, _load_patterns, analyze_ir_function
+from cpu_xray.ir_asm_analyzer import StaticCodeProfile, MCALoopSimulation, _LANE, _Address, _Addresses, _load_patterns, analyze_ir_function
 
 # Baseline x86-64 or arm64, scalarized AVX2 gathers, two gather widths, NEON and scalable vectors.
 MARCHES = [["--target=x86_64-linux-gnu", *flags] for flags in (
@@ -49,10 +49,12 @@ class AdviceTests(unittest.TestCase):
                         self.assertIn(spec["advice_keyword"], estimate.prescriptions[0].lower())
 
     @staticmethod
-    def steps(source, *flags):
+    def leads(source, *flags):
+        """Column steps, record steps and whether a run-time row width was seen."""
         ir = subprocess.run(["clang", "-O2", *flags, "-x", "c", "-S", "-emit-llvm", "-", "-o", "-"],
                             input=source, text=True, capture_output=True, check=True).stdout
-        return analyze_ir_function(ir, "f")["load_index_scales"]
+        info = analyze_ir_function(ir, "f")
+        return info["load_index_scales"], info["record_steps"], info["runtime_row_step"]
 
     @unittest.skipUnless(shutil.which("clang"), "needs native clang")
     def test_column_walks_are_found_for_every_type_shape_and_target(self):
@@ -65,10 +67,10 @@ class AdviceTests(unittest.TestCase):
                 shapes.items(), MARCHES, (("unsigned char", 1), ("int", 4), ("float", 4), ("double", 8))):
             for access, expected in zip(order, ([512 * size], [])):
                 with self.subTest(shape=shape, march=march, type=name, access=access):
-                    self.assertEqual(self.steps(
+                    self.assertEqual(self.leads(
                         f"typedef {name} T; extern T table[512][512];\n"
                         f"T f({shape}) {{ T s = 0; for (long j = 0; j < 512; j++)"
-                        f" for (long i = 0; i < 512; i++) s += {access}; return s; }}", *march), expected)
+                        f" for (long i = 0; i < 512; i++) s += {access}; return s; }}", *march), (expected, [], False))
 
     @unittest.skipUnless(shutil.which("clang"), "needs native clang")
     def test_large_steps_that_are_not_column_walks_stay_quiet(self):
@@ -148,10 +150,10 @@ class AdviceTests(unittest.TestCase):
         }
         for (name, source), march in itertools.product(quiet.items(), MARCHES):
             with self.subTest(name, march=march):
-                self.assertEqual(self.steps(source, *march), [])
+                self.assertEqual(self.leads(source, *march), ([], [], False))
         for (name, (source, step)), march in itertools.product(loud.items(), MARCHES):
             with self.subTest(name, march=march):
-                self.assertEqual(self.steps(source, "-fno-discard-value-names", *march), [step])
+                self.assertEqual(self.leads(source, "-fno-discard-value-names", *march), ([step], [], False))
 
     @unittest.skipUnless(shutil.which("clang"), "needs native clang")
     def test_pairwise_scans_of_part_of_an_object_are_found(self):
@@ -179,8 +181,8 @@ class AdviceTests(unittest.TestCase):
                           "%same = icmp eq i32 %x, %y", "%j1 = add i64 %j, 1"],
                 "latch": ["%i1 = add i64 %i, 1"],
             }, [("outer", "latch", {"outer", "inner", "latch"}), ("inner", "inner", {"inner"})], {
-                "outer": [("%i", "phi i64 [ 0, %entry ], [ %i1, %latch ]")],
-                "inner": [("%j", "phi i64 [ 0, %outer ], [ %j1, %inner ]")]})[1]
+                "outer": [("%i", "i64 [ 0, %entry ], [ %i1, %latch ]")],
+                "inner": [("%j", "i64 [ 0, %outer ], [ %j1, %inner ]")]})["pairwise_scan"]
 
         self.assertTrue(scan(8, 8))     # s->items[i].x == s->items[j].x
         self.assertTrue(scan(8, 16))    # the same field, one item further
@@ -194,8 +196,8 @@ class AdviceTests(unittest.TestCase):
                 body += [f"%o{n} = add i64 %i, {n * 3}", f"%p{n} = getelementptr [512 x i32], ptr %m{n}, i64 %o{n}, i64 %c",
                          f"%x{n} = load i32, ptr %p{n}, align 4"]
             started = time.process_time()
-            steps, _ = _load_patterns({"loop": body}, [("loop", "loop", {"loop"})], {"loop": [("%i", body[0][5:])]})
-            self.assertEqual(steps, [2048])
+            found = _load_patterns({"loop": body}, [("loop", "loop", {"loop"})], {"loop": [("%i", body[0][9:])]})
+            self.assertEqual(found["load_index_scales"], [2048])
             return time.process_time() - started
 
         self.assertLess(seconds(16000), 20 * max(seconds(2000), 0.02))  # quadratic would be 64 times
@@ -217,7 +219,7 @@ loop:
 out:
   ret i32 %x
 }}
-""", "f")["load_index_scales"]
+""", "f")["record_steps"]
 
         self.assertEqual(steps("7"), [2048])
         self.assertEqual(steps("%b"), [])  # here the two cancel out
@@ -226,19 +228,268 @@ out:
         def of(*lines, value="%v"):
             return _Addresses(dict(line.split(" = ", 1) for line in lines), {}).of(value)
 
-        self.assertEqual(of("%v = shl nuw <4 x i64> <i64 0, i64 1, i64 2, i64 3>, <i64 9, i64 9, i64 9, i64 9>").lane, 512)
-        self.assertEqual(of("%v = mul <4 x i64> <i64 5, i64 6, i64 7, i64 8>, splat (i64 100)"), _Address((), 500, 100))
+        def sum_of(offset=0, **terms):
+            return _Address.total([(["%" + v if v != "lane" else _LANE for v in name.split("_")], count)
+                                   for name, count in terms.items()], offset)
+
+        self.assertEqual(of("%v = shl nuw <4 x i64> <i64 0, i64 1, i64 2, i64 3>, <i64 9, i64 9, i64 9, i64 9>"),
+                         sum_of(lane=512))
+        self.assertEqual(of("%v = mul <4 x i64> <i64 5, i64 6, i64 7, i64 8>, splat (i64 100)"), sum_of(500, lane=100))
         for uneven in ("<i64 0, i64 1, i64 3, i64 4>", "<i64 0, i64 poison, i64 2, i64 3>"):
             self.assertIsNone(of(f"%v = shl <4 x i64> {uneven}, splat (i64 9)"))
         self.assertIsNone(of("%v = load <4 x i64>, ptr %p, align 8"))
         shifted = "%s = shl i64 %i, 4"
-        self.assertEqual(of(shifted, "%v = or i64 %s, 15"), _Address((("%i", 16),), 15))  # LLVM before 18
-        self.assertEqual(of(shifted, "%v = or i64 %s, 16"), _Address((("%v", 1),)))
-        self.assertEqual(of("%v = getelementptr inbounds [4 x [8 x double]], ptr @m, i64 0, i64 %i, i64 %j"),
-                         _Address((("%i", 64), ("%j", 8), ("@m", 1))))
-        self.assertEqual(of("%v = getelementptr %struct.S, ptr %p, i64 %i"), _Address((("%v", 1),)))
+        self.assertEqual(of(shifted, "%v = or i64 %s, 15"), sum_of(15, i=16))  # LLVM before 18
+        self.assertEqual(of(shifted, "%v = or i64 %s, 16"), sum_of(v=1))
+        self.assertEqual(of("%v = getelementptr inbounds [4 x [8 x double]], ptr %m, i64 0, i64 %i, i64 %j"),
+                         sum_of(i=64, j=8, m=1))
+        self.assertEqual(of("%v = getelementptr %struct.S, ptr %p, i64 %i"), sum_of(v=1))
         chain = [f"%{n} = add i64 %{n + 1}, 1" for n in range(5000)]
         self.assertIsNone(of(*chain, value="%0"))  # no recursion error
+
+        # (i + 3) * (w - 2), and the same for the lanes i, i + 1, ...
+        lines = ["%a = add i64 %i, 3", "%b = add i64 %w, -2", "%v = mul nsw i64 %a, %b",
+                 "%n = insertelement <4 x i64> poison, i64 %i, i64 0",
+                 "%s = shufflevector <4 x i64> %n, <4 x i64> poison, <4 x i32> zeroinitializer",
+                 "%l = add <4 x i64> %s, <i64 0, i64 1, i64 2, i64 3>",
+                 "%m = insertelement <4 x i64> poison, i64 %w, i64 0",
+                 "%t = shufflevector <4 x i64> %m, <4 x i64> poison, <4 x i32> zeroinitializer",
+                 "%x = mul <4 x i64> %l, %t", "%y = extractelement <4 x i64> %x, i64 2"]
+        self.assertEqual(of(*lines), sum_of(-6, i_w=1, w=3, i=-2))
+        self.assertEqual(of(*lines, value="%x"), sum_of(i_w=1, lane_w=1))
+        self.assertEqual(of(*lines, value="%y"), sum_of(i_w=1, w=2))
+        powers = ["%0 = mul i64 %p, %q"] + [f"%{n + 1} = mul i64 %{n}, %{n}" for n in range(30)]
+        self.assertIsNotNone(of(*powers, value="%30"))  # no explosion
+
+    @unittest.skipUnless(shutil.which("clang"), "needs native clang")
+    def test_column_walks_with_a_run_time_width(self):
+        loops = "T s = 0; for (long j = 0; j < w; j++) for (long i = 0; i < h; i++) s += "
+        for (parameters, order), (name, march) in itertools.product({
+                "const T *m, long h, long w": ("m[i * w + j]", "m[j * h + i]"),
+                "const T *m, int h, int w": ("m[i * w + j]", "m[j * h + i]"),
+                "long h, long w, const T m[h][w]": ("m[i][j]", "m[j][i]"),
+                "const T *m, long h, long w, long c": ("m[c + (i + 1) * w + j]", "m[c + (j + 1) * h + i]"),
+        }.items(), itertools.product(("unsigned char", "int", "float", "double"), MARCHES)):
+            for access, expected in zip(order, (True, False)):
+                with self.subTest(parameters=parameters, march=march, type=name, access=access):
+                    self.assertEqual(self.leads(
+                        f"typedef {name} T; T f({parameters}) {{ {loops}{access}; return s; }}", *march),
+                        ([], [], expected))
+        for name, body in {
+            "textbook matrix product": "for (long i = 0; i < n; i++) for (long j = 0; j < n; j++)"
+                                       " for (long k = 0; k < n; k++) c[i * n + j] += a[i * n + k] * b[k * n + j];",
+            "transpose": "for (long i = 0; i < n; i++) for (long j = 0; j < n; j++) c[i * n + j] = a[j * n + i];",
+        }.items():
+            for march, index in itertools.product(MARCHES, ("long", "int")):
+                with self.subTest(name, march=march, index=index):
+                    self.assertEqual(self.leads(f"void f(double *restrict a, double *restrict b, double *restrict c,"
+                                                f" long n) {{ {body} }}".replace("long", index), *march), ([], [], True))
+
+    @unittest.skipUnless(shutil.which("clang"), "needs native clang")
+    def test_run_time_steps_that_are_not_column_walks_stay_quiet(self):
+        quiet = {
+            "vector with a step, as in BLAS":
+                "double f(double *x, long incx, double *y, long incy, long n) { double s = 0;"
+                " for (long i = 0; i < n; i++) s += x[i * incx] * y[i * incy]; return s; }",
+            "matrix times vector by rows":
+                "void f(double *a, double *x, double *y, long n, long w) { for (long i = 0; i < n; i++) {"
+                " double s = 0; for (long j = 0; j < w; j++) s += a[i * w + j] * x[j]; y[i] = s; } }",
+            "row-major LU":
+                "void f(double *a, long n) { for (long k = 0; k < n; k++) for (long i = k + 1; i < n; i++) {"
+                " double q = a[i * n + k] / a[k * n + k];"
+                " for (long j = k + 1; j < n; j++) a[i * n + j] -= q * a[k * n + j]; } }",
+            "Floyd-Warshall":
+                "void f(int *d, long n) { for (long k = 0; k < n; k++) for (long i = 0; i < n; i++)"
+                " for (long j = 0; j < n; j++) { int t = d[i * n + k] + d[k * n + j];"
+                " if (t < d[i * n + j]) d[i * n + j] = t; } }",
+            "interchanged product":
+                "void f(double *restrict a, double *restrict b, double *restrict c, long n) {"
+                " for (long i = 0; i < n; i++) for (long k = 0; k < n; k++) for (long j = 0; j < n; j++)"
+                " c[i * n + j] += a[i * n + k] * b[k * n + j]; }",
+            "3-D stencil":
+                "void f(double *restrict o, double *restrict m, long x, long y, long z) { for (long k = 1; k < z - 1; k++)"
+                " for (long j = 1; j < y - 1; j++) for (long i = 1; i < x - 1; i++) o[(k * y + j) * x + i] ="
+                " m[(k * y + j) * x + i - 1] + m[(k * y + j) * x + i + 1] + m[(k * y + j - 1) * x + i]"
+                " + m[(k * y + j + 1) * x + i] + m[((k - 1) * y + j) * x + i] + m[((k + 1) * y + j) * x + i]; }",
+            "block search in an image":
+                "int f(const unsigned char *a, const unsigned char *b, long p, long r) { int best = 1 << 30;"
+                " for (long d = 0; d < r; d++) { int s = 0; for (long y = 0; y < 16; y++) for (long x = 0; x < 16; x++)"
+                " s += __builtin_abs(a[y * p + x] - b[y * p + x + d]); if (s < best) best = s; } return best; }",
+            "multiples":
+                "int f(const char *s, long n) { int c = 0; for (long i = 2; i < n; i++) for (long j = 2; j < n / i; j++)"
+                " c += s[j * i]; return c; }",
+            "diagonal":
+                "double f(double *m, long n) { double s = 0; for (long i = 0; i < n; i++) s += m[i * n + i]; return s; }",
+            "row copied when one item is set":
+                "void *memcpy(void *, const void *, unsigned long); void f(char *o, char *m, long n, long w) {"
+                " for (long k = 0; k < w; k++) for (long i = 0; i < n; i++)"
+                " if (m[i * w + k]) memcpy(o + i * w, m + i * w, w); }",
+        }
+        for (name, source), march, index in itertools.product(quiet.items(), MARCHES, ("long", "int")):
+            with self.subTest(name, march=march, index=index):
+                self.assertEqual(self.leads(source.replace("unsigned long", "size_t").replace("long", index).replace(
+                    "size_t", "unsigned long"), *march), ([], [], False))
+
+    @unittest.skipUnless(shutil.which("clang"), "needs native clang")
+    def test_records_and_diagonals_get_their_own_advice(self):
+        for (source, step), march in itertools.product((
+                ("double f(double m[][512], long n) { double s = 0; for (long i = 0; i < n; i++) s += m[i][i];"
+                 " return s; }", 4104),
+                ("int f(int m[][512], long n) { int s = 0; for (long i = 0; i < n; i++) s += m[i][3]; return s; }", 2048),
+                ("int f(int *p, int *end) { int s = 0; for (; p != end; p += 64) s += p[3]; return s; }", 256),
+        ), MARCHES):
+            with self.subTest(source, march=march):
+                self.assertEqual(self.leads(source, *march), ([], [step], False))
+        # Narrow vectors, far apart, are not a row.
+        ir = """define float @f(ptr %p, i64 %n) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i1, %loop ]
+""" + "".join(f"  %g{k} = getelementptr [256 x float], ptr %p, i64 %i, i64 {k * 64}\n"
+              f"  %v{k} = load <2 x float>, ptr %g{k}, align 4\n" for k in range(4)) + """  %i1 = add i64 %i, 1
+  %e = icmp eq i64 %i1, %n
+  br i1 %e, label %out, label %loop
+out:
+  ret float 0.0
+}"""
+        self.assertEqual(analyze_ir_function(ir, "f")["record_steps"], [1024])
+        # The same walk, but an outer loop picks the column where the pointer starts.
+        for name, march in itertools.product(("long", "double", "int"), MARCHES):
+            with self.subTest("pointer down each column", type=name, march=march):
+                self.assertEqual(self.leads(
+                    f"typedef {name} T; T f(const T *m, long n) {{ T s = 0; for (long j = 0; j < 512; j++) {{"
+                    " const T *p = m + j; for (long i = 0; i < n; i++, p += 512) s += *p; } return s; }",
+                    *march), ([4096 if name != "int" else 2048], [], False))
+        code = StaticCodeProfile("f", "f", "clang", "aarch64", target_cpu_id="m1", num_basic_blocks=3, num_loops=1,
+                                 record_steps=[4104])
+        alone = cost_model.evaluate_cpu_cost(code, "m1")
+        self.assertEqual(alone.primary_regime, "SPARSE_RECORD_ACCESS")
+        self.assertNotIn("interchange", " ".join(alone.prescriptions))
+        self.assertIn("If this loop runs often, keep the values it reads in a compact array", alone.prescriptions[0])
+        both = cost_model.evaluate_cpu_cost(replace(code, loop_callees=["memcpy"], loop_calls=1), "m1")
+        self.assertEqual(both.primary_regime, "COPY_IN_LOOP")  # a weaker lead, so it comes last
+        self.assertIn("compact array", both.secondary_advice)
+        width = cost_model.evaluate_cpu_cost(replace(code, record_steps=[], runtime_row_step=True), "m1")
+        self.assertEqual(width.primary_regime, "STRIDED_ACCESS_LAYOUT")
+        self.assertIn("loop interchange", width.prescriptions[0])
+        self.assertIn("If a row is longer than 128 bytes", width.prescriptions[0])
+
+    def test_pointer_starts_take_linear_time(self):
+        blocks = ["define i32 @f(ptr %p0, ptr %q0, i1 %c) {\nentry:\n  br label %b0", "b0:\n  br i1 %c, label %l0, label %r0"]
+        for k in range(1, 40):  # an optional field each: 2 ** 39 paths
+            j = k - 1
+            blocks.append(f"l{j}:\n  br label %b{k}\nr{j}:\n  %s{j} = getelementptr i8, ptr %q{j}, i64 {k}\n  br label %b{k}")
+            blocks.append(f"b{k}:\n  %p{k} = phi ptr [ %p{j}, %l{j} ], [ %s{j}, %r{j} ]\n"
+                          f"  %q{k} = phi ptr [ %q{j}, %l{j} ], [ %p{j}, %r{j} ]\n"
+                          + ("  br label %loop" if k == 39 else f"  br i1 %c, label %l{k}, label %r{k}"))
+        blocks.append("""loop:
+  %i = phi ptr [ %p39, %b39 ], [ %i1, %loop ]
+  %v = load i32, ptr %i, align 4
+  %i1 = getelementptr i8, ptr %i, i64 256
+  %e = icmp eq i32 %v, 0
+  br i1 %e, label %out, label %loop
+out:
+  ret i32 %v
+}""")
+        self.assertEqual(analyze_ir_function("\n".join(blocks), "f")["record_steps"], [256])
+
+    @unittest.skipUnless(shutil.which("clang"), "needs native clang")
+    def test_nested_searches(self):
+        for name, (expected, source) in {
+            "membership": (True, "int f(int *a, long n, int *b, long m) { int c = 0; for (long i = 0; i < n; i++)"
+                                 " for (long j = 0; j < m; j++) if (a[i] == b[j]) { c++; break; } return c; }"),
+            "pointer to pointer": (True, "int f(int *a, int *e, int *b, int *g) { int c = 0; for (; a < e; a++)"
+                                         " for (int *p = b; p < g; p++) if (*p == *a) { c++; break; } return c; }"),
+            "every match counts": (False, "int f(int *a, long n, int *b, long m) { int c = 0; for (long i = 0; i < n; i++)"
+                                          " for (long j = 0; j < m; j++) c += a[i] == b[j]; return c; }"),
+            "hash table probe": (False, "int f(int *a, long n, int *t, long m) { int c = 0; for (long i = 0; i < n; i++)"
+                                        " for (long h = a[i] * 31L & m; t[h]; h = (h + 1) & m)"
+                                        " if (t[h] == a[i]) { c++; break; } return c; }"),
+            "bounded hash table probe": (False, "int f(int *a, long n, int *t, long m) { int c = 0; for (long i = 0; i < n;"
+                                                " i++) for (long h = a[i] * 31L & m, e = h + 8; h < e; h++)"
+                                                " if (t[h] == a[i]) { c++; break; } return c; }"),
+            "merge": (False, "int f(int *a, long n, int *b, long m) { int c = 0; long j = 0; for (long i = 0; i < n; i++) {"
+                             " while (j < m && b[j] != a[i]) j++; if (j == m) break; c++; j++; } return c; }"),
+            "merge of pointers": (False, "int f(int *a, int *e, int *b, int *g) { int c = 0; for (; a < e; a++) {"
+                                         " while (b < g && *b != *a) b++; if (b == g) break; c++; b++; } return c; }"),
+            "hash bucket": (False, "int f(int *a, long n, int (*t)[8], int *w) { int c = 0; for (long i = 0; i < n; i++) {"
+                                   " long h = a[i] * 31L & 63; for (long k = 0; k < w[h]; k++)"
+                                   " if (t[h][k] == a[i]) { c++; break; } } return c; }"),
+            "graph row": (False, "int f(long *row, int *col, int *u, int *v, long n) { int c = 0; for (long e = 0; e < n; e++)"
+                                 " for (long k = row[u[e]]; k < row[u[e] + 1]; k++) if (col[k] == v[e]) { c++; break; }"
+                                 " return c; }"),
+            "list of each item": (False, "int f(int **p, int *w, int *v, long n) { int c = 0; for (long e = 0; e < n; e++)"
+                                         " for (long k = 0; k < w[e]; k++) if (p[e][k] == v[e]) { c++; break; } return c; }"),
+            "common prefix": (False, "long f(int *a, int *b, long n) { long c = 0; for (long i = 0; i < n; i++)"
+                                     " { long k = 0; while (k < n && a[i + k] == b[k]) k++; c += k; } return c; }"),
+            "edit distance": (False, "void f(const char *a, const char *b, int *d, long n, long m) {"
+                                     " for (long i = 1; i < n; i++) { int p = d[0]; for (long j = 1; j < m; j++) {"
+                                     " int t = d[j], q = p + (a[i] != b[j]); p = t; d[j] = q < t ? q : t; } } }"),
+        }.items():
+            for march in MARCHES:
+                with self.subTest(name, march=march):
+                    ir = subprocess.run(["clang", *march, "-O2", "-S", "-emit-llvm", "-x", "c", "-", "-o", "-"],
+                                        input=source, text=True, capture_output=True, check=True).stdout
+                    info = analyze_ir_function(ir, "f")
+                    self.assertEqual((info["nested_search"], info["pairwise_scan"]), (expected, False))
+        code = StaticCodeProfile("f", "f", "clang", "aarch64", target_cpu_id="m1", num_basic_blocks=3, num_loops=2,
+                                 nested_search=True)
+        lead = cost_model.evaluate_cpu_cost(code, "m1")
+        self.assertEqual(lead.primary_regime, "NESTED_LINEAR_SEARCH")
+        self.assertIn("If the array can grow long, look the item up in a hash set", lead.prescriptions[0])
+
+    @unittest.skipUnless(shutil.which("rustc"), "needs rustc")
+    def test_rust_iterators(self):
+        cpus = ["generic"]
+        if platform.machine() in ("x86_64", "AMD64"):
+            cpus = ["x86-64", "haswell", "skylake-avx512", "znver4"]
+        column, record, quiet = ([4096], [], False), ([], [256], False), ([], [], False)
+        cases = {
+            "column of row arrays": (column, "m: &[[f64; 512]], j: usize) -> f64 {"
+                                     " let mut s = 0.0; for r in m { s += r[j]; } s"),
+            "every column": (column, "m: &[[f64; 512]], o: &mut [f64; 512]) {"
+                             " for j in 0..512 { let mut s = 0.0; for r in m { s += r[j]; } o[j] = s; }"),
+            "column of chunks": (column, "m: &[f64], j: usize) -> f64 {"
+                                 " let mut s = 0.0; for r in m.chunks_exact(512) { s += r[j]; } s"),
+            "one field of a large record": (record, "m: &[[u64; 32]]) -> u64 { let mut s = 0; for r in m { s ^= r[3]; } s"),
+            "rows": (quiet, "m: &[[f64; 512]]) -> f64 { let mut s = 0.0; for r in m { for x in r { s += x; } } s"),
+            "rows scaled by one item": (quiet, "m: &mut [[f32; 1024]], k: usize) {"
+                                        " for r in m { let q = r[k]; for x in r.iter_mut() { *x /= q; } }"),
+            "elimination": (quiet, "m: &mut [[f64; 256]], p: &[f64; 256], k: usize) {"
+                            " for r in m { let q = r[k]; for (x, y) in r.iter_mut().zip(p) { *x -= q * y; } }"),
+            "whole small records": (quiet, "m: &[[u64; 16]]) -> u64 {"
+                                    " let mut s = 0; for r in m { s ^= r.iter().fold(0, |a, b| a ^ b); } s"),
+            "small pairs": (quiet, "m: &[(u32, u32)]) -> u32 { let mut s = 0; for (a, _) in m { s ^= a; } s"),
+            "two sequences": (quiet, "a: &[u32], b: &[u32]) -> usize {"
+                              " let mut n = 0; for x in a { for y in b { n += (x == y) as usize; } } n"),
+            "two arrays of one object": (quiet, "t: &([u32; 64], [u32; 64])) -> usize {"
+                                         " let mut n = 0; for x in &t.0 { for y in &t.1 { n += (x == y) as usize; } } n"),
+            "two fields of one array": (quiet, "a: &[(u32, u32)]) -> usize {"
+                                        " let mut n = 0; for x in a { for y in a { n += (x.0 == y.1) as usize; } } n"),
+            "PAIRS, one slice": (quiet, "a: &[u32]) -> usize {"
+                                 " let mut n = 0; for x in a { for y in a { n += (x == y) as usize; } } n"),
+            "PAIRS, the rest of the slice": (quiet, "a: &[u32]) -> bool {"
+                                             " for i in 0..a.len() { for y in &a[i + 1..] { if a[i] == *y { return true; } } } false"),
+            "PAIRS, by index": (quiet, "a: &[u32]) -> bool {"
+                                " for i in 0..a.len() { for j in 0..i { if a[i] == a[j] { return true; } } } false"),
+            "SEARCH, collected so far": (quiet, "a: &[u32], o: &mut Vec<u32>) {"
+                                         " for x in a { if !o.contains(x) { o.push(*x); } }"),
+            "SEARCH, other slice": (quiet, "a: &[u32], b: &[u32]) -> usize {"
+                                    " let mut n = 0; for x in a { if b.iter().any(|y| x == y) { n += 1; } } n"),
+            "record handed on": (quiet, "m: &[[u8; 512]], g: fn(&[u8; 512])) { for r in m { if r[0] != 0 { g(r); } }"),
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "f.rs"
+            for (name, (expected, body)), cpu in itertools.product(cases.items(), cpus):
+                with self.subTest(name, cpu=cpu):
+                    source.write_text(f"#![crate_type = \"lib\"]\n#[no_mangle] pub fn f({body} }}\n")
+                    subprocess.run(["rustc", "-O", "-C", f"target-cpu={cpu}", "--emit=llvm-ir", "-o",
+                                    str(source.with_suffix(".ll")), str(source)], check=True, capture_output=True)
+                    info = analyze_ir_function(source.with_suffix(".ll").read_text(), "f")
+                    self.assertEqual((info["load_index_scales"], info["record_steps"], info["runtime_row_step"]), expected)
+                    self.assertEqual(info["pairwise_scan"], name.startswith("PAIRS"))
+                    self.assertEqual(info["nested_search"], name.startswith("SEARCH"))
 
     def test_independent_leads_are_both_shown(self):
         code = StaticCodeProfile("sum", "sum", "clang", "aarch64", target_cpu_id="m1", num_basic_blocks=3, num_loops=1,
