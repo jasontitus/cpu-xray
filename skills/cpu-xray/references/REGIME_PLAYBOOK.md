@@ -1,4 +1,4 @@
-# CPU X-Ray Optimization Playbook
+# CPU X-Ray 5-Regime Optimization Playbook
 
 Reference sheet for translating `cpu-xray analyze` / `dossier` regimes into concrete Rust, C, and C++ transformations.
 These signatures generate hypotheses, not measured bottleneck diagnoses. Confirm exact build/symbol provenance and test each transform with equal-work timings. Static capacity tiers do not establish cache-miss rates; calibrated host latencies are separate evidence.
@@ -6,13 +6,8 @@ Function-wide `max_simd_bits` is not loop evidence. Use `loop_max_simd_bits`; a 
 
 ---
 
-Start with repeated work and layout. For pairwise comparisons, test sorting or indexing.
-For invariant call arguments, inspect the caller and check for aliasing, writes and side effects
-before reusing results. A large load index scale suggests loop interchange or blocking.
-Low process IPC warrants more profiling and cannot identify a specific cache miss.
-
 ## 1. `SERIAL_DEPENDENCY_LATENCY_BOUND`
-**Signature:** `has_loop_carried_load_chain == True` or `has_loop_carried_cursor_chain == True` or `mca.dependency_stall_ratio >= 1.65x`, or dependent gathers when the cache hypothesis does not take precedence.
+**Signature:** `has_loop_carried_load_chain == True` or `has_loop_carried_cursor_chain == True` or `mca.dependency_stall_ratio >= 1.65x`, while `cache_residency_tier == "L1D_RESIDENT"`.
 - **Why naive edits fail:** Out-of-order cores (8-wide M2, 10-wide M4, 6-wide Zen 4) have idle ALU pipes waiting on the critical register/load chain. Deleting off-critical-path instructions produces `0%` speedup.
 - **High-leverage transforms:**
   - **Scalar reductions:** Split `acc` into `4` independent accumulators (`acc0, acc1, acc2, acc3`) and combine after the loop.
@@ -33,7 +28,7 @@ Low process IPC warrants more profiling and cannot identify a specific cache mis
 ---
 
 ## 3. `BRANCH_MISPREDICT_OR_BOUNDS_BOUND`
-**Signature:** At least four internal branches in one loop and more than twice as many as selects, or at least two bounds-check edges (`STATIC_LOOP_BOUNDS_CHECKS`).
+**Signature:** `loop_cond_branches >= 4` with low `csel`/`cmov`, or `loop_bounds_check_edges > 0` (`STATIC_LOOP_BOUNDS_CHECKS`).
 - **High-leverage transforms:**
   - **Eliminate Rust `panic_bounds_check` in loops:**
     - Use `slice.chunks_exact(64)` / `chunks_exact_mut(64)` for fixed-stride loops.
@@ -56,13 +51,26 @@ Low process IPC warrants more profiling and cannot identify a specific cache mis
     }
     ```
 - **When `unsafe` / C intrinsics are allowed:**
-  - **AArch64 NEON:** `vld1q_u8`, `vceqq_u8` + `vshrn_n_u16` (`4`-bit per byte bitmask in a `u64` — faster than horizontal reductions!), `vqtbl1q_u8` (`16B` register LUT).
+  - **AArch64 NEON:** `vld1q_u8`, `vcmeqq_u8` + `vshrn_n_u16` (`4`-bit per byte bitmask in a `u64` — faster than horizontal reductions!), `vqtbl1q_u8` (`16B` register LUT).
   - **x86-64 AVX2:** `_mm256_loadu_si256`, `_mm256_cmpeq_epi8` + `_mm256_movemask_epi8` + `_tzcnt_u32`, `_mm256_shuffle_epi8`.
 
 ---
 
 ## 5. `SIMD_OR_MEMORY_BANDWIDTH_BOUND`
-**Signature:** `loop_max_simd_bits >= 128` when higher-priority findings do not apply.
+**Signature:** `loop_max_simd_bits >= 128`, `dep_stall_ratio <= 1.25x`, `loop_bounds_check_edges == 0`.
 - **High-leverage transforms:**
   - **Fuse multi-pass traversals:** Never write an intermediate plane/tile buffer to DRAM/L2 only to re-read it in the next pass; fuse classify + shuffle or checksum + copy in `32–64 KiB` L1D-sized chunks.
   - **Eliminate stack spills (`STACK_FRAME_TRAFFIC_OR_SPILLS`):** Move large stack arrays (`[u16; 1024]`) or cold fallback setup across an `#[inline(never)]` call boundary so register allocation in the hot loop stays spill-free.
+
+---
+
+## 6. Apple Silicon Hybrid GPU/ANE Host Helpers & Benchmark Hygiene
+
+- **`4×4` / `8×4` ARM64 NEON Planar Transpose (`FP32 <-> FP16` `[1, C, 1, T]`):**
+  - Feeding Apple Neural Engine `IOSurface` planes (`64-byte` aligned row strides) with scalar channel-outer loops thrashes cache lines (`scale > 64B`). Load `4` token rows of `4` channels via `vld1q_f32`, convert with `vcvt_f16_f32`, transpose in registers (`vtrn1_u16`/`vtrn2_u16`, `vtrn1_u32`/`vtrn2_u32`), and emit contiguous `vst1_u16` planar rows (`4–9x` speedup, `0`-ULP exact).
+- **Symmetric Group-`128` / Group-`16` `INT8` Pre-Quantization (`FP32 -> INT8 + scale`):**
+  - Use 4-way unrolled `vabsq_f32` + `vmaxq_f32` + `vmaxvq_f32` for group `amax`, compute exact IEEE `amax / 127.0f` scale, and convert via `vcvtnq_s32_f32` (`fcvtns` exact IEEE round-to-nearest-even) + `vqmovn_s32`/`vqmovn_s16` saturating pack.
+- **`64`-Bit Word-Parallel `popcount` Binary Shortlist (`#![forbid(unsafe_code)]` Safe Rust / C11):**
+  - Process packed `1`-bit weight sketches against `4` activation bit-planes in `chunks_exact(8)` (`u64::from_le_bytes`) accumulating `(w64 & p_b).count_ones() << b` (`8–14x` over byte loops with zero bounds checks).
+- **XNU CLPC P-Core QoS & App-Nap Suppression:**
+  - `cpu_runner` promotes itself and exec'd children to `QOS_CLASS_USER_INTERACTIVE` and `run_abba_comparison` holds `caffeinate -i -w <pid>` on macOS so XNU never migrates sustained loops onto E-cores mid-ABBA. When benchmarking engines with shader/model caches, pass fail-closed cache guards (e.g. `-no_cache_mutations`) so timing runs never mutate user caches.

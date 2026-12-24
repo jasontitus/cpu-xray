@@ -1,6 +1,7 @@
 """Native hardware-counter wrapper, empirical memory-latency calibrator, and palindromic ABBA benchmark harness."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 import hashlib
 import json
@@ -1231,6 +1232,42 @@ def _sequential_decision(base: list[ExecSample], cand: list[ExecSample], samples
     return {"primary_metric": primary, "primary_bar": bar, "intervals": intervals, "decision": decision}
 
 
+@contextmanager
+def suppress_macos_app_nap():
+    """Hold a `caffeinate -i -w <pid>` idle assertion on macOS during multi-round ABBA benchmarks."""
+    if sys.platform != "darwin" or os.environ.get("XRAY_DISABLE_CAFFEINATE") == "1":
+        yield
+        return
+    caff = "/usr/bin/caffeinate" if os.path.isfile("/usr/bin/caffeinate") else shutil.which("caffeinate")
+    if not caff:
+        yield
+        return
+    proc: subprocess.Popen[bytes] | None = None
+    try:
+        proc = subprocess.Popen(
+            [caff, "-i", "-w", str(os.getpid())],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        proc = None
+    try:
+        yield
+    finally:
+        if proc is not None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2)
+            except BaseException:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=1)
+                except BaseException:
+                    pass
+                raise
+
+
 def run_abba_comparison(
     baseline_argv: list[str],
     candidate_argv: list[str],
@@ -1277,16 +1314,17 @@ def run_abba_comparison(
     controls: list[ABBAResult] = []
     scratch = Path(tempfile.mkdtemp(prefix="cpu-xray-abba-"))
     try:
-        return _run_abba_comparison_inner(
-            baseline_argv, candidate_argv, rounds=rounds, warmup=warmup, cwd=cwd,
-            baseline_label=baseline_label, candidate_label=candidate_label,
-            min_meaningful_speedup=min_meaningful_speedup, timeout_s=timeout_s, fixed_work=fixed_work,
-            wait_quiet_s=wait_quiet_s, control=control, pin_cpu=pin_cpu, env=env,
-            clean_outputs=clean_outputs, stdin_path=stdin_path, batch=batch, max_rounds=max_rounds,
-            warnings=warnings, controls=controls, stdout_path=scratch / "stdout.bin",
-            expected_stdout_sha256=expected_stdout_sha256,
-            expected_output_files=expected_output_files,
-        )
+        with suppress_macos_app_nap():
+            return _run_abba_comparison_inner(
+                baseline_argv, candidate_argv, rounds=rounds, warmup=warmup, cwd=cwd,
+                baseline_label=baseline_label, candidate_label=candidate_label,
+                min_meaningful_speedup=min_meaningful_speedup, timeout_s=timeout_s, fixed_work=fixed_work,
+                wait_quiet_s=wait_quiet_s, control=control, pin_cpu=pin_cpu, env=env,
+                clean_outputs=clean_outputs, stdin_path=stdin_path, batch=batch, max_rounds=max_rounds,
+                warnings=warnings, controls=controls, stdout_path=scratch / "stdout.bin",
+                expected_stdout_sha256=expected_stdout_sha256,
+                expected_output_files=expected_output_files,
+            )
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
 

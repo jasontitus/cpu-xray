@@ -259,5 +259,16 @@ class TestCPUXRaySmoothnessUpgrades(unittest.TestCase):
         self.assertEqual(ns.reasoning_budget_tokens, 2048)
 
 
+    def test_suppress_macos_app_nap_context_clean(self) -> None:
+        import os
+        from unittest import mock
+        from cpu_xray.profiler import suppress_macos_app_nap
+        with mock.patch.dict(os.environ, {"XRAY_DISABLE_CAFFEINATE": "1"}, clear=False):
+            with suppress_macos_app_nap():
+                self.assertEqual(os.environ.get("XRAY_DISABLE_CAFFEINATE"), "1")
+        with suppress_macos_app_nap():
+            pass
+
+
 if __name__ == "__main__":
     unittest.main()
