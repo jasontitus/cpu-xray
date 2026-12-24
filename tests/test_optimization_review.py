@@ -351,6 +351,8 @@ out:
                 " for (long j = 0; j < w; j++) for (struct L *r = m; r != m + n; r = &m[r->next]) s += r->x[j]; return s;"),
             "list of structs with a step each": (quiet, "struct M { double *x; long skip; } *m, struct M *e, long w", f"{total}"
                 " for (long j = 0; j < w; j++) for (struct M *r = m; r != e; r += r->skip) s += r->x[j]; return s;"),
+            "list of structs after a header each": (quiet, "struct H { struct H *next; double *x; } *m, struct H *e, long w", f"{total}"
+                " for (long j = 0; j < w; j++) for (struct H *r = m; r != e; r = r->next + 1) s += r->x[j]; return s;"),
             "one row, loaded again": (quiet, "char **m, long n, long w",
                 "for (long j = 0; j < w; j++) for (long i = 0; i < n; i++) (*m)[j] ^= i * w; return 0;"),
             "eight columns of rows at once": (quiet, "unsigned char *d, unsigned char **m, long n, long w",
