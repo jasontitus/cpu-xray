@@ -352,11 +352,15 @@ def parse_instruction_tables(raw_xml: str, profile_xml: str, binary_path: str | 
                          hotspots=entries, warnings=warnings, sampled_code=evidence)
 
 
+# The first use after a boot loads all of Instruments: over 30 s on a busy Mac.
+_INSTRUMENTS_GRACE_S = 120
+
+
 def _export(trace_path: str | Path, schema: str) -> str:
     result = subprocess.run(
         ["xcrun", "xctrace", "export", "--input", str(trace_path), "--xpath",
          f'/trace-toc/run[@number="1"]/data/table[@schema="{schema}"]'],
-        capture_output=True, text=True, timeout=30,
+        capture_output=True, text=True, timeout=_INSTRUMENTS_GRACE_S,
     )
     if result.returncode:
         raise RuntimeError(f"xctrace export {schema} failed: {result.stderr.strip()}")
@@ -427,7 +431,7 @@ def discover_hot_instructions_live(argv: list[str], *, cwd=None, sample_seconds=
             result = subprocess.run(
                 ["xcrun", "xctrace", "record", "--template", "Time Profiler", "--time-limit", f"{duration:g}s",
                  "--output", str(trace), "--launch", "--", *command], cwd=str(directory),
-                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=duration + 30,
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=duration + _INSTRUMENTS_GRACE_S,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             failure = f"TRACE_CAPTURE_FAILED: {exc}"

@@ -11,8 +11,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from cpu_xray import autopilot, cost_model, linux_perf, pr_dossier, profiler, sampled_mca
-from cpu_xray.hotspot import HotspotEntry
+from cpu_xray import autopilot, cost_model, linux_perf, pr_dossier, profiler, sampled_mca, trace_instructions
+from cpu_xray.hotspot import HotspotEntry, HotspotReport
 
 SRC = str(Path(__file__).resolve().parents[1] / "src")
 
@@ -432,6 +432,27 @@ class HuntBriefTests(unittest.TestCase):
         self.assertEqual(rows["mix"]["source_path"], str(source))
         self.assertIn("**Compiled together:**", brief)
         self.assertIn("`outer`", brief)
+
+
+class HuntWithoutHotspotsTests(unittest.TestCase):
+    def hunt(self, fallback, counted=()):
+        empty = HotspotReport(mode="live_sample", total_weight=0, weight_unit="samples", warnings=["NO_SAMPLES"])
+        with tempfile.TemporaryDirectory() as td, \
+             patch.object(autopilot, "discover_hotspots_live", return_value=empty), \
+             patch.object(trace_instructions, "discover_hot_instructions_live", **fallback), \
+             patch.object(autopilot, "_cachegrind_hotspots", return_value=(list(counted), [])):
+            autopilot.hunt_command([shutil.which("true")], output=Path(td) / "session", repo=td, build_cmd="true")
+            return json.loads((Path(td) / "session" / "session.json").read_text())["warnings"]
+
+    def test_a_failed_fallback_says_why_there_are_no_hotspots(self):
+        failed = HotspotReport(mode="xctrace:instructions", total_weight=0, weight_unit="samples",
+                               warnings=["NO_SAMPLES", "TRACE_CAPTURE_FAILED: timed out"])
+        warnings = self.hunt({"return_value": failed})
+        self.assertEqual([warnings.count(w) for w in failed.warnings], [1, 1])
+        self.assertIn("INSTRUCTIONS_UNAVAILABLE: no recorder", self.hunt({"side_effect": OSError("no recorder")}))
+        # Hotspots from another tool make it unimportant.
+        found = _hot("work.c:3")
+        self.assertNotIn(failed.warnings[1], self.hunt({"return_value": failed}, [found]))
 
 
 class ReportTests(unittest.TestCase):

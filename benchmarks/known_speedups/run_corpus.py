@@ -85,6 +85,8 @@ def run_case(case_dir: Path, work: Path, *, evidence: str, rounds: int, aa_runs:
     result["top_hotspots"] = names[:3]
     result["hotspot_rank"] = names.index(spec["function"]) + 1 if spec["function"] in names else None
     result["hotspot_hit"] = result["hotspot_rank"] == 1
+    if not result["hotspot_hit"]:
+        result["hunt_warnings"] = data.get("warnings")
     target = data.get("target") or {}
     result["regime"] = target.get("regime")
     advice = (target.get("forensics") or "").partition("top advice: ")[2].split("\n")[0]

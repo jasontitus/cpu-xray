@@ -2654,6 +2654,7 @@ def hunt_command(
                     site_locs.setdefault(h.bare_name, (str(Path(sf).resolve()), ln or 0))
 
         actionable_sample = [h for h in hotspots if _is_actionable_hotspot(h)]
+        fallback_warnings: list[str] = []
         if frozen_stdin is not None and (use_instructions or not actionable_sample):
             if use_instructions:
                 warnings.append("INSTRUCTIONS_UNAVAILABLE: exact-instruction capture does not support --stdin yet.")
@@ -2676,11 +2677,10 @@ def hunt_command(
                     profile_mode = inst_rep.mode
                     if use_instructions or not actionable_sample:
                         hotspots = list(inst_rep.hotspots)
-                elif use_instructions and inst_rep.warnings:
-                    warnings.extend(inst_rep.warnings)
+                else:
+                    (warnings if use_instructions else fallback_warnings).extend(inst_rep.warnings)
             except Exception as exc:
-                if use_instructions:
-                    warnings.append(f"INSTRUCTIONS_UNAVAILABLE: {exc}")
+                (warnings if use_instructions else fallback_warnings).append(f"INSTRUCTIONS_UNAVAILABLE: {exc}")
 
         # Clean ephemeral scratch outputs after profiling so no truncated file lingers.
         _clean_files(clean_outputs)
@@ -2697,6 +2697,8 @@ def hunt_command(
             if cg_hotspots:
                 hotspots = cg_hotspots
                 profile_mode = "cachegrind_instructions"
+            else:
+                warnings.extend(w for w in fallback_warnings if w not in warnings)  # why there is nothing to show
 
         effective_batch = batch if batch is not None else _auto_batch(sample.wall_ms)
         if sample.wall_ms < SHORT_WORKLOAD_MS:
