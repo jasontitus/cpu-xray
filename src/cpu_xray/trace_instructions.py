@@ -16,7 +16,7 @@ import tempfile
 import xml.etree.ElementTree as ET
 
 from .hotspot import _SYSTEM_BINS, HotspotEntry, HotspotReport, demangle_symbols, short_symbol_leaf
-from .linux_perf import _inline_project_index
+from .linux_perf import _inline_project_index, _is_library_source
 from .profiler import exec_with_counters, safe_unlink_regular
 from .sampled_code import NativeCaller, read_artifact_identity, resolve_sampled_code
 
@@ -105,8 +105,8 @@ def _native_caller(native, physical):
     return NativeCaller(expected_return, image_uuid, architecture, load)
 
 
-def _link_register_callers(binary_path, addresses: collections.Counter, image, total: int, debug_file) -> dict[int, str]:
-    """The artifact's function that each return address belongs to, if a call instruction ends there."""
+def _link_register_callers(binary_path, addresses: collections.Counter, image, total: int, debug_file) -> tuple[dict[int, tuple], str]:
+    """The artifact's functions (innermost first) at each return address that a call instruction ends at."""
     report = resolve_sampled_code(
         binary_path, {address - 4: weight for address, weight in addresses.items()},
         runtime_load_address=int(image.get("load-addr"), 0), image_uuid=image.get("UUID"),
@@ -114,10 +114,12 @@ def _link_register_callers(binary_path, addresses: collections.Counter, image, t
     )
     callers = {}
     for site in report.sites if report.available else []:
-        if (site.instruction or "").split()[:1] in (["bl"], ["blr"]):
-            chain = site.inline_frames
-            callers[int(site.runtime_address, 16) + 4] = chain[_inline_project_index(chain)].function if chain else site.symbol
-    return callers
+        if (site.instruction or "").split(" ")[0].split("\t")[0] in ("bl", "blr", "blraa", "blrab", "blraaz", "blrabz"):
+            chain = site.inline_frames[_inline_project_index(site.inline_frames):]
+            if chain and _is_library_source(chain[0].file):
+                continue  # Toolchain code compiled into the artifact: the stack already starts at its caller.
+            callers[int(site.runtime_address, 16) + 4] = tuple(f.function for f in chain) or (site.symbol,)
+    return callers, report.unavailable_reason
 
 
 def _unavailable(reason: str) -> HotspotReport:
@@ -305,11 +307,15 @@ def parse_instruction_tables(raw_xml: str, profile_xml: str, binary_path: str | 
     sites = {int(site.runtime_address, 16): site for site in evidence.sites} if evidence and evidence.available else {}
     helpers = collections.defaultdict(collections.Counter)
     locations = collections.defaultdict(collections.Counter)
-    linked = _link_register_callers(binary_path, links, linked_image, total, debug_file) if links else {}
+    linked = {}
+    if links:
+        linked, reason = _link_register_callers(binary_path, links, linked_image, total, debug_file)
+        if reason and not reason.startswith("No "):  # "No sampled PCs": the registers held no such address
+            warnings.append(f"LIBRARY_CALLER_UNVERIFIED: a function that calls the system library may be missing: {reason}.")
     for (pc, names, caller_names, image_name, target, helper, link), weight in attribution.items():
         direct = {linked[address] for address in link if address in linked}
         if len(direct) == 1:
-            names = (*direct, *names)
+            names = (*direct.pop(), *names)
         if helper is not None:
             helpers[names[0]][helper] += weight
         site = sites.get(pc) if target else None

@@ -107,13 +107,22 @@ class TestInstructionTrace(unittest.TestCase):
             report = resolved(binary, weights, **kwargs)
             for site in report.sites:
                 site.instruction = {0x104000200: 'bl 0x100003f00 ; symbol stub for: _strlen', 0x104000300: 'add x0, x0, #1',
-                                    0x104000500: 'blr x8'}.get(int(site.runtime_address, 16))
+                                    0x104000500: 'blraaz x8', 0x104000600: 'bl 0x100003f00', 0x104000700: 'bl 0x100003f00'
+                                    }.get(int(site.runtime_address, 16))
+                site.inline_frames = {
+                    0x104000600: [InlineFrame('core::str::len', '/rustc/0123abcd/library/core/src/str/mod.rs', 9, 1)],
+                    0x104000700: [InlineFrame('core::str::len', '/rustc/0123abcd/library/core/src/str/mod.rs', 9, 1),
+                                  InlineFrame('helper', '/src/a.rs', 5, 1), InlineFrame('compute', '/src/a.rs', 8, 1)],
+                }.get(int(site.runtime_address, 16), [])
                 site.symbol = {0x104000200: 'upcase', 0x104000500: 'lookup'}.get(int(site.runtime_address, 16), 'other')
             return report
         library = ('_platform_strlen', '/usr/lib/system/libsystem_platform.dylib')
         for registers, names in (([0x104000204], ['upcase']), ([0x104000204, 0x180000999, 7], ['upcase']),
                                  ([0x104000304], ['main']),               # no call ends there
                                  ([0x104000204, 0x104000504], ['main']),  # ambiguous
+                                 ([0x104000504], ['lookup']),
+                                 ([0x104000604], ['main']),    # compiled `core` code, which `main` calls
+                                 ([0x104000704], ['helper']),  # inlined into `compute`
                                  ([0x180000042], ['main'])):              # `main` made the call itself
             raw, profile = fixture([{'time': 0, 'pc': 0x180000040, 'library': library, 'name': 'main', 'registers': registers}])
             with self.subTest(registers=registers), \
@@ -124,8 +133,18 @@ class TestInstructionTrace(unittest.TestCase):
                 self.assertEqual([h.symbol for h in report.hotspots], names)
                 self.assertEqual(report.hotspots[0].inlined_library_helpers,
                                  [{'function': '_platform_strlen', 'exclusive_pct': 100.0}])
-                if names == ['upcase']:
-                    self.assertEqual(report.hotspots[0].top_caller, 'main')
+                if names != ['main']:
+                    self.assertEqual(report.hotspots[0].top_caller, 'compute' if names == ['helper'] else 'main')
+                self.assertFalse([w for w in report.warnings if w.startswith('LIBRARY_CALLER')])
+        raw, profile = fixture([{'time': 0, 'pc': 0x180000040, 'library': library, 'name': 'main', 'registers': [0x104000204]}])
+        for reason, noted in ('llvm-objdump is unavailable', True), ('No sampled PCs', False):
+            with self.subTest(reason), \
+                 patch('cpu_xray.trace_instructions.read_artifact_identity', return_value=(UUID, 0x100000000)), \
+                 patch('cpu_xray.trace_instructions.resolve_sampled_code',
+                       return_value=SampledCodeReport(unavailable_reason=reason)):
+                report = parse_instruction_tables(raw, profile, '/release/bench', attribute_library=True)
+                self.assertEqual([h.symbol for h in report.hotspots], ['main'])
+                self.assertEqual(any(w.startswith('LIBRARY_CALLER_UNVERIFIED') for w in report.warnings), noted)
 
     def test_native_register_caller_join_skips_inline_frames_without_adding_heat(self):
         pc, ret = 0x104000080, 0x104000104
