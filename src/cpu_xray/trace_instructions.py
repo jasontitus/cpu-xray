@@ -182,10 +182,11 @@ def parse_instruction_tables(raw_xml: str, profile_xml: str, binary_path: str | 
         names = tuple(f.get("name", "?") for f in frames)
         helper = None
         if attribute_library and _is_system_image(leaf_image):
-            # The images say who called: a name alone would not.
-            owner = next((i for i, image in enumerate(frame_images) if not _is_system_image(image)), None)
-            if owner is not None and id(frame_images[owner]) in images:
-                helper, names, leaf_image = names[0], names[owner:], frame_images[owner]
+            # The images say who called: a name alone would not. An inlined frame may be the toolchain's.
+            called = next((i for i, image in enumerate(frame_images) if not _is_system_image(image)), len(frames))
+            owner = next((i for i in range(called, len(frames)) if frames[i].get("inlined") != "true"), None)
+            if owner is not None and id(frame_images[called]) in images and id(frame_images[owner]) in images:
+                helper, names, leaf_image = names[called - 1], names[owner:], frame_images[owner]
                 leaf_physical = len(frames)
         record = (names, leaf_image, tuple(f.get("name", "?") for f in frames[leaf_physical + 1:]), helper)
         previous = derived.get(key)

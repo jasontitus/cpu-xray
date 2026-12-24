@@ -44,9 +44,11 @@ def fixture(events):
                                 f'arch="arm64" load-addr="{load}" path="/old/artifact"/></frame>'
                                 f'{inline}{caller}</tagged-backtrace></row>')
             if 'library' in event:
-                name, path = event['library']
-                system = (f'<frame name="{name}" addr="{hex(pc + 1)}"><binary name="{Path(path).name}" UUID="{UUID[::-1]}" '
-                          f'arch="arm64" load-addr="0x180000000" path="{path}"/></frame>')
+                *names, path = event['library']
+                system = ''.join(f'<frame name="{name}" addr="{hex(pc + 1)}"><binary name="{Path(path).name}" UUID="{UUID[::-1]}" '
+                                 f'arch="arm64" load-addr="0x180000000" path="{path}"/></frame>' for name in names)
+                if 'between' in event:  # `std` code inlined into the artifact, or a frame of an unknown image
+                    system += event['between'].replace('IMAGE', f'<binary name="renamed" UUID="{UUID}" arch="arm64" load-addr="{load}"/>')
                 profile_rows[-1] = profile_rows[-1].replace('<tagged-backtrace>', '<tagged-backtrace>' + system)
     return (table(['time','thread','thread-state','cp-kernel-callstack','cp-user-callstack','sample-type'], raw_rows),
             table(['time','thread','stack'], profile_rows))
@@ -90,6 +92,15 @@ class TestInstructionTrace(unittest.TestCase):
         # Only instructions of the artifact itself count as its instruction heat.
         self.assertEqual({site.runtime_address: site.sample_weight for site in report.sampled_code.sites}, {'0x104000080': 2})
         self.assertEqual(self.parse(events).hotspots[0].symbol, '_platform_strlen')
+        for between, names, owner, helpers in (
+                ('<frame name="core::slice::copy_from_slice" inlined="true">IMAGE</frame>', ('_platform_memmove',),
+                 'compute', ['_platform_memmove']),
+                ('', ('_platform_memmove', 'printf'), 'compute', ['printf']),  # the call that `compute` makes
+                ('<frame name="???"/>', ('_platform_memmove',), '_platform_memmove', [])):
+            with self.subTest(between=between, names=names):
+                hotspot, = self.parse([{'time': 0, 'pc': 0x180000040, 'between': between,
+                                        'library': (*names, strlen[1])}], attribute_library=True).hotspots
+                self.assertEqual((hotspot.symbol, [h['function'] for h in hotspot.inlined_library_helpers]), (owner, helpers))
 
     def test_native_register_caller_join_skips_inline_frames_without_adding_heat(self):
         pc, ret = 0x104000080, 0x104000104
