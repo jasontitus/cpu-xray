@@ -470,7 +470,7 @@ the pre-build hash.
   CPU-tier held-out needs the lower bound ≥ 0.98, which a neutral case rarely
   meets at 6 rounds on a VM.
 - `EFFECTIVENESS_PLAN.md` P1.6 says `confirm` takes `--max-rounds`; the parser
-  has no such flag.
+  has no such flag. *Fixed: the plan now says so.*
 - Sequential looks use the before-control resolution; the final gate uses the
   larger of before and after, so a run can stop on "gain" and then be rejected.
 - macOS has no warm-cache guard (strace-only) and no CPU-time fallback tier

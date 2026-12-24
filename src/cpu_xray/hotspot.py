@@ -217,6 +217,12 @@ class HotspotEntry:
     amdahl_speedup_if_1_5x: float | None = 1.0
     amdahl_speedup_if_2_0x: float | None = 1.0
     amdahl_max_ceiling: float | None = 1.0
+    # The full path debug info gives for `source_location`, which shows only the file name.
+    source_path: str | None = None
+    # The compiled function this row was mostly inlined into (itself when it was not), and the
+    # share of all samples inside that compiled function, across every row.
+    compiled_function: str | None = None
+    compiled_function_pct: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

@@ -85,6 +85,19 @@ def _write_private(path: Path, data: bytes) -> None:
         raise
 
 
+def _ratio(value: Any) -> str:
+    """0 stands for "not measured": a host without counters reports no cycle ratio."""
+    return f"{_num(value)}x" if value else "n/a"
+
+
+def shorten_middle(text: str, limit: int = 96) -> str:
+    """Cut a command line in the middle: its options are at the start, its file name at the end."""
+    if len(text) <= limit:
+        return text
+    head = (limit - 3) // 3
+    return f"{text[:head]}...{text[len(text) - (limit - 3 - head):]}"
+
+
 def _num(value: Any, fmt: str = "{:.3f}") -> str:
     if value is None:
         return "n/a"
@@ -106,13 +119,17 @@ def _abba_table(abba: dict[str, Any]) -> list[str]:
         f"[{_num(cyc_ci.get('lower'))}x, {_num(cyc_ci.get('upper'))}x]"
         if "lower" in cyc_ci else "n/a"
     )
+    cycles = (
+        f"- **Cycles:** `{_num(abba.get('cycle_reduction_ratio'))}x` (95% CI {cyc_ci_s}), "
+        f"ins `{_num(abba.get('instruction_ratio_cand_over_base'))}x`, "
+        f"IPC `{_num(abba.get('baseline_ipc'))} -> {_num(abba.get('candidate_ipc'))}`"
+        if abba.get("cycle_reduction_ratio") else "- **Cycles:** n/a (no hardware counters)"
+    )
     return [
         f"- **Wall:** `{_num(abba.get('wall_speedup'))}x` "
         f"(`{_num(abba.get('baseline_median_ms'), '{:.2f}')} ms -> "
         f"{_num(abba.get('candidate_median_ms'), '{:.2f}')} ms`, 95% CI {wall_ci_s})",
-        f"- **Cycles:** `{_num(abba.get('cycle_reduction_ratio'))}x` (95% CI {cyc_ci_s}), "
-        f"ins `{_num(abba.get('instruction_ratio_cand_over_base'))}x`, "
-        f"IPC `{_num(abba.get('baseline_ipc'))} -> {_num(abba.get('candidate_ipc'))}`",
+        cycles,
         f"- **Quality:** CV `{_num(abba.get('noise_cv_pct'), '{:.2f}')}%`, "
         f"P-core `{abba.get('min_pcore_share')}`, verdict `{abba.get('verdict')}`",
     ]
@@ -518,11 +535,11 @@ def export_pr_dossier(
             lines.append("| # | Kind | Args | Parity | Wall | Cycles | Verdict |")
             lines.append("|---:|---|---|---|---:|---:|---|")
             for idx, ho in enumerate(held, start=1):
-                args_s = str(ho.get("args_str") or "").replace("|", "/")[:64]
+                args_s = shorten_middle(str(ho.get("args_str") or "").replace("|", "/"))
                 kind_s = "recorded case" if ho.get("kind") == "recorded" else "held-out"
                 lines.append(
                     f"| {idx} | {kind_s} | `{args_s}` | {'PASS' if ho.get('parity_ok') else 'FAIL'} | "
-                    f"{_num(ho.get('wall_speedup'))}x | {_num(ho.get('cycle_reduction_ratio'))}x | "
+                    f"{_ratio(ho.get('wall_speedup'))} | {_ratio(ho.get('cycle_reduction_ratio'))} | "
                     f"`{ho.get('verdict')}` |"
                 )
             if any(ho.get("kind") == "recorded" for ho in held):
@@ -541,7 +558,7 @@ def export_pr_dossier(
             lines.append("| # | Command | Status | Time |")
             lines.append("|---:|---|---|---:|")
             for idx, tc in enumerate(tests, start=1):
-                cmd_s = str(tc.get("command") or "").replace("|", "/")[:72]
+                cmd_s = shorten_middle(str(tc.get("command") or "").replace("|", "/"))
                 st_s = "PASS" if tc.get("passed") else f"FAIL (exit={tc.get('exit_code')})"
                 lines.append(f"| {idx} | `{cmd_s}` | {st_s} | {_num(tc.get('wall_ms'), '{:.0f}')} ms |")
         else:
@@ -571,8 +588,8 @@ def export_pr_dossier(
                 hyp = str(row.get("hypothesis") or "").replace("|", "/")[:72]
                 lines.append(
                     f"| {row.get('iter')} | `{row.get('verdict')}` | "
-                    f"{_num(row.get('wall_speedup'))}x | {_num(row.get('cycle_reduction_ratio'))}x | "
-                    f"{_num(row.get('instruction_ratio'))}x | {hyp} |"
+                    f"{_ratio(row.get('wall_speedup'))} | {_ratio(row.get('cycle_reduction_ratio'))} | "
+                    f"{_ratio(row.get('instruction_ratio'))} | {hyp} |"
                 )
         else:
             lines.append("_No iterations recorded._")

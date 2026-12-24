@@ -292,6 +292,8 @@ class ABBAResult:
     # Share of all host CPU time stolen by the hypervisor during the timed rounds
     # (/proc/stat), invisible to loadavg. None where unavailable.
     host_steal_fraction: float | None = None
+    # The (stolen, busy) clock ticks behind that share, so parts of a run can be pooled.
+    host_steal_ticks: tuple[int, int] | None = None
     batch: int = 1
     stdin_path: str | None = None
     # Sequential-stopping record when max_rounds is set; acceptance then also
@@ -364,7 +366,8 @@ def _cpu_tier_common(result: ABBAResult | None, *, hunt_saw_pmu: bool) -> tuple[
     reasons: list[str] = []
     info: dict[str, Any] = {}
     if result is None or not result.ok:
-        return ["measurement did not complete"], info
+        cause = f": {result.warnings[-1]}" if result is not None and result.warnings else ""
+        return [f"measurement did not complete{cause}"], info
     if not result.fixed_work:
         reasons.append("equal fixed work was not attested")
     if hunt_saw_pmu or result.pmu_ok or any(sample.pmu_ok for sample in result.samples):
@@ -417,6 +420,18 @@ def _cpu_tier_common(result: ABBAResult | None, *, hunt_saw_pmu: bool) -> tuple[
     info["aa_resolution"] = max(resolutions) if resolutions and all(r is not None for r in resolutions) else None
     info["confidence"] = level
     return reasons, info
+
+
+def _cpu_control_veto(phase: str, control: dict[str, Any]) -> str | None:
+    """Why this A/A control, once complete, alone rules out a CPU-time acceptance, or None."""
+    resolution, steal = control.get("t_resolution"), control.get("host_steal_fraction")
+    if resolution is not None and resolution > CPU_TIME_TIER_MAX_AA_RESOLUTION:
+        return (f"{phase} A/A drift ±{100 * resolution:.1f}% exceeds "
+                f"±{100 * CPU_TIME_TIER_MAX_AA_RESOLUTION:.0f}%: host too unstable")
+    if steal is not None and steal > CPU_TIME_TIER_MAX_STEAL:
+        return (f"hypervisor steal {100 * steal:.1f}% during the {phase} A/A control exceeds "
+                f"{100 * CPU_TIME_TIER_MAX_STEAL:.0f}%")
+    return None
 
 
 def cpu_time_tier_gate(result: ABBAResult | None, *, hunt_saw_pmu: bool,
@@ -1052,6 +1067,7 @@ _CPU_TIME_MEANING = {
     "CPU_TIME_NOISY": "unresolved: the interval spans parity and the threshold",
     "CPU_TIME_WITHIN_CONTROL_NOISE": "the effect is smaller than the drift seen between identical runs (A/A)",
     "CPU_TIME_CONTROL_FAILED": "identical runs (A/A) differed significantly; effects within that drift are unresolved",
+    "CPU_TIME_STOPPED_EARLY": "the run was given up before its A/A controls could support any effect",
     "CPU_TIME_CONTROL_INCONCLUSIVE": "A/A control had too few rounds for an interval",
     "FIXED_WORK_UNCONFIRMED": "equal fixed work was not attested",
 }
@@ -1191,7 +1207,8 @@ def _hardware_gate(result: ABBAResult, base: list[ExecSample], cand: list[ExecSa
 
 def _sequential_decision(base: list[ExecSample], cand: list[ExecSample], samples: list[ExecSample], *,
                          confidence: float, threshold: float, aa_resolution: float | None = None,
-                         min_wall_point: float = 1.01, steal: float | None = None) -> dict[str, Any]:
+                         min_wall_point: float = 1.01, steal: float | None = None,
+                         control_can_grow: bool = False, control_steal: float | None = None) -> dict[str, Any]:
     """Decide at one planned look using the same bars the acceptance gates use.
 
     With hardware counters: cycles (lower bound >= threshold) and wall time
@@ -1201,7 +1218,11 @@ def _sequential_decision(base: list[ExecSample], cand: list[ExecSample], samples
     ratio of medians) >= `min_wall_point`, as `accepts_optimization` and the
     CPU-time co-gate do; otherwise a look could stop on a "gain" the gate then
     rejects. "no_gain" stops as soon as any upper bound is below its bar,
-    because acceptance is then impossible.
+    because acceptance is then impossible. While the before-control still grows
+    with the run (`control_can_grow`), its drift, and so the bar, may yet shrink:
+    "no_gain" then uses the lowest bar the run could still reach, and drift or
+    hypervisor steal the gates would reject outright postpones "gain", because
+    further rounds may still bring it below their limits.
     """
     pmu = all(sample.pmu_ok and sample.cycles > 0 for sample in samples)
     primary = "cycles" if pmu else "task_clock_ms"
@@ -1209,6 +1230,10 @@ def _sequential_decision(base: list[ExecSample], cand: list[ExecSample], samples
     bar = max(threshold, 1.0 + (aa_resolution or 0.0)) * (1 if pmu else steal_bar_factor(steal))
     metrics = {primary: bar, "wall_ms": max(min_wall_point, 1 + aa_resolution)
                if pmu and aa_resolution is not None else 1.0}
+    floors = {primary: threshold, "wall_ms": min_wall_point if pmu else 1.0} if control_can_grow else metrics
+    unstable = control_can_grow and (
+        aa_resolution is None or aa_resolution > CPU_TIME_TIER_MAX_AA_RESOLUTION
+        or not pmu and max(steal or 0.0, control_steal or 0.0) > CPU_TIME_TIER_MAX_STEAL)
     intervals: dict[str, Any] = {}
     for attribute in metrics:
         logs = round_log_ratios(base, cand, attribute)
@@ -1223,9 +1248,9 @@ def _sequential_decision(base: list[ExecSample], cand: list[ExecSample], samples
         decision = "continue"
     elif all(intervals[m]["lower"] > t if m == "wall_ms" else intervals[m]["lower"] >= t
              for m, t in metrics.items()) and all(point >= min_wall_point for point in wall_points):
-        decision = "gain"
+        decision = "continue" if unstable else "gain"
     elif any(intervals[m]["upper"] <= t if m == "wall_ms" else intervals[m]["upper"] < t
-             for m, t in metrics.items()):
+             for m, t in floors.items()):
         decision = "no_gain"
     else:
         decision = "continue"
@@ -1290,6 +1315,8 @@ def run_abba_comparison(
     max_rounds: int | None = None,
     expected_stdout_sha256: str | None = None,
     expected_output_files: dict[str | Path, str] | None = None,
+    cpu_time_tier: bool = False,
+    resume: ABBAResult | None = None,
 ) -> ABBAResult:
     """Compare directly executed binaries; fixed_work attests equal iteration/input work, not equal time.
 
@@ -1298,7 +1325,15 @@ def run_abba_comparison(
     feeds every run the same regular file. Timed runs write stdout to a scratch
     regular file, as parity runs do, so tools that behave differently on
     /dev/null (GNU grep acts like -q) perform the parity-checked work.
-    `max_rounds` enables sequential stopping (see `_sequential_decision`).
+    `max_rounds` enables sequential stopping (see `_sequential_decision`). The
+    before-control then grows in step with the run: the required gain is 1 plus
+    the control's own uncertainty, so a control left at `rounds` would keep the
+    bar high however many rounds the comparison gets. Growth depends only on the
+    comparison continuing, never on what the control measured.
+    `cpu_time_tier` says the CPU-time gate will judge the result, so the run
+    ends as soon as an A/A control rules out acceptance (`_cpu_control_veto`).
+    `resume` continues an earlier result of the same comparison up to `rounds`
+    rounds in total; the samples of both parts form one result.
     """
     if not math.isfinite(wait_quiet_s) or wait_quiet_s < 0:
         raise ValueError("wait_quiet_s must be finite and nonnegative")
@@ -1310,6 +1345,11 @@ def run_abba_comparison(
         raise ValueError("batch must be a positive integer")
     if max_rounds is not None and (type(max_rounds) is not int or max_rounds < rounds):
         raise ValueError("max_rounds must be an integer >= rounds")
+    if resume is not None and (control or max_rounds is not None or not resume.ok or resume.batch != batch
+                               or resume.rounds >= rounds or len(resume.samples) != 4 * resume.rounds
+                               or (resume.baseline_label, resume.candidate_label)
+                               != (baseline_label, candidate_label)):
+        raise ValueError("resume needs a complete, shorter, uncontrolled result of the same comparison")
     warnings: list[str] = []
     controls: list[ABBAResult] = []
     scratch = Path(tempfile.mkdtemp(prefix="cpu-xray-abba-"))
@@ -1324,6 +1364,7 @@ def run_abba_comparison(
                 warnings=warnings, controls=controls, stdout_path=scratch / "stdout.bin",
                 expected_stdout_sha256=expected_stdout_sha256,
                 expected_output_files=expected_output_files,
+                cpu_time_tier=cpu_time_tier, resume=resume,
             )
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
@@ -1354,6 +1395,8 @@ def _run_abba_comparison_inner(
     stdout_path: Path,
     expected_stdout_sha256: str | None = None,
     expected_output_files: dict[str | Path, str] | None = None,
+    cpu_time_tier: bool = False,
+    resume: ABBAResult | None = None,
 ) -> ABBAResult:
     def _is_candidate_label(label: str) -> bool:
         return label == candidate_label or label == f"{candidate_label}_warmup"
@@ -1417,17 +1460,23 @@ def _run_abba_comparison_inner(
 
     cpu_controls: dict[str, dict[str, Any]] = {}
 
-    def run_control(phase: str) -> bool:
+    schedule = sequential_look_schedule(rounds, max_rounds) if max_rounds is not None else []
+
+    def run_control(phase: str, control_rounds: int, earlier: ABBAResult | None = None) -> bool:
         result = run_abba_comparison(
-            baseline_argv, baseline_argv, rounds=rounds, warmup=warmup, cwd=cwd,
+            baseline_argv, baseline_argv, rounds=control_rounds, warmup=warmup and earlier is None, cwd=cwd,
             baseline_label=f"{phase}_baseline_A", candidate_label=f"{phase}_baseline_B",
             fixed_work=True, timeout_s=timeout_s, pin_cpu=pin_cpu, env=env,
-            clean_outputs=clean_outputs, stdin_path=stdin_path, batch=batch, wait_quiet_s=wait_quiet_s,
+            clean_outputs=clean_outputs, stdin_path=stdin_path, batch=batch,
+            wait_quiet_s=0.0 if earlier is not None else wait_quiet_s, resume=earlier,
         )
-        controls.append(result)
+        if earlier is not None:
+            controls[controls.index(earlier)] = result
+        else:
+            controls.append(result)
         # With complete hardware rounds, retain the candidate's interval even
         # when drift is too large for acceptance. Short screens use legacy limits.
-        if rounds >= 5 and result.ok and result.pmu_ok:
+        if control_rounds >= 5 and result.ok and result.pmu_ok:
             return True
         passed = (
             result.ok and result.pmu_ok and result.residency_known
@@ -1463,7 +1512,9 @@ def _run_abba_comparison_inner(
             }
             outcome = ("inconclusive: a paired interval needs at least 5 rounds" if cpu_passed is None
                        else "passed" if cpu_passed else "failed")
-            warnings.append(f"AA_CONTROL_HARDWARE_UNAVAILABLE({phase}): no hardware counters; the A/A control "
+            prefix = f"AA_CONTROL_HARDWARE_UNAVAILABLE({phase})"
+            warnings[:] = [w for w in warnings if not w.startswith(prefix)]  # a grown control replaces its verdict
+            warnings.append(f"{prefix}: no hardware counters; the A/A control "
                             f"was judged on advisory CPU time only ({outcome}).")
             return True
         if not passed:
@@ -1472,13 +1523,23 @@ def _run_abba_comparison_inner(
                             f"cv={result.noise_cv_pct:.2f}%)")
         return passed
 
-    if control and not run_control("before"):
+    def before_veto(control_rounds: int) -> str | None:
+        """More rounds can still narrow an incomplete control, so only a complete one decides."""
+        if not cpu_time_tier or "before" not in cpu_controls or (schedule and control_rounds < schedule[-1]):
+            return None
+        return _cpu_control_veto("before", cpu_controls["before"])
+
+    if control and not run_control("before", schedule[0] if schedule else rounds):
         if controls[0].verdict == "CHILD_CPU_UNACCOUNTED":
             return failed([], 0, "macOS counters exclude child work. Run the executable directly.",
                           "CHILD_CPU_UNACCOUNTED")
         return failed([], 0, "Candidate was not measured: baseline A/A control failed", "CONTROL_FAILED")
+    veto = before_veto(schedule[0] if schedule else rounds) if control else None
+    if veto:
+        return failed([], 0, f"Candidate was not measured: {veto}, so the CPU-time gate cannot pass. "
+                      "Use a quieter host, a longer workload or more --rounds.", "CONTROL_FAILED")
 
-    if warmup:
+    if warmup and resume is None:
         warmups: list[ExecSample] = []
         for label, argv in ((baseline_label, baseline_argv), (candidate_label, candidate_argv)):
             sample = measure(argv, f"{label}_warmup")
@@ -1491,11 +1552,10 @@ def _run_abba_comparison_inner(
                 return failed(warmups, 0, f"{sample.label}: stdout of a timed run differs from the frozen "
                               "baseline output", "TIMED_OUTPUT_CHANGED")
 
-    samples: list[ExecSample] = []
-    base_samples: list[ExecSample] = []
-    cand_samples: list[ExecSample] = []
+    samples: list[ExecSample] = list(resume.samples) if resume is not None else []
+    base_samples = [s for s in samples if s.label == baseline_label]
+    cand_samples = [s for s in samples if s.label == candidate_label]
 
-    schedule = sequential_look_schedule(rounds, max_rounds) if max_rounds is not None else []
     sequential: dict[str, Any] | None = None
     if schedule:
         sequential = {
@@ -1508,9 +1568,30 @@ def _run_abba_comparison_inner(
             "decision": None,
         }
     total_rounds = schedule[-1] if schedule else rounds
-    steal_start = read_proc_stat_steal()
+    # Host steal counts only over the comparison's own rounds: time spent extending the control would dilute it.
+    ticks = [0, 0] if resume is None else list(resume.host_steal_ticks or ()) or None
+    tick_mark = read_proc_stat_steal()
 
-    r = 0
+    def steal_so_far() -> float | None:
+        nonlocal ticks, tick_mark
+        now = read_proc_stat_steal()
+        ticks = [ticks[i] + now[i] - tick_mark[i] for i in (0, 1)] if ticks and tick_mark and now else None
+        tick_mark = now
+        return ticks[0] / ticks[1] if ticks and ticks[1] > 0 else None
+
+    def stopped(reason: str) -> ABBAResult:
+        """Give up part-way, keeping what the finished rounds showed."""
+        result = failed(samples, r, f"Stopped early: {reason}", "CONTROL_FAILED")
+        result.sequential = sequential
+        result.host_steal_fraction, result.host_steal_ticks = steal_fraction, tuple(ticks) if ticks else None
+        result.cpu_time_evidence = _cpu_time_evidence(base_samples, cand_samples, fixed_work=fixed_work,
+                                                      min_meaningful_speedup=min_meaningful_speedup)
+        if result.cpu_time_evidence.get("available"):
+            result.cpu_time_evidence.update(aa_controls=cpu_controls, verdict="CPU_TIME_STOPPED_EARLY")
+        return result
+
+    steal_fraction: float | None = None
+    r = resume.rounds if resume is not None else 0
     while r < total_rounds:
         order = (
             [(baseline_label, baseline_argv, base_samples),
@@ -1537,27 +1618,32 @@ def _run_abba_comparison_inner(
             bucket.append(s)
         r += 1
         if sequential is not None and r in schedule:
-            steal_now = read_proc_stat_steal()
-            look_steal = None
-            if steal_start and steal_now and steal_now[1] > steal_start[1]:
-                look_steal = (steal_now[0] - steal_start[0]) / (steal_now[1] - steal_start[1])
+            steal_fraction = steal_so_far()
             look = _sequential_decision(base_samples, cand_samples, samples,
                                         confidence=sequential["per_look_confidence"],
                                         threshold=min_meaningful_speedup,
                                         aa_resolution=(_aa_resolution(controls[0]) if controls and not cpu_controls
                                                        else (cpu_controls.get("before") or {}).get("t_resolution")),
-                                        steal=look_steal)
+                                        steal=steal_fraction, control_can_grow=control and r < schedule[-1],
+                                        control_steal=(cpu_controls.get("before") or {}).get("host_steal_fraction"))
             look["rounds"] = r
             sequential["looks"].append(look)
             if look["decision"] != "continue" or r == schedule[-1]:
                 sequential["decision"] = "gain" if look["decision"] == "gain" else (
                     "no_gain" if look["decision"] == "no_gain" else "undecided")
                 break
+            if control:
+                target = schedule[schedule.index(r) + 1]
+                if not run_control("before", target, controls[0]):
+                    return stopped("extending the baseline A/A control failed")
+                veto = before_veto(target)
+                if veto:
+                    return stopped(f"{veto} after {target} rounds, so the CPU-time gate cannot pass. "
+                                   "Use a quieter host or a longer workload.")
+                tick_mark = read_proc_stat_steal()
     rounds = r
-    steal_end = read_proc_stat_steal()
-    steal_fraction = None
-    if steal_start and steal_end and steal_end[1] > steal_start[1]:
-        steal_fraction = (steal_end[0] - steal_start[0]) / (steal_end[1] - steal_start[1])
+    if sequential is None:
+        steal_fraction = steal_so_far()
 
     b_ms = statistics.median(s.wall_ms for s in base_samples)
     c_ms = statistics.median(s.wall_ms for s in cand_samples)
@@ -1575,7 +1661,8 @@ def _run_abba_comparison_inner(
     min_pcore = min(s.pcore_cycle_share for s in samples) if residency_known else None
     # Check both ends of the timing window; a quiet startup alone is insufficient.
     end_host = query_host_status()
-    quiet = host.get("quiet_for_timing") is True and end_host.get("quiet_for_timing") is True
+    quiet = (host.get("quiet_for_timing") is True and end_host.get("quiet_for_timing") is True
+             and (resume is None or resume.quiet_for_timing))
     if end_host.get("ok") is False:
         warnings.append(f"HOST_STATUS_UNAVAILABLE: {end_host.get('error', 'unavailable')}")
 
@@ -1647,13 +1734,14 @@ def _run_abba_comparison_inner(
                                              min_meaningful_speedup=min_meaningful_speedup),
         pinned_cpus=normalize_cpu_list(pin_cpu),
         host_steal_fraction=steal_fraction,
+        host_steal_ticks=tuple(ticks) if ticks else None,
         batch=batch,
         stdin_path=str(Path(stdin_path).absolute()) if stdin_path is not None else None,
         sequential=sequential,
     )
     if steal_fraction is not None and steal_fraction > 0.02:
         result.warnings.append(f"HYPERVISOR_STEAL(steal={100 * steal_fraction:.2f}% of CPU time during timing)")
-    if control and not run_control("after"):
+    if control and not run_control("after", rounds):
         result.ok = False
         result.verdict = "CONTROL_FAILED"
     if cpu_controls and result.pmu_ok:

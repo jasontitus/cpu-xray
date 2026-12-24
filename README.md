@@ -286,7 +286,12 @@ Controlled comparisons with at least five rounds use paired Student-t intervals 
 The default for iterate, confirm and autotune is six rounds. The cycle lower bound must reach 1.02×
 and the wall lower bound 1.01×. Both must also clear 1 plus the largest distance from 1
 to either end of the before and after A/A intervals, across both metrics.
-Resolution above 25% blocks acceptance. The quiet-host, core residency, fixed-work and
+Resolution above 25% blocks acceptance. With `--max-rounds`, the before control grows in step
+with the comparison, so extra rounds also narrow that bar; the after control gets the rounds
+the comparison ended with. With `--evidence cpu-time`, a run ends as soon as its before control
+rules out acceptance. Stopping early saves most on a quiet host and for clear gains. On a noisy VM a
+rejected idea takes about as long as plain `--rounds 24`, which accepts real gains more often;
+`confirm` has no `--max-rounds`, so use `--rounds 24` there. The quiet-host, core residency, fixed-work and
 correctness gates still apply. With sequential stopping the intervals use the corrected
 confidence level. The bootstrap summary remains available for diagnostics.
 On macOS, detected child CPU activity invalidates process-only counters.

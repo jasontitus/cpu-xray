@@ -470,7 +470,7 @@ def render_turn1_guardrails(
     safety_rule = (
         "Crate enforces `#![forbid(unsafe_code)]` — DO NOT emit `unsafe` or `core::arch`; use `chunks_exact`, fixed-array `.try_into().unwrap()` after one `.get(...)` check, and `u64` SWAR (`from_le_bytes` + `trailing_zeros`)."
         if (lang == "rust" and forbid_unsafe)
-        else f"Preserve exact public signature and safe boundary checks; target `{simd_target(ch)}` ({ch.simd_width_bits}-bit SIMD)."
+        else f"Preserve exact public signature and safe boundary checks. If the hot loop is data-parallel, this CPU has up to `{simd_target(ch)}` ({ch.simd_width_bits}-bit SIMD); a serial dependency chain (hashes, bit readers) gains nothing from it."
     )
     ws_note = (
         f" Assumed table working set is ~{working_set_kb:.0f} KiB (not measured residency) vs `{ch.l1d_kb} KiB L1D` / `{ch.l2_kb} KiB L2`."
@@ -607,6 +607,9 @@ def _render_static_evidence(sprof: StaticCodeProfile) -> list[str]:
             f"cycle weight={provenance.get('selected_sample_weight', 0)}/{provenance.get('total_sample_weight', 0)}; "
             f"addresses={', '.join(provenance.get('selected_addresses', [])[:8])}"
         )
+        if any(search.get("search_truncated") for search in provenance.get("searches") or []):
+            lines.append("Cycle search stopped at its limits before covering every path; "
+                         "a hotter or longer cycle may exist.")
         call_sites = provenance.get("call_sites", [])
         if call_sites:
             lines.append(f"Selected-cycle calls ({len(call_sites)} total; not measured call frequencies):")

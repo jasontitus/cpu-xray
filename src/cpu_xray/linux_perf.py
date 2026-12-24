@@ -600,6 +600,11 @@ def _window(samples: list[PerfSample], warmup_seconds: float, sample_seconds: fl
     return [sample for sample in samples if sample.time_ns >= start and (end is None or sample.time_ns < end)]
 
 
+# Above this share of the sampled CPU time in one thread, the others cannot move a function's
+# share of the run by more than a few percent, so single-thread speedup estimates still hold.
+_ONE_THREAD_SHARE = 0.95
+
+
 def hotspots_from_samples(
     samples: list[PerfSample],
     mappings: list[PerfMapping],
@@ -691,15 +696,20 @@ def hotspots_from_samples(
     inclusive: collections.Counter = collections.Counter()
     callers: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
     locations: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
+    source_paths: dict[tuple[str, str], collections.Counter] = collections.defaultdict(collections.Counter)
     offsets: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
+    compiled: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
+    compiled_total: collections.Counter = collections.Counter()
     helpers: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
     binaries: dict[str, str] = {}
-    threads = set()
+    threads: collections.Counter = collections.Counter()
     python_weight = 0.0
     attributed_weight = 0.0
     for sample in samples:
-        threads.add((sample.pid, sample.tid))
+        threads[(sample.pid, sample.tid)] += weight_of[id(sample)]
         stack: list[tuple[str, str, str | None, str | None]] = []  # (function, dso, location, offset)
+        files: dict[int, str] = {}  # stack index -> full source path
+        expanded: set[int] = set()  # stack indexes that came from an inline chain
         library_leaf = None
         for depth, frame in enumerate(sample.frames):
             info = resolved_frames.get(frame_keys[(id(sample), depth)])
@@ -720,6 +730,9 @@ def hotspots_from_samples(
                     via = chain[0].function
                 for inline_index, item in enumerate(chain[skip:], skip):
                     location = f"{Path(item.file).name}:{item.line}" if item.file and item.line > 0 else None
+                    if location:
+                        files[len(stack)] = item.file
+                    expanded.add(len(stack))
                     stack.append((item.function, Path(info[0]).name, location,
                                   f"+{hex(info[1])}" if inline_index == len(chain) - 1 else None))
                 if skip:
@@ -737,6 +750,7 @@ def hotspots_from_samples(
             # Native extension code (a C/Rust/Cython module) called from
             # Python: it is the hot code, so it keeps its own row; the caller
             # is the next extension frame, else the calling Python function.
+            first = extension
             leaf, leaf_bin, leaf_loc, _ = stack[extension]
             if extension > 0 and library_leaf is None:
                 library_leaf = stack[0][0]
@@ -768,6 +782,13 @@ def hotspots_from_samples(
         binaries.setdefault(leaf, leaf_bin)
         if leaf_loc:
             locations[leaf][leaf_loc] += weight
+            if first in files:
+                source_paths[(leaf, leaf_loc)][files[first]] += weight
+        # Inline frames precede the compiled function that holds them, which alone carries an offset.
+        holder = next((item for item in stack[first:] if item[3]), None) if first in expanded else None
+        owner = holder[0] if holder else leaf
+        compiled[leaf][owner] += weight
+        compiled_total[owner] += weight
         if library_leaf:
             helpers[leaf][library_leaf] += weight
         for function, _, _, offset in stack:
@@ -778,15 +799,20 @@ def hotspots_from_samples(
         for function in {item[0] for item in stack}:
             inclusive[function] += weight
             binaries.setdefault(function, next(item[1] for item in stack if item[0] == function))
-    ambiguous = len(threads) > 1
+    busiest = max(threads.values()) / total if total else 0.0
+    ambiguous = len(threads) > 1 and busiest < _ONE_THREAD_SHARE
     if ambiguous:
         warnings.append("AMDAHL_UNAVAILABLE: samples span multiple threads/processes; CPU-sample shares are "
                         "not wall-clock leverage.")
+    elif len(threads) > 1:
+        warnings.append(f"AMDAHL_ESTIMATE: one of {len(threads)} threads holds {100 * busiest:.1f}% of the samples, "
+                        "so speedups are estimated as for a single thread.")
 
     def is_system(function: str) -> bool:
         return bool(_SYSTEM_DSO_RE.match(binaries.get(function, ""))) or binaries.get(function, "").startswith("[")
 
-    demangled = demangle_symbols([name for name in set(exclusive) | set(inclusive) if not name.startswith("py::")])
+    demangled = demangle_symbols([name for name in set(exclusive) | set(inclusive) | set(compiled_total)
+                                  if not name.startswith("py::")])
     demangled.update({name: _python_function(name) for name in set(exclusive) | set(inclusive) | set(
         caller for counter in callers.values() for caller in counter) if name.startswith("py::")})
     if attributed_weight and total:
@@ -804,6 +830,8 @@ def hotspots_from_samples(
         s15, s20, smax = (None, None, None) if ambiguous else _compute_amdahl(share)
         caller = callers[name].most_common(1)[0][0] if callers[name] else "(root)"
         nice = demangled.get(name, name)
+        location = locations[name].most_common(1)[0][0] if locations[name] else None
+        owner = compiled[name].most_common(1)[0][0]
         entries.append(HotspotEntry(
             rank=rank, symbol=name, demangled=nice, bare_name=short_symbol_leaf(nice),
             binary=binaries.get(name, "?"),
@@ -811,7 +839,11 @@ def hotspots_from_samples(
             inclusive_pct=round(min(100.0, 100 * inclusive[name] / total), 2) if total else 0.0,
             exclusive_weight=float(weight), inclusive_weight=float(max(weight, inclusive[name])),
             top_caller=demangled.get(caller, caller),
-            source_location=locations[name].most_common(1)[0][0] if locations[name] else None,
+            source_location=location,
+            source_path=(source_paths[(name, location)].most_common(1)[0][0]
+                         if location and source_paths.get((name, location)) else None),
+            compiled_function=demangled.get(owner, owner),
+            compiled_function_pct=round(100 * compiled_total[owner] / total, 2) if total else None,
             hot_offsets=[offset for offset, _ in offsets[name].most_common(4)],
             inlined_library_helpers=[
                 {"function": demangled.get(helper, helper), "exclusive_pct": round(100 * value / total, 2)}
@@ -1105,7 +1137,7 @@ def instructions_from_samples(samples, mappings, binary_path, *, warmup_seconds=
         entry.amdahl_speedup_if_1_5x = entry.amdahl_speedup_if_2_0x = entry.amdahl_max_ceiling = None
     warnings = ["PC_SAMPLING: perf samples identify hot instructions, not causal stalls or execution counts.",
                 "AMDAHL_UNAVAILABLE: instruction heat is CPU sample share, not measured wall-clock leverage."]
-    warnings += [warning for warning in hotspot_warnings if not warning.startswith("AMDAHL_UNAVAILABLE")]
+    warnings += [warning for warning in hotspot_warnings if not warning.startswith("AMDAHL_")]
     if unjoined:
         warnings.append(f"UNJOINED_SAMPLES: {unjoined}/{total} samples lack a PC; kept in denominator.")
     if total < 200:

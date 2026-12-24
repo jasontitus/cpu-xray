@@ -376,6 +376,7 @@ class SampledRegionTests(unittest.TestCase):
             region = self.select()
         self.assertFalse(region.available)
         self.assertIn("No sampled verified CFG cycle", region.unavailable_reason)
+        self.assertIn("did stop at its limits (2 instructions", region.unavailable_reason)
         self.assertTrue(region.provenance["searches"][0]["search_truncated"])
 
     def test_x86_boundaries_and_indirect_jump_are_not_fixed_width_guesses(self):

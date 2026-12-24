@@ -79,6 +79,11 @@ class LoopScopeTests(unittest.TestCase):
             digest = render_compact_turn2_digest("work.rs", "work", "m2_max")
         self.assertIn("loop_max_simd=0b", digest)
         self.assertIn("function_max_simd=256b", digest)
+        for truncated in (False, True):
+            result.compile_provenance = {"kind": "sampled_release", "searches": [{"search_truncated": truncated}]}
+            with patch("cpu_xray.cost_model.analyze_source_function", return_value=result):
+                digest = render_compact_turn2_digest("work.rs", "work", "m2_max")
+            self.assertEqual("Cycle search stopped at its limits" in digest, truncated)
 
     def test_loop_vector_width_not_function_maximum_controls_regime(self):
         narrow = analyze_fixture(loop_ir(loop_width=64, prologue_width=256), CYCLE)

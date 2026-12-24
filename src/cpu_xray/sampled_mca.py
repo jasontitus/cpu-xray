@@ -39,7 +39,7 @@ class _Instruction:
     text: str
 
 
-_LIMITS = {"max_cycle_blocks": 96, "max_cycle_instructions": 512,
+_LIMITS = {"max_cycle_blocks": 96, "max_cycle_instructions": 2048,
            "max_search_states": 100_000, "max_states_per_anchor": 10_000,
            "max_unique_cycles": 4096}
 _PREFIXES = {"rep", "repe", "repz", "repne", "repnz", "bnd", "notrack",
@@ -612,7 +612,12 @@ def select_sampled_region(profile_path: str | Path, function_name: str, source_p
         result.provenance["searches"] = searches
         result.provenance["search_limits"] = dict(_LIMITS)
         if best is None:
-            raise ValueError("No sampled verified CFG cycle within proven native function bounds and search limits")
+            message = "No sampled verified CFG cycle within proven native function bounds and search limits"
+            if any(search["search_truncated"] for search in searches):
+                message += (f". The search did stop at its limits ({_LIMITS['max_cycle_instructions']} instructions or "
+                            f"{_LIMITS['max_cycle_blocks']} blocks per cycle, {_LIMITS['max_search_states']:,} steps), "
+                            "so a longer loop, such as an unrolled one, may exist")
+            raise ValueError(message)
         weight, (start, end, symbol), body, blocks, successors, cycle = best
         chosen = [item for block in cycle for item in blocks[block]]
         cleaned = [_clean(item.text) for item in chosen]

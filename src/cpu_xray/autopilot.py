@@ -50,6 +50,7 @@ from .hotspot import (
     short_symbol_leaf,
 )
 from .ir_asm_analyzer import analyze_source_function
+from .pr_dossier import shorten_middle
 from .profiler import (
     ABBAResult,
     CPU_TIME_TIER_MIN_ROUNDS,
@@ -1136,7 +1137,18 @@ def _resolve_hotspot_file(
     hotspot: HotspotEntry,
     repo: Path | None,
     extra_locs: dict[str, tuple[str, int]] | None = None,
+    exe_path: Path | None = None,
 ) -> tuple[Path | None, int | None]:
+    return _locate_hotspot_source(hotspot, repo, extra_locs, exe_path)[:2]
+
+
+def _locate_hotspot_source(
+    hotspot: HotspotEntry,
+    repo: Path | None,
+    extra_locs: dict[str, tuple[str, int]] | None,
+    exe_path: Path | None,
+) -> tuple[Path | None, int | None, bool]:
+    """The hotspot's source file and line, and whether only the file's name supports the match."""
     # 1. Check full-path mapping from sampled_code sites first (handles xctrace skip==0!).
     if extra_locs:
         for key in (_hotspot_name(hotspot), hotspot.symbol, hotspot.bare_name):
@@ -1144,33 +1156,101 @@ def _resolve_hotspot_file(
                 fp, ln = extra_locs[key]
                 p = Path(fp)
                 if p.is_file():
-                    return p.resolve(), ln or None
+                    return _repo_copy_of(p.resolve(), repo) or p.resolve(), ln or None, False
 
-    # 2. Check HotspotEntry.source_location.
+    # 2. Check HotspotEntry.source_location, by the full path debug info gives where the profiler kept it.
     sf, line = _parse_source_location(hotspot.source_location)
     if sf:
-        p = Path(sf)
+        full = hotspot.source_path or sf
+        p = Path(full)
         if p.is_absolute() and p.is_file():
-            return p.resolve(), line
+            return _repo_copy_of(p.resolve(), repo) or p.resolve(), line, False
+        if p.is_absolute() and _is_dependency_path(p):
+            return None, line, False  # a same-named project file is a different file
         if repo is not None:
-            cand = repo / sf
-            if cand.is_file():
-                return cand.resolve(), line
-            # Skip hidden trees: VCS data and patch backups (quilt's `.pc/`) hold stale copies.
-            matches = [m for m in repo.rglob(p.name)
-                       if m.is_file() and not any(part.startswith(".") for part in m.relative_to(repo).parts[:-1])]
-            if len(matches) == 1:
-                return matches[0].resolve(), line
-            if len(matches) > 1:
-                built = _dwarf_source_path(hotspot)
-                if built is not None and built in {m.resolve() for m in matches}:
-                    return built, line
-    return None, line
+            cand = repo / full
+            if not p.is_absolute() and len(p.parts) > 1 and cand.is_file():
+                return cand.resolve(), line, False
+            matches = _repo_files_named(repo, p.name)
+            if matches:
+                # A file name alone proves nothing (every Rust crate has a `lib.rs`): ask the debug info.
+                built = _dwarf_source_path(hotspot, exe_path)
+                if built is not None and built.name == p.name:
+                    return _repo_copy_of(built, repo) or built, line, False
+            if not p.is_absolute() and cand.is_file():
+                return cand.resolve(), line, True
+            closest = _closest_path(matches, p, repo)
+            if closest is not None:
+                return closest, line, True
+    return None, line, False
 
 
-def _dwarf_source_path(hotspot: HotspotEntry) -> Path | None:
+def _repo_files_named(repo: Path, name: str) -> list[Path]:
+    """Skips hidden trees: VCS data and patch backups (quilt's `.pc/`) hold stale copies."""
+    return [m for m in repo.rglob(name)
+            if m.is_file() and not any(part.startswith(".") for part in m.relative_to(repo).parts[:-1])]
+
+
+# Directories a package manager or toolchain owns. Cargo's carry a 16-digit hash, wherever CARGO_HOME is.
+_DEPENDENCY_PATH = re.compile(
+    r"/registry/src/[^/]+-[0-9a-f]{16}/|/git/checkouts/[^/]+-[0-9a-f]{16}/|/rustlib/"
+    r"|^/rustc/[^/]+/(?:library|compiler)/|/rustc-[^/]+/library/"
+    r"|/node_modules/|/(?:site|dist)-packages/|/pkg/mod/|/usr/include/")
+
+
+def _is_dependency_path(path: Path) -> bool:
+    """A path a package manager or toolchain owns, so it never names a project file."""
+    return _DEPENDENCY_PATH.search(path.as_posix()) is not None
+
+
+def _inside(path: Path, root: Path) -> bool:
+    try:
+        path.resolve().relative_to(root.resolve())
+    except ValueError:
+        return False
+    return True
+
+
+def _repo_copy_of(source: Path, repo: Path | None) -> Path | None:
+    """The one byte-identical file in the repo, for a binary built from another checkout of it."""
+    if repo is None or _inside(source, repo) or _is_dependency_path(source):
+        return None
+    def content(path: Path) -> bytes | None:
+        try:
+            return path.read_bytes()
+        except OSError:
+            return None
+
+    wanted = content(source)
+    same = [m for m in _repo_files_named(repo, source.name) if content(m) == wanted] if wanted is not None else []
+    return _closest_path(same, source, repo)
+
+
+def _closest_path(candidates: list[Path], wanted: Path, repo: Path) -> Path | None:
+    """The repo file sharing the most trailing path components with `wanted`; None when that is a tie.
+
+    A file whose whole path inside the repo matches wins a tie: `src/lib.rs` over the copy
+    `cargo package` leaves in `target/package/demo-0.1.0/src/lib.rs`.
+    """
+    scores: dict[Path, tuple[int, bool]] = {}
+    for path in candidates:
+        inside = path.relative_to(repo).parts
+        shared = 0
+        for ours, theirs in zip(reversed(inside), reversed(wanted.parts)):
+            if ours != theirs:
+                break
+            shared += 1
+        # A file and symlinks to it are one candidate.
+        scores[path.resolve()] = max(scores.get(path.resolve(), (0, False)), (shared, shared == len(inside)))
+    best = [path for path, score in scores.items() if score == max(scores.values())]
+    return best[0] if len(best) == 1 else None
+
+
+def _dwarf_source_path(hotspot: HotspotEntry, exe_path: Path | None = None) -> Path | None:
     """The source file the binary's debug info names for the hotspot's function, if it exists here."""
     binary, symbol = hotspot.binary, hotspot.symbol or hotspot.bare_name
+    if exe_path is not None and binary == exe_path.name:
+        binary = str(exe_path)  # perf samples carry only the file name
     nm, symbolizer = shutil.which("nm"), shutil.which("llvm-symbolizer")
     if not (binary and symbol and nm and symbolizer and Path(binary).is_file()):
         return None
@@ -1260,7 +1340,7 @@ def _extract_target_brief(
                 "reason": f"Requested --rank {target_rank} exceeds available actionable hotspots ({len(pool)}).",
             }
         chosen = pool[target_rank - 1]
-    src_path, src_line = _resolve_hotspot_file(chosen, repo, extra_locs=extra_locs)
+    src_path, src_line, name_only = _locate_hotspot_source(chosen, repo, extra_locs, exe_path)
     fn_name = _hotspot_name(chosen)
     chunk_fn = chosen.bare_name or fn_name
     target: dict[str, Any] = {
@@ -1288,7 +1368,9 @@ def _extract_target_brief(
     cc_db = compile_commands or _find_compile_commands(repo, exe_path)
     cc_kwargs: dict[str, Any] = {"compile_commands": str(cc_db)} if cc_db else {}
 
-    if src_path is None and repo is not None and chunk_fn:
+    # A name search of the repo cannot find a dependency's source, only something that looks like it.
+    foreign = bool(chosen.source_path) and _is_dependency_path(Path(chosen.source_path))
+    if src_path is None and repo is not None and chunk_fn and not foreign:
         try:
             chunk = extract_optimization_chunk(repo, chunk_fn, cpu="local", **cc_kwargs)
             src_path = Path(chunk.file_path).resolve()
@@ -1298,6 +1380,28 @@ def _extract_target_brief(
         except Exception:
             pass
 
+    outside_repo = repo is not None and (foreign if src_path is None else not _inside(src_path, repo))
+    target["outside_repo"] = outside_repo
+    named = src_path or chosen.source_path
+    if outside_repo and _is_dependency_path(Path(named)):
+        target["notes"].append(
+            f"This source is outside the repo (`{named}`), so `iterate` cannot record, promote or "
+            "revert an edit to it. Copy the dependency into the repo and build from there"
+            + (" (`[patch.crates-io]`)" if _source_lang(Path(named)) == "rust" else "")
+            + ", call it less, replace it, or pick another target with `--rank`.")
+    elif outside_repo:
+        target["notes"].append(
+            f"This source is outside the repo (`{named}`), so `iterate` cannot record, promote or revert an edit to it. "
+            "If it belongs to another checkout of this project, rebuild from the repo or pass that checkout as `--repo`; "
+            "otherwise bring it into the repo or pick another target with `--rank`.")
+    elif name_only:
+        target["notes"].append(
+            f"`{src_path.name}` was matched by its name only"
+            + (f" (the binary was built from `{chosen.source_path}`)" if chosen.source_path else "")
+            + ": check that it is the file that was compiled.")
+    if src_path is None and foreign:
+        target["source_file"] = chosen.source_path
+        return target
     if src_path is None:
         target["notes"].append(
             "Source file not found locally (binary may be stripped or built elsewhere). "
@@ -1308,7 +1412,7 @@ def _extract_target_brief(
     lang = _source_lang(src_path)
     forbid_unsafe = False
     ws_kb: float | None = None
-    chunk_root = repo if (repo is not None and lang == "rust") else src_path
+    chunk_root = repo if (repo is not None and lang == "rust" and not outside_repo) else src_path
     if chunk is None:
         try:
             selector = f"{src_path}:{src_line}" if src_line else chunk_fn
@@ -1389,6 +1493,27 @@ def _extract_target_brief(
     return target
 
 
+def _fmt_pct(val: float | None) -> str:
+    return "n/a" if val is None else f"{val:.1f}%"
+
+
+def _compiled_function_lines(hotspots: list[dict[str, Any]]) -> list[str]:
+    """Totals for compiled functions whose time the table splits over several inlined rows."""
+    rows: dict[str, list[dict[str, Any]]] = {}
+    for h in hotspots:
+        if h.get("compiled_function") and h.get("compiled_function_pct") is not None:
+            rows.setdefault(h["compiled_function"], []).append(h)
+    split = sorted((item for item in rows.items() if len(item[1]) > 1),
+                   key=lambda item: -item[1][0]["compiled_function_pct"])[:3]
+    if not split:
+        return []
+    parts = [f"`{name}` {members[0]['compiled_function_pct']:.1f}% (ranks {', '.join(str(m['rank']) for m in members)})"
+             for name, members in split]
+    return ["- **Compiled together:** the rows above are source functions. Counting everything inlined into it, "
+            + "; ".join(parts) + " of all samples. Rows compiled into one function share its registers and loop, "
+            "so weigh them as one target."]
+
+
 def _fmt_factor(val: float | None, precision: int = 3) -> str:
     return "n/a" if val is None else f"{val:.{precision}f}x"
 
@@ -1408,9 +1533,10 @@ def _render_turn1_brief(session: dict[str, Any]) -> str:
         f"- **Repo:** `{session['repo'] or 'UNAVAILABLE (pass --repo)'}`",
         f"- **Build cmd ({session['build_cmd_source']}):** `{session['build_cmd'] or 'NONE (pass --build)'}`",
         f"- **Verify cmd:** `{session['verify_cmd'] or 'exact exit + stdout + output-file SHA-256 parity'}`",
-        f"- **Baseline metrics:** wall `{base['wall_ms']:.2f} ms`, cycles `{base['cycles']:,}`, "
-        f"instructions `{base['instructions']:,}`, IPC `{base['ipc']:.3f}`, "
-        f"P-core `{base['pcore_cycle_share']}`, quiet `{session['host_quiet_at_hunt']}`",
+        f"- **Baseline metrics:** wall `{base['wall_ms']:.2f} ms`, "
+        + (f"cycles `{base['cycles']:,}`, instructions `{base['instructions']:,}`, IPC `{base['ipc']:.3f}`, "
+           if base["cycles"] > 0 else "cycles `n/a` (no hardware counters), ")
+        + f"P-core `{base['pcore_cycle_share']}`, quiet `{session['host_quiet_at_hunt']}`",
         f"- **Estimated `iterate --rounds 6 --control` duration:** ~`{est_iter_s:.1f} s` (79 trials)",
     ]
     if session.get("stdin"):
@@ -1432,14 +1558,15 @@ def _render_turn1_brief(session: dict[str, Any]) -> str:
     lines.extend(["", "## Top Hotspots (Instruction Share; not time)" if by_instructions
                   else "## Top Hotspots (Amdahl Leverage)"])
     if session["hotspots"]:
-        lines.append("| Rank | Function | Binary | Exclusive % | 2x Speedup | Source | Top caller |")
-        lines.append("|---:|---|---|---:|---:|---|---|")
+        lines.append("| Rank | Function | Binary | Exclusive % | Inclusive % | 2x Speedup | Source | Top caller |")
+        lines.append("|---:|---|---|---:|---:|---:|---|---|")
         for idx, h in enumerate(session["hotspots"][:8], start=1):
             loc = h.get("source_location") or "?"
             lines.append(
                 f"| {idx} | `{h['function']}` | `{h.get('binary') or '?'}` | {h['exclusive_pct']:.1f}% | "
-                f"{_fmt_factor(h.get('amdahl_speedup_if_2_0x'))} | `{loc}` | `{h.get('top_caller') or '?'}` |"
+                f"{_fmt_pct(h.get('inclusive_pct'))} | {_fmt_factor(h.get('amdahl_speedup_if_2_0x'))} | `{loc}` | `{h.get('top_caller') or '?'}` |"
             )
+        lines.extend(_compiled_function_lines(session["hotspots"][:8]))
     else:
         lines.append("_No non-system hotspots sampled. Use a longer input or rebuild with `-O3 -g`._")
 
@@ -1476,7 +1603,8 @@ def _render_turn1_brief(session: dict[str, Any]) -> str:
         "",
         "## Next Step (Closed-Loop Iteration)",
         "1. State one falsifiable hypothesis based on the hotspot and forensics above.",
-        "2. Edit the target source file in the repo.",
+        ("2. Bring the target's source into the repo first (see the note above), or change how the repo calls it."
+         if target.get("outside_repo") else "2. Edit the target source file in the repo."),
         "3. Run:",
         "```bash",
         f"cpu-xray iterate {quoted_dir} --hypothesis '<your hypothesis>' --rounds "
@@ -1841,8 +1969,9 @@ def _render_turn2_brief(session: dict[str, Any], row: dict[str, Any], history: l
                              f"[{interval['lower']:.4f}, {interval['upper']:.4f}]x, required {bar:.4f}x "
                              f"(margin {interval['lower'] - bar:+.4f}x).")
         for phase, aa in zip(("before", "after"), a.get("controls", [])):
-            lines.append(f"- A/A {phase} ({aa['verdict']}) wall {aa['wall_speedup']:.4f}x, "
-                         f"cycles {aa['cycle_reduction_ratio']:.4f}x.")
+            cycles = f"{aa['cycle_reduction_ratio']:.4f}x" if aa["cycle_reduction_ratio"] else "n/a"
+            lines.append(f"- A/A {phase} ({aa['verdict']}, {aa['rounds']} rounds) wall {aa['wall_speedup']:.4f}x, "
+                         f"cycles {cycles}.")
         uncertainty = a.get("uncertainty") or {}
         intervals = []
         for metric in ("wall", "cycles"):
@@ -2635,6 +2764,9 @@ def hunt_command(
                 "amdahl_speedup_if_2_0x": h.amdahl_speedup_if_2_0x,
                 "amdahl_max_ceiling": h.amdahl_max_ceiling,
                 "source_location": loc,
+                "source_path": h.source_path,
+                "compiled_function": h.compiled_function,
+                "compiled_function_pct": h.compiled_function_pct,
             })
 
         session: dict[str, Any] = {
@@ -3589,6 +3721,7 @@ def _iterate_session_locked(
             timeout_s=timeout_seconds, clean_outputs=clean_outputs,
             baseline_label=compared_label, candidate_label=f"iter_{iter_num:04d}",
             stdin_path=stdin_path, batch=batch, max_rounds=max_rounds,
+            cpu_time_tier=evidence == "cpu-time" and not session.get("hunt_saw_pmu"),
             expected_stdout_sha256=(session["baseline"]["stdout_sha256"]
                                     if tol is None and not allow_different_output else None),
             expected_output_files=expected_iter_files,
@@ -3676,6 +3809,16 @@ def _kind_count(report: dict[str, Any], kind: str) -> str:
     return f"{passed}/{len(rows)}"
 
 
+def _primary_status(prim: dict[str, Any]) -> str:
+    """`passed` records the hardware gate only; name the tier that decided."""
+    if prim["passed"]:
+        return "passed"
+    # A CPU-time gate pass counts only when parity also passed.
+    if prim.get("parity_ok") and (prim.get("cpu_time_gate") or {}).get("passed"):
+        return "passed on CPU time"
+    return "failed"
+
+
 def _render_confirm_brief(report: dict[str, Any]) -> str:
     prim = report["primary"]
     verdict = report.get("verdict") or ("SHIP_READY" if report["ship_ready"] else "NEEDS_WORK")
@@ -3685,7 +3828,7 @@ def _render_confirm_brief(report: dict[str, Any]) -> str:
         f"- **Session:** `{report['session_dir']}`",
         f"- **Frozen baseline:** `{report['baseline_binary']}` (`{report['baseline_sha256'][:12]}`)",
         f"- **Candidate:** `{report['candidate_binary']}` (`{report['candidate_sha256'][:12]}`, source=`{report['candidate_source']}`)",
-        f"- **Verdict:** `{verdict}` (primary=`{prim['passed']}`, held-out=`{_kind_count(report, 'held_out')}`, "
+        f"- **Verdict:** `{verdict}` (primary=`{_primary_status(prim)}`, held-out=`{_kind_count(report, 'held_out')}`, "
         f"recorded cases=`{_kind_count(report, 'recorded')}`, tests=`{report['tests_passed']}/{len(report['tests'])}`)",
         "",
         "## 1. Fresh Cumulative Confirmation vs Frozen Baseline",
@@ -3732,6 +3875,7 @@ def _render_confirm_brief(report: dict[str, Any]) -> str:
         lines.append(
             f"- **Cycles:** `{a['cycle_reduction_ratio']:.4f}x` (95% CI {c_ci_s}), "
             f"ins `{a['instruction_ratio_cand_over_base']:.4f}x`, IPC `{a['baseline_ipc']:.3f} -> {a['candidate_ipc']:.3f}`"
+            if a["cycle_reduction_ratio"] else "- **Cycles:** n/a (no hardware counters)"
         )
         lines.append(
             f"- **Quality:** CV `{a['noise_cv_pct']:.2f}%`, P-core `{a['min_pcore_share']}`, verdict `{a['verdict']}`"
@@ -3755,7 +3899,7 @@ def _render_confirm_brief(report: dict[str, Any]) -> str:
         for idx, ho in enumerate(report["held_out"], start=1):
             w = f"{ho['wall_speedup']:.3f}x" if ho.get("wall_speedup") else "-"
             c = f"{ho['cycle_reduction_ratio']:.3f}x" if ho.get("cycle_reduction_ratio") else "-"
-            args_s = ho["args_str"].replace("|", "/")[:64]
+            args_s = shorten_middle(ho["args_str"].replace("|", "/"))
             kind = "recorded case" if ho.get("kind") == "recorded" else "held-out"
             lines.append(f"| {idx} | {kind} | `{args_s}` | {'PASS' if ho['parity_ok'] else 'FAIL'} | {w} | {c} | "
                          f"`{ho['verdict']}` |")
@@ -3786,7 +3930,7 @@ def _render_confirm_brief(report: dict[str, Any]) -> str:
         lines.append("| # | Command | Status | Time |")
         lines.append("|---:|---|---|---:|")
         for idx, tc in enumerate(report["tests"], start=1):
-            cmd_s = tc["command"].replace("|", "/")[:72]
+            cmd_s = shorten_middle(tc["command"].replace("|", "/"))
             st_s = "PASS" if tc["passed"] else f"FAIL (exit={tc['exit_code']})"
             lines.append(f"| {idx} | `{cmd_s}` | {st_s} | {tc['wall_ms']:.0f} ms |")
             if not tc["passed"] and tc.get("detail"):
@@ -4258,7 +4402,7 @@ def _confirm_session_locked(
                 control=control, wait_quiet_s=wait_quiet_seconds, pin_cpu=pin_cpu,
                 timeout_s=timeout_seconds, clean_outputs=clean_outputs,
                 baseline_label="baseline", candidate_label="candidate",
-                stdin_path=stdin_path, batch=batch,
+                stdin_path=stdin_path, batch=batch, cpu_time_tier=evidence == "cpu-time" and not hunt_saw_pmu,
                 expected_stdout_sha256=(session["baseline"]["stdout_sha256"]
                                         if tol is None and not allow_different_output else None),
                 expected_output_files=expected_prim_files,
@@ -4499,7 +4643,7 @@ def _confirm_session_locked(
                     control=control, wait_quiet_s=wait_quiet_seconds, pin_cpu=pin_cpu,
                     timeout_s=timeout_seconds, clean_outputs=ho_clean,
                     baseline_label=f"ho_{idx}_base", candidate_label=f"ho_{idx}_cand",
-                    stdin_path=stdin_path, batch=ho_batch,
+                    stdin_path=stdin_path, batch=ho_batch, cpu_time_tier=evidence == "cpu-time" and not hunt_saw_pmu,
                     expected_stdout_sha256=(ho_stdout_sha if tol is None and not allow_different_output
                                             else None),
                     expected_output_files=expected_ho_files,

@@ -36,7 +36,7 @@ Use this when the user names a command to speed up (`zstd -19 x.txt -o x.txt.zst
    cpu-xray iterate <session> --hypothesis "<one line>" --rounds 6 --revert-on-reject --promote
    ```
    It rebuilds, checks exit code, stdout and output-file parity before timing, runs A/A-controlled ABBA against the current incumbent, and writes `turn2_brief.md`. Exit 0 means accepted.
-   - **No hardware counters (most VMs):** add `--rounds 6 --evidence cpu-time` (optionally `--max-rounds 40`). Success is `ACCEPTED_CPU_TIME`, a weaker, separately named tier; say "accepted on CPU-time evidence" when you report it.
+   - **No hardware counters (most VMs):** add `--rounds 6 --evidence cpu-time` (optionally `--max-rounds 40`; on a noisy VM plain `--rounds 24` settles more real gains, and `confirm` takes only `--rounds`). Success is `ACCEPTED_CPU_TIME`, a weaker, separately named tier; say "accepted on CPU-time evidence" when you report it.
    - Output that legitimately changes needs a semantic `--verify` plus `--allow-different-output`; last-digit float drift needs `--tolerance`. Never waive parity without an oracle.
    - Without hardware counters, `turn2_brief.md` adds Cachegrind instruction/branch/cache deltas when one run takes ≤ 2 s (`--simulate always|never` overrides). Use them to explain a result, never as acceptance.
 4. **Stop** after 3–5 rejections with no new lever, or when the target is below ~10% of the profile. After a win, re-profile: the bottleneck may have moved.

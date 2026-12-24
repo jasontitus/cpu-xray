@@ -108,8 +108,8 @@ status. Items are ordered by priority.
   binary SHA-256, arguments, cwd, stdin hash, Valgrind version and options (only
   successful reports are cached); outputs are cleaned around each run and stdin is
   re-verified afterwards. The brief adds an "Instruction Counts" section.
-- **P1.6 Adaptive rounds.** `--max-rounds N` (>= `--rounds`) on `abba`,
-  `iterate`, `confirm`. After `--rounds` complete rounds, interim looks happen on
+- **P1.6 Adaptive rounds.** `--max-rounds N` (>= `--rounds`) on `abba` and
+  `iterate` (`confirm` takes `--rounds` only). After `--rounds` complete rounds, interim looks happen on
   a fixed schedule (each look roughly 1.5× the previous round count, capped at
   `N`). The planned number of looks `K` is known in advance, and each look uses
   a Bonferroni-corrected two-sided level `1 − 0.05/K`, so the chance that any
@@ -117,7 +117,14 @@ status. Items are ordered by priority.
   dependence between looks. Stopping is allowed when the corrected interval is
   decisive (`lower ≥ t`, `upper ≤ 1/t`, or inside `[1/t, t]`); the final 95%
   interval and gates are then computed as today. The primary metric is cycles
-  with a PMU, else task-clock. A/A controls run at `--rounds`.
+  with a PMU, else task-clock. The before control starts at `--rounds` and
+  grows to each look's round count before the comparison continues; the after
+  control runs at the final count. (It first stayed at `--rounds`, which fixed
+  the required gain at that small sample's uncertainty however long the
+  comparison ran.) Growth depends only on the comparison continuing, never on
+  what the control measured, so a control is not extended until it looks good.
+  The cost: "no gain" is only called below the lowest bar the run could still
+  reach, so a rejected idea on a noisy host uses up to about 3 × `N` rounds.
   *Risks:* optional stopping bias (bounded by the correction), bootstrap
   instability at small n (Student-t intervals replace the bootstrap for
   stopping decisions), runtime cap. *Done:* looks use even round counts; the
