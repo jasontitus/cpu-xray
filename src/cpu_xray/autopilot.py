@@ -2677,8 +2677,10 @@ def hunt_command(
                     profile_mode = inst_rep.mode
                     if use_instructions or not actionable_sample:
                         hotspots = list(inst_rep.hotspots)
-                else:
-                    (warnings if use_instructions else fallback_warnings).extend(inst_rep.warnings)
+                elif use_instructions:
+                    warnings.extend(inst_rep.warnings)
+                if not use_instructions:
+                    fallback_warnings = list(inst_rep.warnings)
             except Exception as exc:
                 (warnings if use_instructions else fallback_warnings).append(f"INSTRUCTIONS_UNAVAILABLE: {exc}")
 

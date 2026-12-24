@@ -450,6 +450,11 @@ class HuntWithoutHotspotsTests(unittest.TestCase):
         warnings = self.hunt({"return_value": failed})
         self.assertEqual([warnings.count(w) for w in failed.warnings], [1, 1])
         self.assertIn("INSTRUCTIONS_UNAVAILABLE: no recorder", self.hunt({"side_effect": OSError("no recorder")}))
+        # Only system code was sampled: nothing to work on either.
+        failed.hotspots = [replace(_hot(None), symbol="start", demangled="start", bare_name="start",
+                                   binary="/usr/lib/dyld")]
+        self.assertFalse(autopilot._is_actionable_hotspot(failed.hotspots[0]))
+        self.assertIn(failed.warnings[1], self.hunt({"return_value": failed}))
         # Hotspots from another tool make it unimportant.
         found = _hot("work.c:3")
         self.assertNotIn(failed.warnings[1], self.hunt({"return_value": failed}, [found]))
