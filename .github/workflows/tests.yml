@@ -10,23 +10,32 @@ permissions:
 
 jobs:
   unit:
-    runs-on: ubuntu-24.04
+    name: unit (${{ matrix.os }}, ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
     env:
-      # Shared runners expose EPYC SKUs outside the supported CPUID table.
-      CPU_XRAY_CPU_PROFILE: amd_zen4
+      # Shared runners expose EPYC and Neoverse SKUs outside the supported CPU tables. Macs are detected.
+      CPU_XRAY_CPU_PROFILE: ${{ matrix.cpu }}
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.9", "3.13"]
+        include:
+          - {os: ubuntu-24.04, python: "3.9", cpu: amd_zen4}
+          - {os: ubuntu-24.04, python: "3.13", cpu: amd_zen4}
+          - {os: ubuntu-24.04-arm, python: "3.13", cpu: neoverse_v2}
+          - {os: macos-15, python: "3.13", cpu: ""}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      - name: Install toolchain
+      - name: Install toolchain (Linux)
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y clang llvm valgrind
+      - name: Install toolchain (macOS)
+        if: runner.os == 'macOS'
+        run: brew install llvm
       - name: Doctor
         run: PYTHONPATH=src python -m cpu_xray.cli doctor
       - name: Unit and integration tests
