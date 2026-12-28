@@ -1,0 +1,17 @@
+idf_build_get_property(chip IDF_TARGET)
+set(sources "bench.c" "reference.c")
+if(chip STREQUAL "esp32s3")
+    list(APPEND sources "s8_s3.S")
+    set(extras esp_psram)
+endif()
+if(ESP_DSP_PATH)
+    set(modules "${ESP_DSP_PATH}/modules")
+    list(APPEND sources "${modules}/dotprod/fixed/dsps_dotprod_s16_ansi.c")
+endif()
+idf_component_register(SRCS ${sources} PRIV_REQUIRES xray_kernels esp_app_format esp_hw_support ${extras})
+if(ESP_DSP_PATH)
+    target_include_directories(${COMPONENT_LIB} PRIVATE "${modules}/dotprod/include"
+                                                    "${modules}/common/include")
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE XRAY_UPSTREAM_DSP=1
+        dsps_dotprod_s16_ansi=ref_s16)
+endif()

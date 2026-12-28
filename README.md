@@ -9,6 +9,7 @@ Inspired by [`metal-xray`](https://github.com/jasontitus/metal-xray), `cpu-xray`
 - **[Historical `lz4r` Telemetry Receipt](docs/receipts/lz4r_xray_live_receipt.json)** — Original hardware counters, memory-latency ladder, and static/MCA profiles. Field names and modeling conclusions reflect the capture version, not current output; the receipt is not rewritten after classifier changes.
 - **[Sealed Compilation Provenance & Call-Sequence Replay](docs/PROVENANCE_AND_SEQUENCE_REPLAY.md)** — `metal-xray` transfer map, contract, progress, and adversarial review disposition.
 - **[Case Studies](docs/case-studies/)** — Closed-loop campaigns with receipts: [upstream `asg017/sqlite-vec` PRs](docs/case-studies/sqlite-vec-upstream/README.md) (`2.29x`–`10.25x` on real `vec0` KNN, two release-blocking bugs caught in review), [SQLite embedding similarity](docs/case-studies/sqlite-embeddings/README.md) (`7.73x` cumulative), [`zstd` 1.6.0](docs/case-studies/zstd-1.6.0/), [`lz4`, `lz4r` and `zstd` on Tiger Lake](docs/case-studies/tiger-lake-codecs/README.md) (`1.08x`–`1.29x` cycles, with every rejected attempt), [SVT-AV2 / libavm GDF](docs/case-studies/svt-av2-gdf/README.md) (AV2 encode + playback, bit-exact `1.59x` GDF kernel, ~5–6% decode; Apple Silicon and Metal sizing), and [field trials](docs/case-studies/field-trials/).
+- **[ESP32 native kernel experiments](benchmarks/esp32/README.md)** — A standalone ESP-IDF project with a fused S3 PIE INT4 × INT8 dot product, a fixed-point DSP kernel, host differential tests, C3/S3 QEMU instruction traces and on-board ABBA measurements.
 
 ---
 
@@ -76,6 +77,20 @@ cpu-xray autotune benchmarks/robust/base.c --function sum_bytes --cpus local \
     --baseline-file benchmarks/robust/base.c --abi byte_reduce --robust \
     --response benchmarks/robust/variants.md
 ```
+
+For ESP32, the following commands work from a checkout with `PYTHONPATH=src`
+or from the installed CLI. The report reads existing evidence offline.
+The run command creates an editable IDF project if it is missing.
+
+```sh
+cpu-xray esp32 report benchmarks/esp32/results.json --max-dsp-bytes 150
+cpu-xray esp32 check xray-esp32 --sweep   # host Clang and sanitizers
+cpu-xray esp32 run xray-esp32 --sweep     # exported ESP-IDF + Espressif QEMU
+```
+
+[ESP32 measurements and setup](benchmarks/esp32/README.md) cover flash
+cost, paired cycle measurements on boards and a PSRAM comparison.
+Native CPU profiles and acceptance decisions are independent of QEMU.
 
 ## Architecture Overview
 

@@ -8,6 +8,18 @@ description: >-
   L1/L2 cache misses or branch mispredictions, or benchmark candidate CPU optimizations.
 ---
 
+## ESP32 project workflow
+
+For the packaged ESP32 kernel experiments, use `cpu-xray esp32 check lab --sweep`
+and then `cpu-xray esp32 run lab --sweep` in an exported ESP-IDF environment.
+Use `--esp-dsp PATH` for the upstream reference and `--psram` for the S3
+matrix test. The host triage and PMU workflow below applies to native host
+workloads. For firmware, check the ELF symbol and the measured call path,
+measure code size and guest instructions, and use
+`cpu-xray esp32 board lab/build/results.json board-uart.log` with a
+physical capture for cycles. Keep C5/C6 compile-only comparisons and emulator
+results separate from on-board performance evidence.
+
 ## Gate 0: Mandatory Pre-Optimization Triage (Never Waste Rounds on Ineffective Optimizations)
 
 Before writing or benchmarking ANY CPU/SIMD/cache/runtime optimization, enforce all 5 checks up front:

@@ -23,3 +23,4 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 cpu_xray = ["native/*.c", "native/*.h"]
+"cpu_xray.esp32" = ["firmware/CMakeLists.txt", "firmware/sdkconfig.*", "firmware/main/*", "firmware/components/xray_kernels/*"]

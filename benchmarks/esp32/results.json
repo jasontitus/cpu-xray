@@ -1,0 +1,377 @@
+{
+  "compile_only": [
+    {
+      "elf_sha256": "6e744b0d353e36607f448ba994990821106477a1c1917df895b74d8fdbe3ce32",
+      "libc_symbols": {
+        "memchr": {
+          "address": "0x4000052c",
+          "section": "SHN_ABS"
+        },
+        "memcpy": {
+          "address": "0x40805898",
+          "section": ".iram0.text"
+        },
+        "memset": {
+          "address": "0x400004b8",
+          "section": "SHN_ABS"
+        },
+        "strlen": {
+          "address": "0x400004d8",
+          "section": "SHN_ABS"
+        }
+      },
+      "matches_c3": {
+        "ref_q4": true,
+        "ref_s16": true,
+        "xray_dot_q4_s8": true,
+        "xray_dot_s16": true,
+        "xray_s16_u1": true,
+        "xray_s16_u2": true,
+        "xray_s16_u8": true
+      },
+      "target": "esp32c5"
+    },
+    {
+      "elf_sha256": "ea50417054c8c338fbf324ed7766543129c471a50616eef02104d548844a14db",
+      "libc_symbols": {
+        "memchr": {
+          "address": "0x4000051c",
+          "section": "SHN_ABS"
+        },
+        "memcpy": {
+          "address": "0x40804b36",
+          "section": ".iram0.text"
+        },
+        "memset": {
+          "address": "0x400004a8",
+          "section": "SHN_ABS"
+        },
+        "strlen": {
+          "address": "0x400004c8",
+          "section": "SHN_ABS"
+        }
+      },
+      "matches_c3": {
+        "ref_q4": true,
+        "ref_s16": true,
+        "xray_dot_q4_s8": true,
+        "xray_dot_s16": true,
+        "xray_s16_u1": true,
+        "xray_s16_u2": true,
+        "xray_s16_u8": true
+      },
+      "target": "esp32c6"
+    }
+  ],
+  "evidence": "emulated_guest_instructions",
+  "host": {
+    "edge_cases": [
+      "empty_0b",
+      "tiny_1b",
+      "subvec_15b",
+      "aligned_64b",
+      "odd_prime_79b",
+      "rle_overlap_257b",
+      "mixed_text_and_noise_521b"
+    ],
+    "seeded_inputs": [
+      "seeded_1",
+      "seeded_7",
+      "seeded_8",
+      "seeded_15",
+      "seeded_16",
+      "seeded_17",
+      "seeded_31",
+      "seeded_32",
+      "seeded_33",
+      "seeded_63",
+      "seeded_64",
+      "seeded_65",
+      "seeded_127",
+      "seeded_511",
+      "seeded_4097",
+      "seeded_4099",
+      "seeded_131071"
+    ]
+  },
+  "machines": [
+    {
+      "compiler": "riscv32-esp-elf-gcc (crosstool-NG esp-15.2.0_20251204) 15.2.0",
+      "elf_sha256": "85d02164041da902d8080c666bb5571e8dd5678b9d05b634e724defb29634484",
+      "esp_dsp_source_sha256": "0e04fae36b054ac9c42dcc0e3b6f63657df94e1bf05f606bc04979e2ca62982f",
+      "firmware_checks": 9898,
+      "firmware_sha256": "8419ce003925666a0a3927cbbb9965124a5f7d0f4d44422c7331713397d2358b",
+      "guest_instructions_by_length": {
+        "1024": {
+          "ref_q4": 7398,
+          "ref_s16": 12310,
+          "xray_dot_q4_s8": 6634,
+          "xray_dot_s16": 4882,
+          "xray_s16_u1": 7184,
+          "xray_s16_u2": 5650,
+          "xray_s16_u8": 4512
+        },
+        "256": {
+          "ref_q4": 1854,
+          "ref_s16": 3094,
+          "xray_dot_q4_s8": 1666,
+          "xray_dot_s16": 1234,
+          "xray_s16_u1": 1808,
+          "xray_s16_u2": 1426,
+          "xray_s16_u8": 1152
+        },
+        "32": {
+          "ref_q4": 237,
+          "ref_s16": 406,
+          "xray_dot_q4_s8": 217,
+          "xray_dot_s16": 170,
+          "xray_s16_u1": 240,
+          "xray_s16_u2": 194,
+          "xray_s16_u8": 172
+        }
+      },
+      "idf": "v6.0",
+      "libc_symbols": {
+        "memchr": {
+          "address": "0x400003c8",
+          "section": "SHN_ABS"
+        },
+        "memcpy": {
+          "address": "0x40383e78",
+          "section": ".iram0.text"
+        },
+        "memset": {
+          "address": "0x40000354",
+          "section": "SHN_ABS"
+        },
+        "strlen": {
+          "address": "0x40000374",
+          "section": "SHN_ABS"
+        }
+      },
+      "psram_rows_verified": 0,
+      "qemu": "QEMU emulator version 9.2.2 (esp_develop_9.2.2_20250817)",
+      "symbol_bytes": {
+        "ref_q4": 80,
+        "ref_s16": 134,
+        "xray_dot_q4_s8": 122,
+        "xray_dot_s16": 146,
+        "xray_s16_u1": 70,
+        "xray_s16_u2": 110,
+        "xray_s16_u8": 246
+      },
+      "symbol_sha256": {
+        "ref_q4": "d1d6fe8635dab5eb84caa9820bd8eb0464a91bf71f1483688d57813ae2b2e2ef",
+        "ref_s16": "77192546d9034dc95ec711988c8b262d9515b39e42a2f29ad863f1f6923b8e16",
+        "xray_dot_q4_s8": "8fa91cd3fa36486a13af40970f935d7412174cec77da5bb3d553c76e84cf9469",
+        "xray_dot_s16": "fec52a7d2dbc392add17bd166c885d3094bb007eb76d0751fc4c2d645f396ccd",
+        "xray_s16_u1": "e1cf7a008180e8ee39665ffddc7ca63d1135a1bd5e664527ca37928683b5f8f7",
+        "xray_s16_u2": "00f58539121c4d77037df5f8e8c253cf6ba050a99bf94910bb28b3b7547207d8",
+        "xray_s16_u8": "4a9082a724530d3bed96545582ad31f24ae1853a10230e29ac799c398d92ee07"
+      },
+      "target": "esp32c3",
+      "toolchain_flags": [
+        "-march=rv32imc_zicsr_zifencei",
+        "-mtune=esp-base",
+        "-specs=picolibc.specs"
+      ]
+    },
+    {
+      "compiler": "xtensa-esp-elf-gcc (crosstool-NG esp-15.2.0_20251204) 15.2.0",
+      "elf_sha256": "f6a4f3827182377a5237d77e43cbe72c197150f24a4718a8323300eca4a3a908",
+      "esp_dsp_source_sha256": "0e04fae36b054ac9c42dcc0e3b6f63657df94e1bf05f606bc04979e2ca62982f",
+      "firmware_checks": 9901,
+      "firmware_sha256": "1f7b3f7b043516403b6081b93a9595aa08d6753fb419743e025fe532c7bcdae0",
+      "guest_instructions_by_length": {
+        "1024": {
+          "ref_q4": 9001,
+          "ref_s16": 11295,
+          "ref_s8_pie": 165,
+          "xray_dot_q4_s8": 14,
+          "xray_dot_s16": 4121,
+          "xray_q4_aligned": 301,
+          "xray_s16_u1": 5145,
+          "xray_s16_u2": 5144,
+          "xray_s16_u8": 3609
+        },
+        "256": {
+          "ref_q4": 2257,
+          "ref_s16": 2847,
+          "ref_s8_pie": 45,
+          "xray_dot_q4_s8": 14,
+          "xray_dot_s16": 1049,
+          "xray_q4_aligned": 85,
+          "xray_s16_u1": 1305,
+          "xray_s16_u2": 1304,
+          "xray_s16_u8": 921
+        },
+        "32": {
+          "ref_q4": 290,
+          "ref_s16": 383,
+          "ref_s8_pie": 10,
+          "xray_dot_q4_s8": 14,
+          "xray_dot_s16": 153,
+          "xray_q4_aligned": 22,
+          "xray_s16_u1": 185,
+          "xray_s16_u2": 184,
+          "xray_s16_u8": 137
+        }
+      },
+      "idf": "v6.0",
+      "libc_symbols": {
+        "memchr": {
+          "address": "0x40001344",
+          "section": "SHN_ABS"
+        },
+        "memcpy": {
+          "address": "0x400011f4",
+          "section": "SHN_ABS"
+        },
+        "memmove": {
+          "address": "0x40001200",
+          "section": "SHN_ABS"
+        },
+        "memset": {
+          "address": "0x400011e8",
+          "section": "SHN_ABS"
+        },
+        "strlen": {
+          "address": "0x40001248",
+          "section": "SHN_ABS"
+        }
+      },
+      "psram_rows_verified": 0,
+      "qemu": "QEMU emulator version 9.2.2 (esp_develop_9.2.2_20250817)",
+      "symbol_bytes": {
+        "ref_q4": 94,
+        "ref_s16": 135,
+        "ref_s8_pie": 30,
+        "xray_dot_q4_s8": 166,
+        "xray_dot_s16": 145,
+        "xray_q4_aligned": 61,
+        "xray_s16_u1": 84,
+        "xray_s16_u2": 116,
+        "xray_s16_u8": 188
+      },
+      "symbol_sha256": {
+        "ref_q4": "8616f34b935bcb9d7953991140100e9f6bf806773e59fe2cd5d035544c1e7e44",
+        "ref_s16": "433ba8a8c5598f171e2ae64128f482af4e680d63b6df45a76c9302594d43706c",
+        "ref_s8_pie": "e7628d7221e8f7bd160848a3bf8a9e7ab01f6cad25d3e0e9ebfb0d6545d38e4a",
+        "xray_dot_q4_s8": "b303e3941c02279f79caf0983f5cc8de6670045b81646143a3cc23285914db83",
+        "xray_dot_s16": "83f6d7b024f1a56b71a314cec4bf784411205f49f59d1fa871067030361c3a8d",
+        "xray_q4_aligned": "87db0f17e8454c79a6b7d8ca832613a8bf923959c9a2a6d5e9075de166359fdc",
+        "xray_s16_u1": "6463b7f36af73837553d00ddfb3a0ecf36b1bb95821fa6678d88756c9890e7ad",
+        "xray_s16_u2": "18e0b798034f2e3443fcb29e33f901f27052cadcc00890bb82bb6d7ecb9020a6",
+        "xray_s16_u8": "35a1adc97293a60aca8987068f18415c5cd5a87fd58dda4d12a758de951511ec"
+      },
+      "target": "esp32s3",
+      "toolchain_flags": [
+        "-mlongcalls",
+        "-fno-builtin-memcpy",
+        "-fno-builtin-memset",
+        "-fno-builtin-bzero",
+        "-specs=picolibc.specs"
+      ]
+    },
+    {
+      "compiler": "xtensa-esp-elf-gcc (crosstool-NG esp-15.2.0_20251204) 15.2.0",
+      "elf_sha256": "06fce5379bf28b04bbd53cffe67089a4321499a558bab611de00e959224a75d7",
+      "esp_dsp_source_sha256": "0e04fae36b054ac9c42dcc0e3b6f63657df94e1bf05f606bc04979e2ca62982f",
+      "firmware_checks": 9901,
+      "firmware_sha256": "d5c4973c9fb8382869cdc4e5756aeb44094adb9db293d951c05fefdac7a9ff3f",
+      "guest_instructions_by_length": {
+        "1024": {
+          "ref_q4": 9001,
+          "ref_s16": 11295,
+          "ref_s8_pie": 165,
+          "xray_dot_q4_s8": 14,
+          "xray_dot_s16": 4121,
+          "xray_q4_aligned": 301,
+          "xray_s16_u1": 5145,
+          "xray_s16_u2": 5144,
+          "xray_s16_u8": 3609
+        },
+        "256": {
+          "ref_q4": 2257,
+          "ref_s16": 2847,
+          "ref_s8_pie": 45,
+          "xray_dot_q4_s8": 14,
+          "xray_dot_s16": 1049,
+          "xray_q4_aligned": 85,
+          "xray_s16_u1": 1305,
+          "xray_s16_u2": 1304,
+          "xray_s16_u8": 921
+        },
+        "32": {
+          "ref_q4": 290,
+          "ref_s16": 383,
+          "ref_s8_pie": 10,
+          "xray_dot_q4_s8": 14,
+          "xray_dot_s16": 153,
+          "xray_q4_aligned": 22,
+          "xray_s16_u1": 185,
+          "xray_s16_u2": 184,
+          "xray_s16_u8": 137
+        }
+      },
+      "idf": "v6.0",
+      "libc_symbols": {
+        "memchr": {
+          "address": "0x40001344",
+          "section": "SHN_ABS"
+        },
+        "memcpy": {
+          "address": "0x400011f4",
+          "section": "SHN_ABS"
+        },
+        "memmove": {
+          "address": "0x40001200",
+          "section": "SHN_ABS"
+        },
+        "memset": {
+          "address": "0x400011e8",
+          "section": "SHN_ABS"
+        },
+        "strlen": {
+          "address": "0x40001248",
+          "section": "SHN_ABS"
+        }
+      },
+      "psram_rows_verified": 128,
+      "qemu": "QEMU emulator version 9.2.2 (esp_develop_9.2.2_20250817)",
+      "symbol_bytes": {
+        "ref_q4": 94,
+        "ref_s16": 135,
+        "ref_s8_pie": 30,
+        "xray_dot_q4_s8": 166,
+        "xray_dot_s16": 145,
+        "xray_q4_aligned": 61,
+        "xray_s16_u1": 84,
+        "xray_s16_u2": 116,
+        "xray_s16_u8": 188
+      },
+      "symbol_sha256": {
+        "ref_q4": "8616f34b935bcb9d7953991140100e9f6bf806773e59fe2cd5d035544c1e7e44",
+        "ref_s16": "2d47dbaf9c95a2a74e359a2872253eef9a43bd13951418ee7e255b51efbfb523",
+        "ref_s8_pie": "e7628d7221e8f7bd160848a3bf8a9e7ab01f6cad25d3e0e9ebfb0d6545d38e4a",
+        "xray_dot_q4_s8": "690f7871ea0a99ef9aa60a7f13e54f02b38bbe95cfacadcba27af8c78feab379",
+        "xray_dot_s16": "c6d3c23176f2d0b61fb63dc3526aa1edc19109a17006f15cd383c66d414ebffe",
+        "xray_q4_aligned": "87db0f17e8454c79a6b7d8ca832613a8bf923959c9a2a6d5e9075de166359fdc",
+        "xray_s16_u1": "3ea6a7ef5e910c78f53e428e5afe9bbc2f555448d4aadbdb5b8ccc4e041c96ad",
+        "xray_s16_u2": "58e525e48aa40093190d84edf8e2b8a19b5bee5d8fbdc9a7b63ee1b3985705a6",
+        "xray_s16_u8": "e1a1ef29015008995840edbcfdb9cba8c2086a8af7e3710b620f86d15c7aac2d"
+      },
+      "target": "esp32s3",
+      "toolchain_flags": [
+        "-mlongcalls",
+        "-fno-builtin-memcpy",
+        "-fno-builtin-memset",
+        "-fno-builtin-bzero",
+        "-mdisable-hardware-atomics",
+        "-specs=picolibc.specs"
+      ]
+    }
+  ],
+  "schema": "cpu-xray.esp32.v1",
+  "sweep": true
+}
