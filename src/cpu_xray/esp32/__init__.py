@@ -30,11 +30,14 @@ def register(sub):
         else:
             p.add_argument("project", nargs="?", type=Path, default=Path("xray-esp32"))
         if name in ("check", "run"):
-            p.add_argument("--sweep", action="store_true", help="Also verify DSP unroll widths 1, 2 and 8")
+            p.add_argument("--sweep", action="store_true", help="Also verify DSP unroll widths 1, 2, 8 and 16")
+            p.add_argument("--dsp-width", type=int, choices=(1, 2, 4, 8, 16), default=4,
+                           help="Unroll width of the public DSP function outside sweeps")
         if name == "run":
             p.add_argument("--target", action="append", choices=(*MACHINES, "esp32c5", "esp32c6"),
                            help="Repeat for multiple builds. Defaults to C3 and S3. C5/C6 imply a C3 comparison.")
             p.add_argument("--esp-dsp", type=Path, help="Optional local esp-dsp checkout for the ANSI baseline")
+            p.add_argument("--iram", action="store_true", help="Place candidate code in internal instruction RAM")
             p.add_argument("--psram", action="store_true", help="Include an S3 quad PSRAM build")
             p.add_argument("--out-json", type=Path, help="Defaults to PROJECT/build/results.json")
         if name == "report":
@@ -46,10 +49,14 @@ def register(sub):
 
 def build_project(project, chip, psram, args):
     build = project / "build" / ("s3-psram" if psram else chip)
+    if args.iram:
+        build = build.with_name(build.name + "-iram")
     settings = {
         "IDF_TARGET": chip, "SDKCONFIG": str(build / "sdkconfig"),
         "SDKCONFIG_DEFAULTS": "sdkconfig.defaults" + (";sdkconfig.psram" if psram else ""),
         "ESP_DSP_PATH": str(args.esp_dsp.resolve()) if args.esp_dsp else "",
+        "XRAY_IRAM": "ON" if args.iram else "OFF",
+        "XRAY_DSP_WIDTH": str(args.dsp_width),
         "XRAY_SWEEP": "ON" if args.sweep else "OFF",
     }
     # IDF's -D path forces CMake reconfiguration. Reuse Ninja dependency
@@ -81,7 +88,7 @@ def shortlist(machine, budget):
     if budget <= 0:
         raise ValueError("The DSP code budget must be positive")
     sizes = machine["symbol_bytes"]
-    names = [n for n in ("xray_s16_u1", "xray_s16_u2", "xray_dot_s16", "xray_s16_u8")
+    names = [n for n in ("xray_s16_u1", "xray_s16_u2", "xray_dot_s16", "xray_s16_u8", "xray_s16_u16")
              if n in sizes and sizes[n] <= budget]
     return {length: min(names, key=lambda n: (counts[n], sizes[n]), default=None)
             for length, counts in machine["guest_instructions_by_length"].items()}
@@ -94,11 +101,13 @@ def render(receipt):
         sizes = m["symbol_bytes"]
         counts = m["guest_instructions_by_length"]
         chip = m["target"] + ("+RAM" if m["psram_rows_verified"] else "")
+        if m.get("kernel_placement") == "iram":
+            lines.append("  Candidate code in IRAM")
         rows = [("ref_q4", "ref_q4"), ("xray_dot_q4_s8", "ref_q4")]
         if "ref_s8_pie" in sizes:
             rows.append(("ref_s8_pie", None))
         rows += [(n, "ref_s16") for n in ("ref_s16", "xray_s16_u1", "xray_s16_u2",
-                                        "xray_dot_s16", "xray_s16_u8") if n in sizes]
+                                        "xray_dot_s16", "xray_s16_u8", "xray_s16_u16") if n in sizes]
         for name, ref in rows:
             symbols = [name]
             if name == "xray_dot_q4_s8" and "xray_q4_aligned" in sizes:
@@ -110,7 +119,9 @@ def render(receipt):
                          + f" {code:7}    {delta}")
         lines.append(f"  Firmware checks {m['firmware_checks']}, PSRAM rows {m['psram_rows_verified']}")
         if "dsp_shortlist" in m:
-            picks = ", ".join(f"{n}: {m['dsp_shortlist'][str(n)] or 'none fit'}" for n in SIZES)
+            widths = {"xray_dot_s16": m.get("dsp_width", 4), **{f"xray_s16_u{v}": v for v in (1,2,8,16)}}
+            picks = ", ".join(f"{n}: " + (f"-DXRAY_DSP_WIDTH={widths[w]}" if w else "none fit")
+                              for n in SIZES for w in [m["dsp_shortlist"][str(n)]])
             lines.append(f"  DSP shortlist under {receipt['max_dsp_bytes']} bytes (inclusive): {picks}")
     for m in receipt.get("compile_only", []):
         matched = all(m["matches_c3"].values())
@@ -152,7 +163,13 @@ def run(args, project, host):
         if t not in MACHINES:
             c3 = next(m for m in report["machines"] if m["target"] == "esp32c3")
             report["compile_only"].append(compare_code(build, c3["symbol_sha256"]))
-    path = args.out_json or project / "build/results.json"
+    for row in report["machines"] + report["compile_only"]:
+        sections = row["kernel_sections"]
+        if args.iram and not all(s.startswith(".iram") for s in sections.values()):
+            raise RuntimeError("Requested IRAM placement was not present in the linked ELF")
+        row["kernel_placement"] = "iram" if all(s.startswith(".iram") for s in sections.values()) else "flash"
+        row["dsp_width"] = args.dsp_width
+    path = args.out_json or project / ("build/iram-results.json" if args.iram else "build/results.json")
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
     print(f"Saved {path}", file=sys.stderr)
@@ -193,7 +210,12 @@ def _command(args):
             raise ValueError("Expected an ESP32 benchmark directory created by 'esp32 init'")
         if not shutil.which("clang"):
             raise ValueError("Install Clang with AddressSanitizer and UndefinedBehaviorSanitizer for host checks")
-        verdict = verify(project, args.sweep)
+        if args.sweep and args.dsp_width != 4:
+            raise ValueError("Use the default width for --sweep, then select --dsp-width in a separate run")
+        header = project / "components/xray_kernels/xray_kernels.h"
+        if (args.dsp_width != 4 or getattr(args, "iram", False)) and "XRAY_HAS_U16" not in header.read_text():
+            raise ValueError("This project predates placement and width settings. Initialize a new benchmark.")
+        verdict = verify(project, args.sweep, args.dsp_width)
         if not verdict.ok:
             raise RuntimeError(verdict.bug_category + " " + verdict.diagnostic_summary)
         print(verdict.diagnostic_summary, file=sys.stderr)

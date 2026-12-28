@@ -32,6 +32,8 @@ def summarize(log, receipt):
         expected.add("psram_s8/psram_q4")
     if receipt.get("sweep"):
         expected.update(("s16_c/u1", "s16_c/u2", "s16_c/u8"))
+        if "xray_s16_u16" in build.get("kernel_sections", {}):
+            expected.add("s16_c/u16")
     rounds = defaultdict(list)
     for line in body.splitlines():
         if "ABBA " not in line and "AAAA " not in line:

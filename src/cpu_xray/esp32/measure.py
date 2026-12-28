@@ -30,6 +30,7 @@ def symbols(elf, chip, sweep=False):
         names.update(("xray_q4_aligned", "ref_s8_pie"))
     found = {}
     libc = {}
+    sections = {}
     with elf.open("rb") as stream:
         binary = ELFFile(stream)
         for sym in binary.get_section_by_name(".symtab").iter_symbols():
@@ -37,9 +38,13 @@ def symbols(elf, chip, sweep=False):
                 index = sym["st_shndx"]
                 section = binary.get_section(index).name if isinstance(index, int) else index
                 libc[sym.name] = {"address": hex(sym["st_value"]), "section": section}
+            if sweep and sym.name == "xray_s16_u16":
+                names.add(sym.name)
             if sym.name not in names or sym["st_info"]["type"] != "STT_FUNC":
                 continue
             section = binary.get_section(sym["st_shndx"])
+            if sym.name.startswith("xray_") and sym.name != MARKER:
+                sections[sym.name] = section.name
             start = sym["st_value"]
             offset = start - section["sh_addr"]
             code = section.data()[offset:offset + sym["st_size"]]
@@ -48,7 +53,7 @@ def symbols(elf, chip, sweep=False):
             found[sym.name] = (start, code)
     if set(found) != names:
         raise ValueError(f"Missing benchmark symbols: {names - set(found)}")
-    return found, libc
+    return found, libc, sections
 
 
 def compare_code(build, hashes):
@@ -56,8 +61,8 @@ def compare_code(build, hashes):
     chip = desc["target"]
     if chip not in ("esp32c5", "esp32c6"):
         raise ValueError("Expected an ESP32-C5 or C6 build for comparison")
-    funcs, libc = symbols(build / desc["app_elf"], chip, "xray_s16_u1" in hashes)
-    return {"target": chip, "libc_symbols": libc,
+    funcs, libc, sections = symbols(build / desc["app_elf"], chip, "xray_s16_u1" in hashes)
+    return {"target": chip, "libc_symbols": libc, "kernel_sections": sections,
             "elf_sha256": hashlib.sha256((build / desc["app_elf"]).read_bytes()).hexdigest(),
             "matches_c3": {
         name: hashlib.sha256(funcs[name][1]).hexdigest() == digest
@@ -157,7 +162,7 @@ def measure(build, sweep=False):
     if chip not in MACHINES:
         raise ValueError("Only C3 and S3 have supported QEMU machines here")
     elf = build / desc["app_elf"]
-    funcs, libc = symbols(elf, chip, sweep)
+    funcs, libc, sections = symbols(elf, chip, sweep)
     digest = hashlib.sha256(elf.read_bytes()).hexdigest()
     ranges = {name: (addr, len(code)) for name, (addr, code) in funcs.items()}
     config = json.loads((build / "config/sdkconfig.json").read_text())
@@ -178,7 +183,7 @@ def measure(build, sweep=False):
             raise RuntimeError("QEMU instruction counts changed across runs")
     return {
         "target": chip, "idf": desc["git_revision"], "elf_sha256": digest,
-        "libc_symbols": libc,
+        "libc_symbols": libc, "kernel_sections": sections,
         "toolchain_flags": (build / "toolchain/cflags").read_text().splitlines(),
         "compiler": output(desc["c_compiler"], "--version").splitlines()[0],
         "qemu": output(MACHINES[chip], "--version").splitlines()[0],

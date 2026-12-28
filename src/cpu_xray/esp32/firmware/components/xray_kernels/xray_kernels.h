@@ -20,6 +20,8 @@ int xray_dot_s16(const int16_t *a, const int16_t *b, int16_t *out,
 #ifdef XRAY_SWEEP
 int xray_s16_u1(const int16_t *, const int16_t *, int16_t *, int, int8_t);
 int xray_s16_u2(const int16_t *, const int16_t *, int16_t *, int, int8_t);
+#define XRAY_HAS_U16 1
+int xray_s16_u16(const int16_t *, const int16_t *, int16_t *, int, int8_t);
 int xray_s16_u8(const int16_t *, const int16_t *, int16_t *, int, int8_t);
 #endif
 

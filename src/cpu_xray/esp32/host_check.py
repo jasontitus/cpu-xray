@@ -22,6 +22,10 @@ static size_t check(const uint8_t *p, size_t n, uint8_t *out)
         DOT16(a, b, &result, count, shift);
 #ifdef XRAY_SWEEP
         int16_t other;
+#ifdef XRAY_HAS_U16
+        if (xray_s16_u16(a,b,&other,count,shift) || other != result)
+            abort();
+#endif
         if (xray_s16_u1(a,b,&other,count,shift) || other != result ||
             xray_s16_u2(a,b,&other,count,shift) || other != result ||
             xray_s16_u8(a,b,&other,count,shift) || other != result)
@@ -48,7 +52,7 @@ static size_t check(const uint8_t *p, size_t n, uint8_t *out)
 """
 
 
-def verify(project=TEMPLATE, sweep=False):
+def verify(project=TEMPLATE, sweep=False, width=4):
     project = project.resolve()
     with tempfile.TemporaryDirectory() as directory:
         baseline = Path(directory) / "ref.c"
@@ -56,6 +60,7 @@ def verify(project=TEMPLATE, sweep=False):
         baseline.write_text(f'#include "{project}/main/reference.c"\n'
                             '#define REFERENCE 1\n#define DOT16 ref_s16\n' + DRIVER)
         define = "#define XRAY_SWEEP 1\n" if sweep else ""
+        define += f"#define XRAY_DSP_WIDTH {width}\n"
         candidate.write_text(define + f'#include "{project}/components/xray_kernels/kernels.c"\n'
                              '#define DOT16 xray_dot_s16\n' + DRIVER)
         return run_differential_micro_fuzz(

@@ -48,6 +48,23 @@ class BoardTests(unittest.TestCase):
         result = summarize(drift, self.receipt)["comparisons"]["q4_c/q4_opt"]
         self.assertEqual(result["status"], "unstable_control")
 
+    def test_sweep_requires_the_widths_in_the_linked_firmware(self):
+        self.receipt["sweep"] = True
+        def add_width(log, width):
+            rounds = (f"ABBA s16_c/u{width} n=1024 reps=16 100 50 50 100\n"
+                      f"AAAA s16_c/u{width} n=1024 reps=16 100 100 100 100\n") * 9
+            return log.replace("XRAY_DONE", rounds + "XRAY_DONE")
+
+        log = self.log
+        for width in (1, 2, 8):
+            log = add_width(log, width)
+        self.assertEqual(len(summarize(log, self.receipt)["comparisons"]), 5)
+        self.receipt["machines"][0]["kernel_sections"] = {"xray_s16_u16": ".iram0.text"}
+        with self.assertRaisesRegex(ValueError, "Missing or extra"):
+            summarize(log, self.receipt)
+        new = summarize(add_width(log, 16), self.receipt)["comparisons"]
+        self.assertEqual(new["s16_c/u16"]["status"], "fewer_cycles")
+
     def test_example_initialization_does_not_overwrite(self):
         with tempfile.TemporaryDirectory() as directory:
             dest = Path(directory) / "bench"
@@ -64,12 +81,13 @@ class ScreenTests(unittest.TestCase):
     def test_budget_and_workload_can_change_the_shortlist(self):
         from cpu_xray.esp32 import shortlist
         machine = {
-            "symbol_bytes": {"xray_dot_s16": 146, "xray_s16_u8": 246},
+            "symbol_bytes": {"xray_dot_s16": 146, "xray_s16_u8": 246, "xray_s16_u16": 386},
             "guest_instructions_by_length": {
-                "32": {"xray_dot_s16": 170, "xray_s16_u8": 172},
-                "1024": {"xray_dot_s16": 4882, "xray_s16_u8": 4512},
+                "32": {"xray_dot_s16": 170, "xray_s16_u8": 172, "xray_s16_u16": 176},
+                "1024": {"xray_dot_s16": 4882, "xray_s16_u8": 4512, "xray_s16_u16": 4330},
             },
         }
+        self.assertEqual(shortlist(machine, 386), {"32": "xray_dot_s16", "1024": "xray_s16_u16"})
         self.assertEqual(shortlist(machine, 246), {"32": "xray_dot_s16", "1024": "xray_s16_u8"})
         self.assertEqual(shortlist(machine, 146)["1024"], "xray_dot_s16")
         self.assertIsNone(shortlist(machine, 100)["32"])

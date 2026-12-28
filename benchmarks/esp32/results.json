@@ -1,7 +1,17 @@
 {
   "compile_only": [
     {
-      "elf_sha256": "6e744b0d353e36607f448ba994990821106477a1c1917df895b74d8fdbe3ce32",
+      "dsp_width": 4,
+      "elf_sha256": "412ced3b38f9710c90243c4692895b06b755a3aa539769c3ba43e593fd28646c",
+      "kernel_placement": "flash",
+      "kernel_sections": {
+        "xray_dot_q4_s8": ".flash.text",
+        "xray_dot_s16": ".flash.text",
+        "xray_s16_u1": ".flash.text",
+        "xray_s16_u16": ".flash.text",
+        "xray_s16_u2": ".flash.text",
+        "xray_s16_u8": ".flash.text"
+      },
       "libc_symbols": {
         "memchr": {
           "address": "0x4000052c",
@@ -26,13 +36,24 @@
         "xray_dot_q4_s8": true,
         "xray_dot_s16": true,
         "xray_s16_u1": true,
+        "xray_s16_u16": true,
         "xray_s16_u2": true,
         "xray_s16_u8": true
       },
       "target": "esp32c5"
     },
     {
-      "elf_sha256": "ea50417054c8c338fbf324ed7766543129c471a50616eef02104d548844a14db",
+      "dsp_width": 4,
+      "elf_sha256": "31ae967975cab24063202d139521c88f7dc7e58cb3a5eac6f91bd0832bd8c9d6",
+      "kernel_placement": "flash",
+      "kernel_sections": {
+        "xray_dot_q4_s8": ".flash.text",
+        "xray_dot_s16": ".flash.text",
+        "xray_s16_u1": ".flash.text",
+        "xray_s16_u16": ".flash.text",
+        "xray_s16_u2": ".flash.text",
+        "xray_s16_u8": ".flash.text"
+      },
       "libc_symbols": {
         "memchr": {
           "address": "0x4000051c",
@@ -57,6 +78,7 @@
         "xray_dot_q4_s8": true,
         "xray_dot_s16": true,
         "xray_s16_u1": true,
+        "xray_s16_u16": true,
         "xray_s16_u2": true,
         "xray_s16_u8": true
       },
@@ -97,10 +119,11 @@
   "machines": [
     {
       "compiler": "riscv32-esp-elf-gcc (crosstool-NG esp-15.2.0_20251204) 15.2.0",
-      "elf_sha256": "85d02164041da902d8080c666bb5571e8dd5678b9d05b634e724defb29634484",
+      "dsp_width": 4,
+      "elf_sha256": "bfaccab2b99fa46643125368b7cc5c00b3e3a1bd03288678bb7039a53ba0cb1c",
       "esp_dsp_source_sha256": "0e04fae36b054ac9c42dcc0e3b6f63657df94e1bf05f606bc04979e2ca62982f",
-      "firmware_checks": 9898,
-      "firmware_sha256": "8419ce003925666a0a3927cbbb9965124a5f7d0f4d44422c7331713397d2358b",
+      "firmware_checks": 12208,
+      "firmware_sha256": "a1c0c4cd5e6bef52c54d4db3ac075242d7fc161bc700b7fc9d50d04c09fde997",
       "guest_instructions_by_length": {
         "1024": {
           "ref_q4": 7398,
@@ -108,6 +131,7 @@
           "xray_dot_q4_s8": 6634,
           "xray_dot_s16": 4882,
           "xray_s16_u1": 7184,
+          "xray_s16_u16": 4330,
           "xray_s16_u2": 5650,
           "xray_s16_u8": 4512
         },
@@ -117,6 +141,7 @@
           "xray_dot_q4_s8": 1666,
           "xray_dot_s16": 1234,
           "xray_s16_u1": 1808,
+          "xray_s16_u16": 1114,
           "xray_s16_u2": 1426,
           "xray_s16_u8": 1152
         },
@@ -126,11 +151,21 @@
           "xray_dot_q4_s8": 217,
           "xray_dot_s16": 170,
           "xray_s16_u1": 240,
+          "xray_s16_u16": 176,
           "xray_s16_u2": 194,
           "xray_s16_u8": 172
         }
       },
       "idf": "v6.0",
+      "kernel_placement": "flash",
+      "kernel_sections": {
+        "xray_dot_q4_s8": ".flash.text",
+        "xray_dot_s16": ".flash.text",
+        "xray_s16_u1": ".flash.text",
+        "xray_s16_u16": ".flash.text",
+        "xray_s16_u2": ".flash.text",
+        "xray_s16_u8": ".flash.text"
+      },
       "libc_symbols": {
         "memchr": {
           "address": "0x400003c8",
@@ -157,6 +192,7 @@
         "xray_dot_q4_s8": 122,
         "xray_dot_s16": 146,
         "xray_s16_u1": 70,
+        "xray_s16_u16": 386,
         "xray_s16_u2": 110,
         "xray_s16_u8": 246
       },
@@ -166,6 +202,7 @@
         "xray_dot_q4_s8": "8fa91cd3fa36486a13af40970f935d7412174cec77da5bb3d553c76e84cf9469",
         "xray_dot_s16": "fec52a7d2dbc392add17bd166c885d3094bb007eb76d0751fc4c2d645f396ccd",
         "xray_s16_u1": "e1cf7a008180e8ee39665ffddc7ca63d1135a1bd5e664527ca37928683b5f8f7",
+        "xray_s16_u16": "22d5302b621234b6344249d8ef235ef589df307c0af3e2481f1914d826a42a13",
         "xray_s16_u2": "00f58539121c4d77037df5f8e8c253cf6ba050a99bf94910bb28b3b7547207d8",
         "xray_s16_u8": "4a9082a724530d3bed96545582ad31f24ae1853a10230e29ac799c398d92ee07"
       },
@@ -178,10 +215,11 @@
     },
     {
       "compiler": "xtensa-esp-elf-gcc (crosstool-NG esp-15.2.0_20251204) 15.2.0",
-      "elf_sha256": "f6a4f3827182377a5237d77e43cbe72c197150f24a4718a8323300eca4a3a908",
+      "dsp_width": 4,
+      "elf_sha256": "e9254fac8b6fa74a09738539475fdeb6ef6a74bbe19d95d8f31cb0e1734dfa85",
       "esp_dsp_source_sha256": "0e04fae36b054ac9c42dcc0e3b6f63657df94e1bf05f606bc04979e2ca62982f",
-      "firmware_checks": 9901,
-      "firmware_sha256": "1f7b3f7b043516403b6081b93a9595aa08d6753fb419743e025fe532c7bcdae0",
+      "firmware_checks": 12211,
+      "firmware_sha256": "fa081577175a3b746de783412ac389d557ace34437d651cbf5a4857be73ca59c",
       "guest_instructions_by_length": {
         "1024": {
           "ref_q4": 9001,
@@ -189,8 +227,9 @@
           "ref_s8_pie": 165,
           "xray_dot_q4_s8": 14,
           "xray_dot_s16": 4121,
-          "xray_q4_aligned": 301,
+          "xray_q4_aligned": 271,
           "xray_s16_u1": 5145,
+          "xray_s16_u16": 3353,
           "xray_s16_u2": 5144,
           "xray_s16_u8": 3609
         },
@@ -200,8 +239,9 @@
           "ref_s8_pie": 45,
           "xray_dot_q4_s8": 14,
           "xray_dot_s16": 1049,
-          "xray_q4_aligned": 85,
+          "xray_q4_aligned": 79,
           "xray_s16_u1": 1305,
+          "xray_s16_u16": 857,
           "xray_s16_u2": 1304,
           "xray_s16_u8": 921
         },
@@ -211,13 +251,24 @@
           "ref_s8_pie": 10,
           "xray_dot_q4_s8": 14,
           "xray_dot_s16": 153,
-          "xray_q4_aligned": 22,
+          "xray_q4_aligned": 23,
           "xray_s16_u1": 185,
+          "xray_s16_u16": 129,
           "xray_s16_u2": 184,
           "xray_s16_u8": 137
         }
       },
       "idf": "v6.0",
+      "kernel_placement": "flash",
+      "kernel_sections": {
+        "xray_dot_q4_s8": ".flash.text",
+        "xray_dot_s16": ".flash.text",
+        "xray_q4_aligned": ".flash.text",
+        "xray_s16_u1": ".flash.text",
+        "xray_s16_u16": ".flash.text",
+        "xray_s16_u2": ".flash.text",
+        "xray_s16_u8": ".flash.text"
+      },
       "libc_symbols": {
         "memchr": {
           "address": "0x40001344",
@@ -248,21 +299,23 @@
         "ref_s8_pie": 30,
         "xray_dot_q4_s8": 166,
         "xray_dot_s16": 145,
-        "xray_q4_aligned": 61,
+        "xray_q4_aligned": 89,
         "xray_s16_u1": 84,
+        "xray_s16_u16": 260,
         "xray_s16_u2": 116,
         "xray_s16_u8": 188
       },
       "symbol_sha256": {
         "ref_q4": "8616f34b935bcb9d7953991140100e9f6bf806773e59fe2cd5d035544c1e7e44",
-        "ref_s16": "433ba8a8c5598f171e2ae64128f482af4e680d63b6df45a76c9302594d43706c",
+        "ref_s16": "afcbe3351df2c8906a660e2bcc6d415ac26bb4433dfec78a0973c992d3230270",
         "ref_s8_pie": "e7628d7221e8f7bd160848a3bf8a9e7ab01f6cad25d3e0e9ebfb0d6545d38e4a",
-        "xray_dot_q4_s8": "b303e3941c02279f79caf0983f5cc8de6670045b81646143a3cc23285914db83",
-        "xray_dot_s16": "83f6d7b024f1a56b71a314cec4bf784411205f49f59d1fa871067030361c3a8d",
-        "xray_q4_aligned": "87db0f17e8454c79a6b7d8ca832613a8bf923959c9a2a6d5e9075de166359fdc",
-        "xray_s16_u1": "6463b7f36af73837553d00ddfb3a0ecf36b1bb95821fa6678d88756c9890e7ad",
-        "xray_s16_u2": "18e0b798034f2e3443fcb29e33f901f27052cadcc00890bb82bb6d7ecb9020a6",
-        "xray_s16_u8": "35a1adc97293a60aca8987068f18415c5cd5a87fd58dda4d12a758de951511ec"
+        "xray_dot_q4_s8": "f95b2226d0dfe30e4c6704f6b891922ca00fa14ada9316f8bdfe02c5094bc78c",
+        "xray_dot_s16": "40609024d3e1db65d13ce6048e08c54d053182276c1d2e6c7fe3a1469979eeb1",
+        "xray_q4_aligned": "89a283e96ec559c191e769170e83bc102723434ee2f875771a125c1104fc69e9",
+        "xray_s16_u1": "fc00e8d3b0dfcdb2bb696fdb5af620a0bcb2ec568ad201e77eb17eca74e9dfb5",
+        "xray_s16_u16": "a670d539e9da27df084ee56586b745ff160a9174a8a703061251878028a2189a",
+        "xray_s16_u2": "74ca8eca56ae39cfdfd3dcf28a570088247c0a520d805e6c62348084dbe38dae",
+        "xray_s16_u8": "fb2b53789a358f6d8cd3c7fb9067d9366fca1258d0c0b6e6960ba13aba62a31d"
       },
       "target": "esp32s3",
       "toolchain_flags": [
@@ -275,10 +328,11 @@
     },
     {
       "compiler": "xtensa-esp-elf-gcc (crosstool-NG esp-15.2.0_20251204) 15.2.0",
-      "elf_sha256": "06fce5379bf28b04bbd53cffe67089a4321499a558bab611de00e959224a75d7",
+      "dsp_width": 4,
+      "elf_sha256": "e6a5dfd2cb4b6a79806d723390bd6ad75ef9f5cf875ad90ece56e579fce35057",
       "esp_dsp_source_sha256": "0e04fae36b054ac9c42dcc0e3b6f63657df94e1bf05f606bc04979e2ca62982f",
-      "firmware_checks": 9901,
-      "firmware_sha256": "d5c4973c9fb8382869cdc4e5756aeb44094adb9db293d951c05fefdac7a9ff3f",
+      "firmware_checks": 12211,
+      "firmware_sha256": "8051d17847f62eec6e687045fe9081fdac6f3f086a2c85f5f0deaec968524eff",
       "guest_instructions_by_length": {
         "1024": {
           "ref_q4": 9001,
@@ -286,8 +340,9 @@
           "ref_s8_pie": 165,
           "xray_dot_q4_s8": 14,
           "xray_dot_s16": 4121,
-          "xray_q4_aligned": 301,
+          "xray_q4_aligned": 271,
           "xray_s16_u1": 5145,
+          "xray_s16_u16": 3353,
           "xray_s16_u2": 5144,
           "xray_s16_u8": 3609
         },
@@ -297,8 +352,9 @@
           "ref_s8_pie": 45,
           "xray_dot_q4_s8": 14,
           "xray_dot_s16": 1049,
-          "xray_q4_aligned": 85,
+          "xray_q4_aligned": 79,
           "xray_s16_u1": 1305,
+          "xray_s16_u16": 857,
           "xray_s16_u2": 1304,
           "xray_s16_u8": 921
         },
@@ -308,13 +364,24 @@
           "ref_s8_pie": 10,
           "xray_dot_q4_s8": 14,
           "xray_dot_s16": 153,
-          "xray_q4_aligned": 22,
+          "xray_q4_aligned": 23,
           "xray_s16_u1": 185,
+          "xray_s16_u16": 129,
           "xray_s16_u2": 184,
           "xray_s16_u8": 137
         }
       },
       "idf": "v6.0",
+      "kernel_placement": "flash",
+      "kernel_sections": {
+        "xray_dot_q4_s8": ".flash.text",
+        "xray_dot_s16": ".flash.text",
+        "xray_q4_aligned": ".flash.text",
+        "xray_s16_u1": ".flash.text",
+        "xray_s16_u16": ".flash.text",
+        "xray_s16_u2": ".flash.text",
+        "xray_s16_u8": ".flash.text"
+      },
       "libc_symbols": {
         "memchr": {
           "address": "0x40001344",
@@ -345,21 +412,23 @@
         "ref_s8_pie": 30,
         "xray_dot_q4_s8": 166,
         "xray_dot_s16": 145,
-        "xray_q4_aligned": 61,
+        "xray_q4_aligned": 89,
         "xray_s16_u1": 84,
+        "xray_s16_u16": 260,
         "xray_s16_u2": 116,
         "xray_s16_u8": 188
       },
       "symbol_sha256": {
         "ref_q4": "8616f34b935bcb9d7953991140100e9f6bf806773e59fe2cd5d035544c1e7e44",
-        "ref_s16": "2d47dbaf9c95a2a74e359a2872253eef9a43bd13951418ee7e255b51efbfb523",
+        "ref_s16": "506cd7160d8a607a12309487615726ae33a373641d908fdd158aa7789174c934",
         "ref_s8_pie": "e7628d7221e8f7bd160848a3bf8a9e7ab01f6cad25d3e0e9ebfb0d6545d38e4a",
-        "xray_dot_q4_s8": "690f7871ea0a99ef9aa60a7f13e54f02b38bbe95cfacadcba27af8c78feab379",
-        "xray_dot_s16": "c6d3c23176f2d0b61fb63dc3526aa1edc19109a17006f15cd383c66d414ebffe",
-        "xray_q4_aligned": "87db0f17e8454c79a6b7d8ca832613a8bf923959c9a2a6d5e9075de166359fdc",
-        "xray_s16_u1": "3ea6a7ef5e910c78f53e428e5afe9bbc2f555448d4aadbdb5b8ccc4e041c96ad",
-        "xray_s16_u2": "58e525e48aa40093190d84edf8e2b8a19b5bee5d8fbdc9a7b63ee1b3985705a6",
-        "xray_s16_u8": "e1a1ef29015008995840edbcfdb9cba8c2086a8af7e3710b620f86d15c7aac2d"
+        "xray_dot_q4_s8": "882d1daed15def8564226ccf8cfadcc1ccd98b1da7aa1055e9086b371b437dbf",
+        "xray_dot_s16": "5e42e39d1ccfd8c029b1566f1d1971099c5898688dd0e3d2d5463210a21456c7",
+        "xray_q4_aligned": "89a283e96ec559c191e769170e83bc102723434ee2f875771a125c1104fc69e9",
+        "xray_s16_u1": "b0101212a4018ccd3b028c6d882cb7ad0aa8c51528422367b915a63bd9b356bf",
+        "xray_s16_u16": "253d3dcf4a15a2610596dcf07c7aced595e220674ccfae1714dc00c7ed3d8752",
+        "xray_s16_u2": "d54064e3a7a7032cec4adfe8a054b4617c270f12de2bd97c717369ccf407eb82",
+        "xray_s16_u8": "11304f6a301b25de699a40d71b99783958d3339799de64626fb1ac600b2743b4"
       },
       "target": "esp32s3",
       "toolchain_flags": [

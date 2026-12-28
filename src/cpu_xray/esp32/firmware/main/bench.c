@@ -64,7 +64,7 @@ typedef int (*dot_fn)(const int16_t *, const int16_t *, int16_t *, int, int8_t);
 static const dot_fn candidates[] = {
     xray_dot_s16,
 #ifdef XRAY_SWEEP
-    xray_s16_u1, xray_s16_u2, xray_s16_u8,
+    xray_s16_u1, xray_s16_u2, xray_s16_u8, xray_s16_u16,
 #endif
 };
 #define COUNT(arr) (sizeof(arr) / sizeof((arr)[0]))
@@ -148,6 +148,7 @@ DSP_WRAPPER(dsp_opt, xray_dot_s16)
 DSP_WRAPPER(dsp1, xray_s16_u1)
 DSP_WRAPPER(dsp2, xray_s16_u2)
 DSP_WRAPPER(dsp8, xray_s16_u8)
+DSP_WRAPPER(dsp16, xray_s16_u16)
 #endif
 
 typedef int32_t (*kernel)(void);
@@ -248,6 +249,7 @@ void app_main(void)
     report("s16_c/u1", dsp_c, dsp1, REPS);
     report("s16_c/u2", dsp_c, dsp2, REPS);
     report("s16_c/u8", dsp_c, dsp8, REPS);
+    report("s16_c/u16", dsp_c, dsp16, REPS);
 #endif
 #if CONFIG_IDF_TARGET_ESP32S3
     report("s8_pie/q4_opt", s8_pie, q4_opt, REPS);

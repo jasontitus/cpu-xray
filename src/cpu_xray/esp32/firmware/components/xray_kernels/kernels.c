@@ -1,5 +1,19 @@
 #include "xray_kernels.h"
 
+#ifdef XRAY_IRAM
+#include "esp_attr.h"
+#define XRAY_CODE IRAM_ATTR
+#else
+#define XRAY_CODE
+#endif
+
+#ifndef XRAY_DSP_WIDTH
+#define XRAY_DSP_WIDTH 4
+#endif
+#if XRAY_DSP_WIDTH != 1 && XRAY_DSP_WIDTH != 2 && XRAY_DSP_WIDTH != 4 && XRAY_DSP_WIDTH != 8 && XRAY_DSP_WIDTH != 16
+#error "Unsupported XRAY_DSP_WIDTH"
+#endif
+
 #ifdef XRAY_S3_PIE
 extern int32_t xray_q4_aligned(const uint8_t *, const int8_t *, unsigned);
 #endif
@@ -9,7 +23,7 @@ static inline int32_t dot_pair(int pair, const int8_t *x)
     return ((pair & 15) - 8) * x[0] + ((pair >> 4) - 8) * x[16];
 }
 
-int32_t xray_dot_q4_s8(const uint8_t *w, const int8_t *x, unsigned blocks)
+int32_t XRAY_CODE xray_dot_q4_s8(const uint8_t *w, const int8_t *x, unsigned blocks)
 {
 #ifdef XRAY_S3_PIE
     if (blocks && (((uintptr_t)w | (uintptr_t)x) & 15u) == 0)
@@ -44,7 +58,7 @@ int dot_s16(const int16_t *a, const int16_t *b, int16_t *out,
     }
     for (; len; len -= width, a += width, b += width) {
 #if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC unroll 8
+#pragma GCC unroll 16
 #endif
         for (int i = 0; i < width; ++i)
             sum += (uint32_t)((int32_t)a[i] * b[i]);
@@ -54,12 +68,13 @@ int dot_s16(const int16_t *a, const int16_t *b, int16_t *out,
 }
 
 #define DEFINE_S16(name, width) \
-    int name(const int16_t *a, const int16_t *b, int16_t *out, int len, int8_t shift) \
+    int XRAY_CODE name(const int16_t *a, const int16_t *b, int16_t *out, int len, int8_t shift) \
     { return dot_s16(a, b, out, len, shift, width); }
 
-DEFINE_S16(xray_dot_s16, 4)
+DEFINE_S16(xray_dot_s16, XRAY_DSP_WIDTH)
 #ifdef XRAY_SWEEP
 DEFINE_S16(xray_s16_u1, 1)
 DEFINE_S16(xray_s16_u2, 2)
 DEFINE_S16(xray_s16_u8, 8)
+DEFINE_S16(xray_s16_u16, 16)
 #endif

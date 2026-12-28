@@ -9,24 +9,32 @@ requires an explicit call from the application or library.
 
 | 1,024 elements, internal buffers | Reference guest instructions | Candidate guest instructions | Reduction |
 |---|---:|---:|---:|
-| ESP32-S3 packed INT4 × INT8, scalar C vs PIE | 9,001 | 315 | 96.5% |
+| ESP32-S3 packed INT4 × INT8, scalar C vs PIE | 9,001 | 285 | 96.8% |
 | ESP32-C3 signed 16-bit dot product, esp-dsp ANSI vs C | 12,310 | 4,882 | 60.3% |
 | ESP32-C3 packed INT4 × INT8, scalar C vs unrolled C | 7,398 | 6,634 | 10.3% |
 
 These are **QEMU instruction counts**. The data do not establish board cycles,
 PSRAM bandwidth or application speedups. [results.json](results.json) includes
 32, 256 and 1,024 elements, firmware checks and symbol sizes. The S3 packed
-count includes 14 instructions in the alignment dispatcher and 301 in the
+count includes 14 instructions in the alignment dispatcher and 271 in the
 assembly routine. On the C3, the smaller two-pair loop uses 122 bytes of code.
 A four-way GCC unroll experiment took 6,480 instructions but occupied 392 bytes.
 
 **Loop width depends on both workload and flash budget.** The sweep builds
-four DSP variants together. On C3, the eight-wide variant uses 4,512 guest
+five DSP variants together. On C3, the eight-wide variant uses 4,512 guest
 instructions for 1,024 elements, down 63.3% from the ANSI path. It costs
 246 bytes of code. The four-wide default costs 146 bytes and uses 170
 instructions for short, 32-element inputs, compared to 172 for eight-wide.
 The two-wide variant takes 110 bytes and uses 5,650 instructions at length
-1,024. The symbol sizes exclude alignment, literal pools and caller code.
+1,024. The 16-wide variant reduces the 1,024-element count to 4,330
+(64.8% below ANSI) for 386 bytes of code. At 32 elements it takes 176 instructions.
+The symbol sizes exclude alignment, literal pools and caller code.
+
+The S3 implementation loads the next weight block while accumulating
+the current one. Its final iteration omits the load. Relative to the previous
+loop, the 1,024-element count fell from 315 to 285 and code grew from
+227 to 255 bytes including dispatch. At 32 elements the count rose from
+36 to 37.
 
 **The important INT4 comparison is against INT8 PIE.** Our aligned S3 INT8
 reference needs only 165 guest instructions for the same 1,024 products once
@@ -103,7 +111,19 @@ results. Recheck the chosen loop on hardware before deploying it.
 
 The default output is `xray-esp32/build/results.json`. Use `--out-json`
 to keep separate runs. Omitting `--esp-dsp` uses the self-contained
-64-bit reference. Omitting `--sweep` builds just the four-wide DSP variant.
+64-bit reference. Omitting `--sweep` builds only the public DSP variant,
+which defaults to four-wide. To test a selected width and placement, run
+
+```sh
+python3 -m cpu_xray esp32 run xray-esp32 --iram --dsp-width 16 --esp-dsp "$DSP"
+```
+
+This saves [the IRAM receipt](iram-results.json) in `build/iram-results.json` and verifies the candidate symbols
+landed in the linked IRAM sections. `--psram` changes the matrix data placement
+independently. For the standalone component, use IDF CMake options
+`-DXRAY_DSP_WIDTH=16` and `-DXRAY_IRAM=ON`. Check RAM use in the link map.
+Relocation alone provides no interrupt-safety guarantee. Use physical boards
+to compare cycles with flash-resident code.
 For a minimal app project without checks on the host, use
 `python3 -m cpu_xray esp32 init my-bench` and the usual IDF tools.
 The project can be built without network access once toolchains are installed.
@@ -128,7 +148,7 @@ The project can be built without network access once toolchains are installed.
    The full sweep ran with Espressif QEMU builds
    `esp_develop_9.2.2_20250817` and `esp_develop_9.2.2_20260417`.
    The kernel hashes, checks and instruction counts agreed on both builds.
-4. The C5 and C6 builds are compile-only. All seven compared kernel bodies in the sweep
+4. The C5 and C6 builds are compile-only. All eight compared kernel bodies in the sweep
    matched the C3 byte for byte. This does not imply identical clock rates,
    cache behavior or instruction timing.
 
