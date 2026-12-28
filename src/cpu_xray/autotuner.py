@@ -29,7 +29,7 @@ import re
 import shlex
 import subprocess
 import tempfile
-from typing import Any
+from typing import Any, Callable
 
 from .cost_model import (
     CPUCostEstimate,
@@ -37,7 +37,7 @@ from .cost_model import (
     render_synthesis_dossier,
     render_turn1_guardrails,
 )
-from .cpu_profiles import resolve_cpu_profile
+from .cpu_profiles import detect_local_cpu_id, resolve_cpu_profile
 from .c_context import CPreprocessingError
 from .diff_tester import DiffTestVerdict, run_differential_micro_fuzz
 from .hotspot import ExtractedChunk, extract_optimization_chunk
@@ -352,9 +352,13 @@ class AutotuneSweepReport:
     rust_cfg_dispatch_snippet: str = ""
     application_snapshot: dict[str, str] = field(default_factory=dict)
     compilation_provenance: dict[str, Any] | None = None
+    screen: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        out = asdict(self)
+        if not self.screen:
+            out.pop("screen")
+        return out
 
 
 def _rank_key_for_cost(est: CPUCostEstimate) -> tuple[float, int, int]:
@@ -380,6 +384,69 @@ def _render_rust_cfg_dispatch(best_by_cpu: dict[str, VariantEvaluation]) -> str:
     return "\n".join(lines)
 
 
+def conservative_score(result: ABBAResult) -> float:
+    """Rank already accepted candidates by the weaker paired lower bound.
+
+    This is a selection heuristic, not simultaneous coverage across the sweep.
+    """
+    bounds = []
+    for metric in ("cycles", "wall"):
+        interval = result.hardware_gate.get(metric)
+        if not isinstance(interval, dict):
+            return 0.0
+        values = [interval.get(key) for key in ("lower", "ratio", "upper")]
+        if not all(type(v) in (float, int) and math.isfinite(v) for v in values):
+            return 0.0
+        lower, ratio, upper = values
+        if not 1.0 < lower <= ratio <= upper:
+            return 0.0
+        bounds.append(lower)
+    return min(bounds)
+
+
+def measurement_cpu_id() -> str:
+    """Static target order and profile overrides don't identify the benchmark host."""
+    try:
+        return detect_local_cpu_id()
+    except ValueError:
+        return "unknown"
+
+
+def confirm_autotune_winner(
+    screen: AutotuneSweepReport,
+    evaluate: Callable[..., AutotuneSweepReport],
+    evaluation: dict[str, Any],
+    language: str = "",
+) -> tuple[AutotuneSweepReport | None, dict[str, Any] | None]:
+    """Rebuild one selected specialization with no tuning block or new search."""
+    if not (screen.ok and screen.winning_code
+            and accepts_autotune_winner(screen.abba_result, parity_passed=screen.parity_passed)
+            and conservative_score(screen.abba_result) > 1):
+        return None, None
+    verify_source_snapshot(screen.application_snapshot)
+    selected = screen.winning_code
+    fresh = evaluate(f"```{language}\n{selected}```", **evaluation)
+    verify_source_snapshot(screen.application_snapshot)
+    same_inputs = (fresh.application_snapshot == screen.application_snapshot
+                   and fresh.compilation_provenance == screen.compilation_provenance)
+    passed = bool(fresh.ok and fresh.winning_code == selected and same_inputs
+                  and accepts_autotune_winner(fresh.abba_result, parity_passed=fresh.parity_passed)
+                  and conservative_score(fresh.abba_result) > 1)
+    details = {
+        "passed": passed,
+        "selected_label": screen.winning_label,
+        "selected_sha256": hashlib.sha256(selected.encode()).hexdigest(),
+        "screen_cycle_speedup_x": screen.abba_result.cycle_reduction_ratio,
+        "screen_min_paired_lower_bound": conservative_score(screen.abba_result),
+        "same_code": fresh.winning_code == selected,
+        "same_inputs": same_inputs,
+        "parity_passed": fresh.parity_passed,
+        "verdict": fresh.abba_result.verdict if fresh.abba_result else None,
+        "hardware_gate": fresh.abba_result.hardware_gate if fresh.abba_result else None,
+    }
+    return (fresh if passed else None), details
+
+
 def evaluate_and_sweep_llm_response(
     raw_llm_response: str,
     *,
@@ -402,6 +469,7 @@ def evaluate_and_sweep_llm_response(
     expected_source: tuple[Path, bytes] | None = None,
     provenance: str | Path | None = None,
     check_unaligned: bool = True,
+    conservative: bool = False,
 ) -> AutotuneSweepReport:
     """Rank candidates, verify them in disposable copies, and emit accepted code only."""
     cpus = target_cpus or ["local"]
@@ -708,7 +776,25 @@ def evaluate_and_sweep_llm_response(
             verify_compilation(provenance)
     accepted = [ev for ev in ordered
                 if accepts_autotune_winner(measurements.get(ev.label), parity_passed=ev.parity_passed is True)]
-    winner = max(accepted, key=lambda ev: measurements[ev.label].cycle_reduction_ratio) if accepted else None
+    screen = {}
+    if conservative:
+        scores = {ev.label: conservative_score(measurements[ev.label]) for ev in accepted}
+        accepted = [ev for ev in accepted if scores[ev.label] > 1]
+        winner = max(accepted, key=lambda ev: scores[ev.label], default=None)
+        # A failed control can block timing even after all outputs matched.
+        # Keep the two diagnostics separate without relaxing acceptance.
+        for ev in evals:
+            diff = diffs.get(ev.label)
+            timing = measurements.get(ev.label)
+            screen[ev.label] = {
+                "compiled": ev.compiled,
+                "output_parity": diff.parity_passed if diff else None,
+                "verdict": timing.verdict if timing else None,
+                "min_paired_lower_bound": scores.get(ev.label) or None,
+                "warnings": timing.warnings if timing else [],
+            }
+    else:
+        winner = max(accepted, key=lambda ev: measurements[ev.label].cycle_reduction_ratio, default=None)
     # Diagnostics are explicitly separate from an accepted winner.
     diagnostic = winner or next((ev for ev in ordered if ev.label in diffs), None)
     if diagnostic is None:
@@ -738,5 +824,5 @@ def evaluate_and_sweep_llm_response(
         abba_result=best_abba, diff_verdict=best_diff, variants=evals, turn2_prompt="\n".join(lines),
         rust_cfg_dispatch_snippet=_render_rust_cfg_dispatch(best_eval_by_cpu) if lang == "rust" else "",
         application_snapshot=application_snapshot,
-        compilation_provenance=compilation_info,
+        compilation_provenance=compilation_info, screen=screen,
     )

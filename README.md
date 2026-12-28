@@ -41,6 +41,42 @@ curl -fsSL https://raw.githubusercontent.com/jasontitus/cpu-xray/main/install.sh
 
 ---
 
+## Choosing and confirming optimizations
+
+For native Rust/C/C++ on x86-64 and Arm, add `--robust` to an existing
+`cpu-xray optimize` or `cpu-xray autotune` invocation when a false positive
+would be costly. Use `autotune` with hand-written or saved variants offline.
+The default keeps its cycle-ratio ranking. Both modes require the existing
+parity and hardware gates. Robust mode ranks passing specializations and
+rollouts by the smaller of the paired cycle and wall-time lower bounds.
+In `lazy-pass` it still stops at the first qualifying rollout.
+
+The selected code is rebuilt and retested once, without another model call.
+The fresh run must pass against the same tracked inputs and return exactly
+the selected code before `--apply-winner` or `--emit-xray-trace` can act.
+The `confirmation` object records the screen score, code digest and fresh
+hardware gate. The reported speedup comes from the repeat. A failed repeat
+leaves no winner. This reduces selection bias on the supplied workload.
+Use held-out workloads and the real release build to check generalization.
+The robust `screen` table reports each variant's output parity separately
+from timing warnings and the score used to rank it. For `autotune --robust`,
+exit status 2 means no confirmed winner. A passing output check by itself
+is insufficient. The training trace identifies the measurement host when
+recognized. `--cpus` controls static analysis. It cannot measure remote CPUs.
+On Linux hosts without usable hardware counters, the separate
+`hunt` / `iterate --evidence cpu-time` workflow remains available.
+
+For example, [this C sweep](benchmarks/robust/variants.md) compares two
+unroll widths for a byte reduction using the same baseline. Run it on a quiet
+host with PMU access and a recognized local CPU.
+
+```sh
+cpu-xray doctor
+cpu-xray autotune benchmarks/robust/base.c --function sum_bytes --cpus local \
+    --baseline-file benchmarks/robust/base.c --abi byte_reduce --robust \
+    --response benchmarks/robust/variants.md
+```
+
 ## Architecture Overview
 
 Unlike GPU kernels (which are already isolated `kernel void` shaders with explicit `(grid, threads)` launch tuples), CPU hot paths live inside multi-thousand-line crates with thin-LTO inlining (`lto = "thin"`), generic monomorphization (`decode_core<const ...>`), stateful tables (`HcTables`), and crate-wide invariants (`#![forbid(unsafe_code)]`, MSRV).

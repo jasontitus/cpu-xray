@@ -556,10 +556,12 @@ def _matching_symbols(
     candidates: list[str],
     target_fn: str,
     file_stem_hint: str = "",
+    *,
+    demangled: dict[str, str] | None = None,
 ) -> list[str]:
     if not candidates:
         return []
-    dem_map = demangle_symbols(candidates)
+    dem_map = demangle_symbols(candidates) if demangled is None else demangled
     exact = [raw for raw in candidates if raw == target_fn or raw == f"_{target_fn}" or dem_map.get(raw) == target_fn]
     if exact:
         return exact
@@ -977,6 +979,11 @@ def _high_mask_alignment(mask_val: int, bitwidth: int = 64) -> int:
     if inv_u >= 7 and (align_k & inv_u) == 0 and (mask_u | inv_u) == ((1 << bitwidth) - 1):
         return align_k
     return 0
+
+
+# The same quoted label can occur in a definition, branch and phi predecessor.
+_IR_LABEL = r'("(?:[^"\\]|\\.)*"|[A-Za-z0-9_$.]+)'
+_IR_TARGET = re.compile(r'label\s+%' + _IR_LABEL)
 
 
 def _analyze_ir_alignment_and_nan_forensics(
@@ -1556,7 +1563,6 @@ def _analyze_ir_alignment_and_nan_forensics(
     # 3. Compute CFG-dominator-verified `(ptr & mask) == 0` alignment guards per basic block and CFG edge
     block_guarded: dict[str, dict[str, int]] = {b: {} for b in blocks}
     edge_guarded: dict[tuple[str, str], dict[str, int]] = {}
-    target_lbl_re = re.compile(r'label\s+%("(?:[^"\\]|\\.)*"|[A-Za-z0-9_$.]+)')
     for b_br in blocks:
         insns_br = block_insns[b_br]
         if not insns_br:
@@ -1565,7 +1571,7 @@ def _analyze_ir_alignment_and_nan_forensics(
         cond_m = re.match(r'^br\s+i1\s+(%(?:"[^"]+"|[A-Za-z0-9_$.]+)),', term)
         if not cond_m:
             continue
-        lbls = target_lbl_re.findall(term)
+        lbls = _IR_TARGET.findall(term)
         cond_r = cond_m.group(1)
         if len(lbls) != 2 or lbls[0] == lbls[1]:
             continue
@@ -1705,8 +1711,7 @@ def _ir_cfg(body_lines: list[str]):
     blocks.append(cur_bb)
     block_insns[cur_bb] = []
 
-    label_re = re.compile(r'^("(?:[^"\\]|\\.)*"|[A-Za-z0-9_$.]+):\s*(?:;.*)?$')
-    target_lbl_re = re.compile(r'label\s+%("(?:[^"\\]|\\.)*"|[A-Za-z0-9_$.]+)')
+    label_re = re.compile(r'^' + _IR_LABEL + r':\s*(?:;.*)?$')
 
     for raw in body_lines:
         s = raw.strip()
@@ -1740,7 +1745,7 @@ def _ir_cfg(body_lines: list[str]):
             if re.match(r"(?:%[^ ]+\s*=\s*)?(?:br|switch|indirectbr|invoke|callbr|catchswitch|catchret|cleanupret)\b", ins)
         ), None)
         if term_start is not None:
-            succs[b] = list(dict.fromkeys(target_lbl_re.findall(" ".join(insns[term_start:]))))
+            succs[b] = list(dict.fromkeys(_IR_TARGET.findall(" ".join(insns[term_start:]))))
 
     return blocks, block_insns, succs, panic_blocks
 
@@ -1792,7 +1797,7 @@ _LOAD = re.compile(rf"load (?:atomic )?(?:volatile )?{_IR_TYPE}, ptr {_VALUE}")
 _GATHER = re.compile(rf"(?:tail )?call (?:\w+ )*<\d+ x (\w+)> @llvm\.masked\.gather[\w.]*\({_PTR_TYPE}(?: align \d+)? {_VALUE}")
 _CALL = re.compile(r"(?:%\S+ = )?(?:(?:tail|musttail|notail) )?(?:call|invoke) (?!.*@llvm\.(?:prefetch|assume)\b)")
 _POINTER_ARGUMENT = re.compile(r"[(,] ?ptr (?:[^,()]|\([^()]*\))*?(%[\w.$]+)")
-_INCOMING = re.compile(rf"\[ {_VALUE}, %([\w.$]+) \]")
+_INCOMING = re.compile(rf"\[ {_VALUE}, %{_IR_LABEL} \]")
 
 
 def _type_bytes(text: str) -> int:
@@ -2040,7 +2045,7 @@ def _load_patterns(block_insns, loops, header_phis) -> dict[str, Any]:
 
     def leaves_when_equal(comparison: str, rhs: str, header: str) -> bool:
         for line in block_insns[home[comparison]]:
-            branch = re.match(r"br i1 (%[\w.$]+), label %([\w.$]+), label %([\w.$]+)", line)
+            branch = re.match(rf"br i1 (%[\w.$]+), label %{_IR_LABEL}, label %{_IR_LABEL}", line)
             if branch and branch[1] == comparison:
                 return branch[2 if rhs.startswith("icmp eq") else 3] not in regions[header]
         return False
@@ -2197,8 +2202,9 @@ def analyze_ir_function(
     if source_span is not None:
         allowed = _ir_symbols_in_source_span(ir_txt, *source_span)
         funcs_with_sig = [(symbol, sig, body) for symbol, sig, body in funcs_with_sig if symbol in allowed]
-    matches = _matching_symbols([f[0] for f in funcs_with_sig], target_fn, file_stem_hint=file_stem_hint)
-    names = demangle_symbols(matches)
+    candidates = [f[0] for f in funcs_with_sig]
+    names = demangle_symbols(candidates)
+    matches = _matching_symbols(candidates, target_fn, file_stem_hint=file_stem_hint, demangled=names)
     selection = {
         "requested": target_fn,
         "candidates": [{"symbol": raw, "demangled": names.get(raw, raw)} for raw in matches],
@@ -2208,9 +2214,8 @@ def analyze_ir_function(
         selection["source_span"] = [str(source_span[0]), *source_span[1:]]
     if not matches:
         mangled = [symbol for symbol, _, _ in funcs_with_sig if symbol.startswith(("_R", "__R"))]
-        demangled = demangle_symbols(mangled)
         selection["demangling_incomplete"] = any(
-            demangled.get(symbol, symbol) in (symbol, symbol.lstrip("_"))
+            names.get(symbol, symbol) in (symbol, symbol.lstrip("_"))
             for symbol in mangled
         )
     if len(matches) != 1:

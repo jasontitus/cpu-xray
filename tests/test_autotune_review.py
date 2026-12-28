@@ -1,6 +1,7 @@
 """Consumer regressions for isolated evaluation and guarded winner application."""
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 import io
+import json
 import os
 from pathlib import Path
 import stat
@@ -118,6 +119,59 @@ class TestIsolatedSweep(unittest.TestCase):
         self.assertEqual(result.variants[0].bug_category, "TIMEOUT")
         self.assertEqual(result.winning_label, "second")
         self.assertIn("TILE: usize = 2", result.winning_code)
+
+    def test_offline_confirmation_rebuilds_only_stronger_lower_bound_and_tracks_original(self):
+        self.chunk.assembled_prompt_chunk = self.original
+        reply = self.root / "reply.md"
+        reply.write_text(self.response)
+        vault = self.root / "vault.jsonl"
+        runs = []
+
+        def compare(base, candidate, **kwargs):
+            runs.append(candidate.read_text())
+            result = accepted_evidence()
+            point, floor = [(3, 1.01), (2, 1.4), (1.8, 1.2)][len(runs) - 1]
+            result.cycle_reduction_ratio = result.wall_speedup = point
+            result.hardware_gate.update(
+                cycles={"lower": 1.3, "ratio": point, "upper": 4},
+                wall={"lower": floor, "ratio": point, "upper": 4})
+            return diff_tester.DiffTestVerdict(ok=True, parity_passed=True, bug_category="NONE",
+                                              diagnostic_summary="verified", abba_result=result)
+
+        with patch.object(cli, "extract_optimization_chunk", return_value=self.chunk), \
+                patch.object(autotuner, "run_differential_micro_fuzz", side_effect=compare), \
+                patch.object(autotuner, "detect_local_cpu_id", return_value="amd_zen4"), \
+                redirect_stdout(io.StringIO()) as buf:
+            rc = cli.main(["autotune", str(self.source), "--function", "transform", "--robust",
+                           "--response", str(reply), "--baseline-file", str(self.source),
+                           "--cpus", "m2_max", "--apply-winner", "--emit-xray-trace", str(vault)])
+        self.assertEqual(rc, 0)
+        report = json.loads(buf.getvalue())
+        self.assertEqual(report["confirmation"]["selected_label"], "second")
+        self.assertEqual(report["screen"]["second"]["min_paired_lower_bound"], 1.3)
+        self.assertEqual(report["screen"]["default"]["min_paired_lower_bound"], 1.01)
+        self.assertEqual(len(runs), 3)
+        self.assertIn("TILE: usize = 2", runs[1])
+        self.assertEqual(runs[2], runs[1])
+        self.assertEqual(self.source.read_text(), runs[2])
+        saved = json.loads(vault.read_text())
+        self.assertEqual(saved["hardware_id"], "amd_zen4")
+        self.assertEqual(saved["baseline_code"], self.original)
+        self.assertEqual(saved["speedup_x"], 1.8)
+
+    def test_control_failure_is_distinct_from_a_wrong_answer(self):
+        timing = accepted_evidence()
+        timing.ok = False
+        timing.verdict = "CONTROL_FAILED"
+        timing.warnings = ["no counters"]
+        blocked = diff_tester.DiffTestVerdict(ok=False, parity_passed=True, bug_category="BENCHMARK_CONTROL_FAILED",
+                                            diagnostic_summary="no counters", abba_result=timing)
+        with patch.object(autotuner, "run_differential_micro_fuzz", return_value=blocked):
+            report = self.sweep(baseline_standalone_file=self.source, conservative=True)
+        self.assertFalse(report.winning_code)
+        self.assertTrue(report.screen["default"]["output_parity"])
+        self.assertIsNone(report.screen["default"]["min_paired_lower_bound"])
+        self.assertEqual(report.screen["default"]["warnings"], ["no counters"])
 
     def test_synthetic_timeout_does_not_block_project_tests(self):
         self.analyze.side_effect = subprocess.TimeoutExpired("rustc", 1)

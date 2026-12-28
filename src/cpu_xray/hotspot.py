@@ -140,6 +140,11 @@ def demangle_symbols(symbols: list[str]) -> dict[str, str]:
     if not symbols:
         return {}
     uniq = sorted(set(symbols))
+    # Plain C declarations pass through unchanged. Skip subprocess startup
+    # for these batches, preserving possible Rust names without the ABI
+    # underscore (R... and ZN...) and all decorated or mixed batches.
+    if all(re.fullmatch(r"(?!R|ZN)[a-zA-Z][a-zA-Z0-9_]*", name) for name in uniq):
+        return {name: name for name in uniq}
     # Mach-O prefixes external names with another underscore. Demanglers expect
     # the ABI spelling (_R / _Z), but callers still need the original symbol key.
     abi_symbols = [s[1:] if s.startswith(("__R", "__Z")) else s for s in uniq]

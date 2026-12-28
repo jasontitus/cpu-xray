@@ -24,7 +24,6 @@ import json
 import math
 import os
 from pathlib import Path
-import re
 import socket
 import subprocess
 import time
@@ -36,6 +35,9 @@ import urllib.request
 from .autotuner import (
     AutotuneSweepReport,
     build_llm_optimization_prompt,
+    confirm_autotune_winner,
+    conservative_score,
+    measurement_cpu_id,
     evaluate_and_sweep_llm_response,
     parse_llm_optimization_response,
     require_spliceable_chunk,
@@ -185,8 +187,8 @@ def query_chat_completion(
 
 
 def _code_fingerprint(code: str, tuning_specs: list[dict[str, Any]]) -> str:
-    norm_code = re.sub(r"\s+", " ", code).strip()
-    mat = json.dumps({"code": norm_code, "tuning": tuning_specs}, sort_keys=True, separators=(",", ":"))
+    # Whitespace inside literals, macro continuations and // comments is semantic.
+    mat = json.dumps({"code": code, "tuning": tuning_specs}, separators=(",", ":"))
     return hashlib.sha256(mat.encode("utf-8")).hexdigest()
 
 
@@ -211,6 +213,7 @@ def run_lazy_best_of_k_cpu_optimization(
     fixed_work: bool = False,
     abba_rounds: int = 6,
     check_unaligned: bool = True,
+    robust: bool = False,
     k: int = 4,
     turns: int = 2,
     mode: str = "best-of-k",
@@ -260,6 +263,28 @@ def run_lazy_best_of_k_cpu_optimization(
     turns_log: list[dict[str, Any]] = []
     best_report: AutotuneSweepReport | None = None
     best_speedup = 0.0
+    best_score = 0.0
+    evaluation = dict(
+        source_path=source_path,
+        function_name=function_name,
+        target_cpus=cpus,
+        family=family,
+        working_set_kb=working_set_kb,
+        baseline_standalone_file=baseline_standalone_file,
+        diff_abi=diff_abi,
+        output_capacity=output_capacity,
+        project_root=project_root,
+        test_cmd=test_cmd,
+        build_cmd=build_cmd,
+        baseline_bench_cmd=baseline_bench_cmd,
+        candidate_bench_cmd=candidate_bench_cmd,
+        abba_rounds=abba_rounds,
+        fixed_work=fixed_work,
+        expected_source=(Path(chunk.file_path).resolve(), original_bytes),
+        check_unaligned=check_unaligned,
+    )
+    if robust:
+        evaluation["conservative"] = True
     repair_seed: dict[str, Any] | None = None
     llm_calls = 0
 
@@ -325,30 +350,18 @@ def run_lazy_best_of_k_cpu_optimization(
                 continue
             seen_fps.add(fp)
 
-            rep = eff_eval(
-                reply_txt,
-                source_path=source_path,
-                function_name=function_name,
-                target_cpus=cpus,
-                family=family,
-                working_set_kb=working_set_kb,
-                baseline_standalone_file=baseline_standalone_file,
-                diff_abi=diff_abi,
-                output_capacity=output_capacity,
-                project_root=project_root,
-                test_cmd=test_cmd,
-                build_cmd=build_cmd,
-                baseline_bench_cmd=baseline_bench_cmd,
-                candidate_bench_cmd=candidate_bench_cmd,
-                abba_rounds=abba_rounds,
-                fixed_work=fixed_work,
-                expected_source=(Path(chunk.file_path).resolve(), original_bytes),
-                check_unaligned=check_unaligned,
-            )
+            rep = eff_eval(reply_txt, **evaluation)
             accepted = accepts_autotune_winner(rep.abba_result, parity_passed=rep.parity_passed)
             cyc_sp = float(rep.abba_result.cycle_reduction_ratio) if (rep.abba_result and rep.abba_result.cycle_reduction_ratio) else 0.0
             wall_sp = float(rep.abba_result.wall_speedup) if (rep.abba_result and rep.abba_result.wall_speedup) else 0.0
             eff_sp = cyc_sp if cyc_sp > 0 else wall_sp
+
+            score = eff_sp
+            if robust:
+                score = conservative_score(rep.abba_result) if accepted else 0.0
+                accepted = accepted and rep.ok and bool(rep.winning_code) and score > 1
+                row["min_paired_lower_bound"] = score or None
+                row["screen"] = rep.screen
 
             row.update({
                 "status": "accepted" if accepted else ("parity_passed_unaccepted" if rep.parity_passed else "rejected"),
@@ -367,7 +380,8 @@ def run_lazy_best_of_k_cpu_optimization(
                 "eff_sp": eff_sp,
             })
 
-            if accepted and eff_sp > best_speedup:
+            if accepted and score > best_score:
+                best_score = score
                 best_report = rep
                 best_speedup = eff_sp
                 if mode == "lazy-pass":
@@ -387,6 +401,12 @@ def run_lazy_best_of_k_cpu_optimization(
                 "raw_reply": chosen["raw_reply"],
                 "turn2_prompt": chosen["report"].turn2_prompt,
             }
+
+    confirmation = None
+    if robust and best_report is not None:
+        best_report, confirmation = confirm_autotune_winner(best_report, eff_eval, evaluation, chunk.language)
+        if best_report:
+            best_speedup = best_report.abba_result.cycle_reduction_ratio
 
     applied_to: str | None = None
     if apply_winner and best_report is not None and best_report.winning_code:
@@ -414,16 +434,18 @@ def run_lazy_best_of_k_cpu_optimization(
             bit_exact=True,
             contended=False,
             split=trace_split,
-            hardware_id=cpus[0],
+            hardware_id=measurement_cpu_id(),
             source_path=str(chunk.file_path),
             function_name=chunk.target_function,
-            forensics={"winning_label": best_report.winning_label, "cpus": cpus},
+            forensics={"winning_label": confirmation["selected_label"] if confirmation else best_report.winning_label,
+                       "cpus": cpus, **({"confirmation": confirmation} if confirmation else {})},
             repair_trajectory=[{"turns_executed": len(turns_log)}],
             metadata={"model": model, "k": k, "mode": mode, "llm_calls": llm_calls},
         )
 
     return {
         "ok": best_report is not None,
+        **({"confirmation": confirmation, "selection": "min_paired_lower_bound"} if robust else {}),
         "model": model,
         "source": str(source_path),
         "function": function_name,

@@ -60,6 +60,7 @@ Use this when the user names a command to speed up (`zstd -19 x.txt -o x.txt.zst
 
 ## Autonomous Best-of-`k` LLM Optimization & Split-Quarantined IR Vault
 
+- For a conservative native selection, add `--robust` to `optimize` or offline `autotune`. It ranks accepted variants using the weaker of paired cycle and wall lower bounds and repeats the exact winner on the same workload before applying it or exporting a training trace. Keep a separate held-out test for generalization.
 - Run two-stage lazy best-of-`k` (`T = 0.0 -> 0.35 -> 0.55 -> 0.80`) + Turn-2 counterexample/PMU repair against any OpenAI-compatible server (`Sushi`, `mlx-serve`, `vLLM`), with automatic sub-16B unaligned + prime/SIMD-tail canaries and optional split-quarantined IR vault logging (`--emit-xray-trace`):
   ```bash
   ./scripts/cpu-xray optimize path/to/file.rs --function hot_fn --baseline-file path/to/base.rs \

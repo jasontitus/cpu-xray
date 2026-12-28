@@ -15,6 +15,8 @@ from .autopilot import confirm_session, hunt_command, iterate_session, session_s
 from .pr_dossier import export_pr_dossier
 from .autotuner import (
     build_llm_optimization_prompt,
+    confirm_autotune_winner,
+    measurement_cpu_id,
     evaluate_and_sweep_llm_response,
     require_spliceable_chunk,
     splice_candidate_into_file_text,
@@ -722,6 +724,8 @@ def cmd_prompt(args: argparse.Namespace) -> int:
 
 
 def cmd_autotune(args: argparse.Namespace) -> int:
+    if args.robust and args.rounds < 5:
+        raise ValueError("--robust requires at least 5 controlled rounds")
     if args.apply_winner and args.rounds < 5:
         raise ValueError("--apply-winner requires at least 5 controlled rounds")
     raw_resp = sys.stdin.read() if args.response == "-" else Path(args.response).read_text(encoding="utf-8")
@@ -734,8 +738,7 @@ def cmd_autotune(args: argparse.Namespace) -> int:
         apply_chunk = extract_optimization_chunk(chunk_root, args.function, cpu=cpus[0])
         require_spliceable_chunk(apply_chunk)
         original = Path(apply_chunk.file_path).read_bytes()
-    report = evaluate_and_sweep_llm_response(
-        raw_resp,
+    evaluation = dict(
         source_path=args.source,
         function_name=args.function,
         target_cpus=cpus,
@@ -756,8 +759,34 @@ def cmd_autotune(args: argparse.Namespace) -> int:
         check_unaligned=not getattr(args, "no_check_unaligned", False),
     )
 
+    if args.robust:
+        evaluation["conservative"] = True
+    report = evaluate_and_sweep_llm_response(raw_resp, **evaluation)
+    confirmation = None
+    screen = None
+    if args.robust:
+        screen = report
+        confirmed, confirmation = confirm_autotune_winner(screen, evaluate_and_sweep_llm_response, evaluation)
+        if confirmed is None:
+            out = screen.to_dict()
+            out.update(ok=False, winning_code="", winning_label=None, applied_to_file=None,
+                       confirmation=confirmation, selection="min_paired_lower_bound")
+            if confirmation:
+                out["turn2_prompt"] = "Confirmation failed. No verified winner."
+                out["screen_abba_result"] = out.pop("abba_result")
+                out["abba_result"] = None
+            print(json.dumps(out, indent=2))
+            return 2
+        report = confirmed
+
     applied_to: str | None = None
     accepted = accepts_autotune_winner(report.abba_result, parity_passed=report.parity_passed)
+    # Read the baseline before --apply-winner can replace it.
+    ch_v = None
+    if getattr(args, "emit_xray_trace", None) and accepted and report.winning_code:
+        src_r = Path(args.source).resolve()
+        c_root = src_r.parent if src_r.is_file() and src_r.suffix == ".rs" else src_r
+        ch_v = apply_chunk or extract_optimization_chunk(c_root, args.function, cpu=cpus[0])
     if args.apply_winner and accepted and report.winning_code:
         replacement = splice_candidate_into_file_text(
             original.decode("utf-8"), apply_chunk.start_line, apply_chunk.end_line, report.winning_code,
@@ -770,11 +799,11 @@ def cmd_autotune(args: argparse.Namespace) -> int:
 
     out = report.to_dict()
     out["applied_to_file"] = applied_to
-    if getattr(args, "emit_xray_trace", None) and accepted and report.winning_code:
+    if confirmation:
+        out.update(confirmation=confirmation, selection="min_paired_lower_bound",
+                   screen=screen.screen)
+    if ch_v is not None:
         from .ir_vault import append_ir_vault_record
-        src_r = Path(args.source).resolve()
-        c_root = src_r.parent if src_r.is_file() and src_r.suffix == ".rs" else src_r
-        ch_v = extract_optimization_chunk(c_root, args.function, cpu=cpus[0])
         sp_v = float(report.abba_result.cycle_reduction_ratio or report.abba_result.wall_speedup) if report.abba_result else 1.0
         out["ir_vault"] = append_ir_vault_record(
             args.emit_xray_trace,
@@ -786,7 +815,8 @@ def cmd_autotune(args: argparse.Namespace) -> int:
             parity_passed=True,
             bit_exact=True,
             split=getattr(args, "trace_split", "unspecified_quarantine"),
-            hardware_id=resolve_cpu_profile(cpus[0]).cpu_id,
+            hardware_id=measurement_cpu_id(),
+            forensics={"cpus": cpus, **({"confirmation": confirmation} if confirmation else {})},
             source_path=str(ch_v.file_path),
             function_name=ch_v.target_function,
         )
@@ -1052,6 +1082,7 @@ def cmd_optimize(args: argparse.Namespace) -> int:
         k=args.k,
         turns=args.turns,
         mode=args.mode,
+        robust=args.robust,
         concurrency=args.concurrency,
         max_tokens=args.max_tokens,
         reasoning_budget_tokens=args.reasoning_budget_tokens,
@@ -1378,7 +1409,9 @@ def build_parser() -> argparse.ArgumentParser:
     ppr.set_defaults(func=cmd_prompt)
 
     pat = sub.add_parser("autotune", help="Parse LLM response (`rust`/`c` + `tuning` JSON), compile-gate, verify parity, and ABBA-sweep")
+    robust_help = "Rank accepted variants by paired cycle and wall lower bounds, then retest the exact winner before application or trace export"
     pat.add_argument("source", help="Source file or crate directory")
+    pat.add_argument("--robust", action="store_true", help=robust_help)
     pat.add_argument("--function", required=True, help="Target function name")
     pat.add_argument("--response", required=True, help="Path to file containing LLM markdown response (or `-` for stdin)")
     pat.add_argument("--cpus", type=_cpu_list, default="m2_max,intel_kabylake", help="Comma-separated target CPU IDs")
@@ -1584,6 +1617,7 @@ def build_parser() -> argparse.ArgumentParser:
     popt = sub.add_parser("optimize", help="Backend-agnostic Two-Stage Lazy Best-of-k + Counterexample/PMU Repair optimizer over any OpenAI-compatible endpoint")
     popt.add_argument("source", help="Source file or crate directory")
     popt.add_argument("--function", required=True, help="Target function name or `file.rs:line`")
+    popt.add_argument("--robust", action="store_true", help=robust_help)
     popt.add_argument("--model", required=True, help="Served model ID on the OpenAI-compatible endpoint")
     popt.add_argument("--api-base", default="", help="OpenAI-compatible base URL (e.g. http://127.0.0.1:11434/v1)")
     popt.add_argument("--api-key-env", default="", help="Environment variable holding API key")
