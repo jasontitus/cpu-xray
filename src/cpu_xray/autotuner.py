@@ -384,6 +384,27 @@ def _render_rust_cfg_dispatch(best_by_cpu: dict[str, VariantEvaluation]) -> str:
     return "\n".join(lines)
 
 
+def counter_feedback(result: ABBAResult | None) -> dict[str, Any]:
+    """Diagnostic for the next optimization turn, separate from winner acceptance."""
+    if not (result and result.ok and result.fixed_work and result.pmu_ok and result.quiet_for_timing
+            and result.residency_known and result.min_pcore_share is not None
+            and 0.9 <= result.min_pcore_share <= 1):
+        return {}
+    ratio = result.instruction_ratio_cand_over_base
+    if not all(type(v) in (int, float) and math.isfinite(v) and v > 0
+               for v in (ratio, result.baseline_ipc, result.candidate_ipc, result.cycle_reduction_ratio)):
+        return {}
+    data = {"instruction_ratio_cand_over_base": ratio, "baseline_ipc": result.baseline_ipc,
+            "candidate_ipc": result.candidate_ipc}
+    if ratio < 0.95 and result.cycle_reduction_ratio <= 1 and result.candidate_ipc < result.baseline_ipc:
+        data["next_experiment"] = ("Instruction count fell but IPC also fell. Check dependencies and memory "
+                                   "access order, then test independent accumulators or a smaller working set.")
+    elif ratio > 1.05 and result.cycle_reduction_ratio <= 1:
+        data["next_experiment"] = ("The candidate retired more instructions. Check packing overhead, scalar "
+                                   "tails and redundant passes before increasing the unroll factor.")
+    return data
+
+
 def conservative_score(result: ABBAResult) -> float:
     """Rank already accepted candidates by the weaker paired lower bound.
 
@@ -792,6 +813,7 @@ def evaluate_and_sweep_llm_response(
                 "verdict": timing.verdict if timing else None,
                 "min_paired_lower_bound": scores.get(ev.label) or None,
                 "warnings": timing.warnings if timing else [],
+                "counters": counter_feedback(timing) if diff and diff.parity_passed else {},
             }
     else:
         winner = max(accepted, key=lambda ev: measurements[ev.label].cycle_reduction_ratio, default=None)
@@ -814,6 +836,8 @@ def evaluate_and_sweep_llm_response(
         if timing:
             lines.append(f"Wall {timing.wall_speedup:.4f}x, cycles {timing.cycle_reduction_ratio:.4f}x. "
                          f"Paired gate: {timing.hardware_gate or 'screen only'}")
+        if conservative and screen[ev.label]["counters"]:
+            lines.append("Fixed-work counter diagnostics " + json.dumps(screen[ev.label]["counters"], sort_keys=True))
         lines.append("Synthetic static evidence: " + json.dumps(ev.per_cpu_cost, sort_keys=True))
     return AutotuneSweepReport(
         ok=True, function_name=target_fn, parsed_variants_count=len(evals), compiling_variants_count=len(compiling),

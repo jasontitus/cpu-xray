@@ -76,6 +76,17 @@ class RobustTests(unittest.TestCase):
         for value in (float("nan"), 0.9, None, 4):
             self.assertEqual(conservative_score(candidate("A", 2, value, 1.05).abba_result), 0)
 
+    def test_diagnostics_need_quiet_fixed_work_counters(self):
+        from cpu_xray.autotuner import counter_feedback
+        abba = candidate("B", 1.8, 1.3, 1.4).abba_result
+        abba.cycle_reduction_ratio = 0.95
+        abba.candidate_ipc = 1.0
+        self.assertIn("independent accumulators", counter_feedback(abba)["next_experiment"])
+        abba.instruction_ratio_cand_over_base = 1.2
+        self.assertIn("packing overhead", counter_feedback(abba)["next_experiment"])
+        abba.pmu_ok = False
+        self.assertEqual(counter_feedback(abba), {})
+
     def test_semantic_whitespace_survives_duplicate_filter(self):
         for a, b in [('puts("a b");', 'puts("a  b");'), ("// x\nf();", "// x f();")]:
             self.assertNotEqual(opt._code_fingerprint(a, []), opt._code_fingerprint(b, []))

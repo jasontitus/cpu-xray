@@ -1152,6 +1152,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="cmd", required=True)
     from .esp32 import register as register_esp32
     register_esp32(sub)
+    from .search import register as register_search
+    register_search(sub)
 
     pdoc = sub.add_parser("doctor", help="Report which tools and measurement evidence this host supports")
     pdoc.add_argument("--json", action="store_true", help="Emit JSON")

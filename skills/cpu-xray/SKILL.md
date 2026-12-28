@@ -8,6 +8,15 @@ description: >-
   L1/L2 cache misses or branch mispredictions, or benchmark candidate CPU optimizations.
 ---
 
+## Bounded native kernel search
+
+Use `cpu-xray search s16 --out trial` or `cpu-xray search q4 --out trial` for
+single-thread native dot products. Use `--init DIR` for a custom C recipe,
+`--max-text-bytes` and `--max-scratch-bytes` for deployment constraints,
+and `--emulate neoverse_v2,intel_haswell` for separate guest instruction counts.
+Review `cpu-xray search trial --report`. Treat high-steal timing as provisional.
+Use the release workflow below before claiming a workload gain.
+
 ## ESP32 project workflow
 
 For the packaged ESP32 kernel experiments, use `cpu-xray esp32 check lab --sweep`

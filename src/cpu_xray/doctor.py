@@ -121,6 +121,8 @@ def diagnose() -> dict[str, Any]:
         "rust_demangler": _first("rustfilt", "llvm-cxxfilt"),
         "valgrind": _which("valgrind"),
     }
+    search_tools = ("clang", "llvm-size", "llvm-nm")
+    search_missing = [tool for tool in search_tools if not _which(tool)]
     perf_info: dict[str, Any] = {}
     apple_info: dict[str, Any] = {"available": False}
     unified_contention: dict[str, Any] = {"applicable": False, "contended": False}
@@ -177,6 +179,14 @@ def diagnose() -> dict[str, Any]:
         ),
         "loop_simulation": "llvm-mca" if tools["llvm_mca"] else "unavailable (install llvm)",
     }
+    if system in ("Darwin", "Linux") and machine.lower() in ("arm64", "aarch64", "x86_64", "amd64"):
+        capabilities["kernel_search"] = (
+            "missing " + ", ".join(search_missing) if search_missing else
+            "local CPU and wall clocks with optional counters (requires Clang sanitizers)"
+        )
+        guests = [isa for isa in ("x86_64", "aarch64") if _which("qemu-" + isa)]
+        if not search_missing and guests and _which("ld.lld"):
+            capabilities["kernel_emulation"] = "guest instruction counts for " + ", ".join(guests)
     if apple_info.get("available"):
         exts = ", ".join(apple_info.get("active_simd_extensions") or []) or "NEON"
         capabilities["apple_silicon_isa"] = f"{exts} (has_sme2={apple_info['has_sme2']})"

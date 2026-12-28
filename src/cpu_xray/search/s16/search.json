@@ -1,0 +1,13 @@
+{
+  "name": "s16",
+  "bytes_per_element": [2, 2],
+  "alignment": 2,
+  "multiple": 1,
+  "parameters": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+  "train": [256, 1024, 8192],
+  "holdout": [257, 4093, 65537],
+  "groups": [
+    {"id":"modular", "axes":{"STRATEGY":[0,1], "UNROLL":[1,2,4]}},
+    {"id":"vector", "axes":{"STRATEGY":[2], "UNROLL":[1,2,4]}}
+  ]
+}

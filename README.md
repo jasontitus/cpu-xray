@@ -42,6 +42,22 @@ curl -fsSL https://raw.githubusercontent.com/jasontitus/cpu-xray/main/install.sh
 
 ---
 
+## Native kernel search
+
+Compare algorithm, layout, SIMD and unrolling choices from a small C recipe.
+The search enforces code and scratch budgets, screens on this host and checks
+the selected binary again on held-out lengths. Try the bundled examples.
+
+```sh
+cpu-xray search s16 --out trial
+cpu-xray search q4 --max-text-bytes 768 --max-scratch-bytes 0 --out packed
+cpu-xray search trial --report
+```
+
+[Recipes, evidence and optional QEMU user-mode targets](benchmarks/search/README.md)
+explain how to adapt the examples. The region timing uses wall and thread CPU
+clocks plus available counters. It never promotes changes or writes to a vault.
+
 ## Choosing and confirming optimizations
 
 For native Rust/C/C++ on x86-64 and Arm, add `--robust` to an existing
@@ -59,6 +75,9 @@ The `confirmation` object records the screen score, code digest and fresh
 hardware gate. The reported speedup comes from the repeat. A failed repeat
 leaves no winner. This reduces selection bias on the supplied workload.
 Use held-out workloads and the real release build to check generalization.
+When reliable fixed-work hardware data are available, the repair prompt
+includes the instruction ratio and IPC change. It suggests follow-up tests
+when a variant retired fewer instructions but lost throughput, or added work.
 The robust `screen` table reports each variant's output parity separately
 from timing warnings and the score used to rank it. For `autotune --robust`,
 exit status 2 means no confirmed winner. A passing output check by itself
