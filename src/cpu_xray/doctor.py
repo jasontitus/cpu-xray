@@ -12,6 +12,7 @@ from pathlib import Path
 import platform
 import shutil
 import subprocess
+import tempfile
 from typing import Any
 
 from .install_hints import install_command
@@ -91,6 +92,21 @@ def _probe_runner() -> dict[str, Any]:
     }
 
 
+def _probe_perf_recording() -> bool:
+    """Check recording permissions with the same event and call graph as discovery."""
+    from .linux_perf import is_perf_data, record_command
+
+    try:
+        with tempfile.TemporaryDirectory() as directory:
+            data = Path(directory) / "probe.data"
+            _, warnings = record_command(["true"], data)
+            failed = any(w.startswith(("PERF_RECORD_EXIT", "PERF_RECORD_KILLED", "CAPTURE_TIME_LIMIT"))
+                         for w in warnings)
+            return not failed and is_perf_data(data)
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        return False
+
+
 def _valgrind_tools(valgrind: str | None) -> dict[str, bool]:
     if not valgrind:
         return {"cachegrind": False, "dhat": False}
@@ -130,6 +146,8 @@ def diagnose() -> dict[str, Any]:
         from .linux_perf import find_perf
 
         perf_info = {"perf": find_perf(), "perf_event_paranoid": _read_int("/proc/sys/kernel/perf_event_paranoid")}
+        if perf_info["perf"]:
+            perf_info["perf_record"] = _probe_perf_recording()
     elif system == "Darwin":
         tools["sample"] = "/usr/bin/sample" if Path("/usr/bin/sample").exists() else None
         tools["xcrun"] = _which("xcrun")
@@ -145,7 +163,7 @@ def diagnose() -> dict[str, Any]:
     hardware = runner.get("ok") and runner.get("hardware_counters") and runner.get("core_residency_known")
     cpu_time = runner.get("ok") and runner.get("task_clock")
     if system == "Linux":
-        sampler = "perf" if perf_info.get("perf") else None
+        sampler = "perf" if perf_info.get("perf_record") else None
     elif system == "Darwin":
         if apple_info.get("xctrace") and tools.get("sample"):
             sampler = "sample + xctrace (Time Profiler / DWARF instructions)"
@@ -160,6 +178,7 @@ def diagnose() -> dict[str, Any]:
         "hotspot_discovery": (
             f"time sampling with {sampler}" if sampler
             else "instruction counts (Cachegrind fallback)" if vg["cachegrind"]
+            else "unavailable (perf recording failed)" if perf_info.get("perf")
             else "unavailable: install perf (Linux) or Xcode Command Line Tools (macOS)"
         ),
         "acceptance_evidence": (
@@ -195,6 +214,8 @@ def diagnose() -> dict[str, Any]:
     if system == "Linux" and not perf_info.get("perf"):
         advice.append(f"Install perf ({install_command('perf')}) for time-sampled hotspots, "
                       "or set CPU_XRAY_PERF to a working binary.")
+    elif perf_info.get("perf_record") is False:
+        advice.append("The perf recording probe failed. Check event permissions and VM support for sampling.")
     paranoid = perf_info.get("perf_event_paranoid")
     if system == "Linux" and isinstance(paranoid, int) and paranoid > 2:
         advice.append(f"perf_event_paranoid={paranoid} blocks unprivileged counters; 2 or lower is needed "

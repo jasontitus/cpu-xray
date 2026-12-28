@@ -39,6 +39,38 @@ PERF_SCRIPT = f"""\
 """
 
 
+class DoctorPerfTests(unittest.TestCase):
+    def test_record_probe_needs_valid_output_and_clean_exit(self):
+        from cpu_xray.doctor import _probe_perf_recording
+
+        for content, warnings, expected in (
+            (linux_perf.PERF_DATA_MAGIC, ["SHORT_WORKLOAD: true exited"], True),
+            (linux_perf.PERF_DATA_MAGIC, ["PERF_RECORD_EXIT: permission denied"], False),
+            (b"", [], False),
+        ):
+            def record(argv, data):
+                self.assertEqual(argv, ["true"])
+                data.write_bytes(content)
+                return {}, warnings
+            with patch.object(linux_perf, "record_command", side_effect=record):
+                self.assertEqual(_probe_perf_recording(), expected)
+        with patch.object(linux_perf, "record_command", side_effect=PermissionError):
+            self.assertFalse(_probe_perf_recording())
+
+    def test_installed_perf_may_be_blocked_even_with_a_compiler(self):
+        from cpu_xray import doctor
+
+        with patch.object(platform, "system", return_value="Linux"), \
+                patch.object(linux_perf, "find_perf", return_value="/usr/bin/perf"), \
+                patch.object(doctor, "_probe_runner", return_value={"ok": True}), \
+                patch.object(doctor, "_valgrind_tools", return_value={"cachegrind": True, "dhat": True}):
+            for works, label in ((False, "Cachegrind fallback"), (True, "time sampling with perf")):
+                with patch.object(doctor, "_probe_perf_recording", return_value=works):
+                    report = doctor.diagnose()
+                    self.assertEqual(report["tools"]["perf_record"], works)
+                    self.assertIn(label, report["capabilities"]["hotspot_discovery"])
+
+
 class PerfScriptParsingTests(unittest.TestCase):
     def test_samples_frames_and_mappings(self):
         samples, mappings = linux_perf.parse_perf_script(PERF_SCRIPT)
