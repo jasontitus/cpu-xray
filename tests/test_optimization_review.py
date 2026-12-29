@@ -272,6 +272,10 @@ out:
             self.assertEqual(of(*product), sum_of(i_w=1))
         self.assertEqual(of("%v = and i64 %i, 255"), sum_of(v=1))
         self.assertEqual(of("%v = trunc i64 %i to i8"), sum_of(v=1))
+        self.assertEqual(of("%s = tail call range(i64 1, 17) i64 @llvm.vscale.i64()", "%v = shl nuw i64 %s, 2"),
+                         sum_of(4))
+        self.assertEqual(of("%s = tail call <vscale x 2 x i64> @llvm.stepvector.nxv2i64()",
+                            "%v = shl <vscale x 2 x i64> %s, splat (i64 12)"), sum_of(lane=4096))
         powers = ["%0 = mul i64 %p, %q"] + [f"%{n + 1} = mul i64 %{n}, %{n}" for n in range(30)]
         self.assertIsNotNone(of(*powers, value="%30"))  # no explosion
 
@@ -509,6 +513,74 @@ out:
   ret float 0.0
 }"""
         self.assertEqual(analyze_ir_function(ir, "f")["record_steps"], [1024])
+        # Scalable SVE row loops stay quiet; scalable gathers and byte-GEP `r += r->skip` behave like fixed IR.
+        self.assertFalse(analyze_ir_function("""define void @f(ptr %a, i64 %n) {
+entry:
+  %vs = tail call i64 @llvm.vscale.i64()
+  %step = shl nuw nsw i64 %vs, 2
+  br label %outer
+outer:
+  %i = phi i64 [ 0, %entry ], [ %i1, %next ]
+  %row = getelementptr [2048 x i8], ptr %a, i64 %i
+  br label %inner
+inner:
+  %j = phi i64 [ 0, %outer ], [ %j1, %inner ]
+  %p = getelementptr [8 x i8], ptr %row, i64 %j
+  %v = load <vscale x 2 x double>, ptr %p, align 8
+  %j1 = add nuw i64 %j, %step
+  %c = icmp eq i64 %j1, %n
+  br i1 %c, label %next, label %inner
+next:
+  %i1 = add nuw nsw i64 %i, 1
+  %d = icmp eq i64 %i1, %n
+  br i1 %d, label %out, label %outer
+out:
+  ret void
+}""", "f")["runtime_row_step"])
+        self.assertEqual(analyze_ir_function("""define double @f(ptr %m, i64 %n) {
+entry:
+  %vs = tail call i64 @llvm.vscale.i64()
+  %w = shl nuw nsw i64 %vs, 1
+  %ins = insertelement <vscale x 2 x i64> poison, i64 %w, i64 0
+  %splat = shufflevector <vscale x 2 x i64> %ins, <vscale x 2 x i64> poison, <vscale x 2 x i32> zeroinitializer
+  %sv = tail call <vscale x 2 x i64> @llvm.stepvector.nxv2i64()
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i1, %loop ]
+  %vec = phi <vscale x 2 x i64> [ %sv, %entry ], [ %vec1, %loop ]
+  %off = shl nsw <vscale x 2 x i64> %vec, splat (i64 12)
+  %ptrs = getelementptr inbounds i8, ptr %m, <vscale x 2 x i64> %off
+  %g = tail call <vscale x 2 x double> @llvm.masked.gather.nxv2f64.nxv2p0(<vscale x 2 x ptr> align 8 %ptrs, <vscale x 2 x i1> splat (i1 true), <vscale x 2 x double> poison)
+  %i1 = add nuw i64 %i, %w
+  %vec1 = add nuw <vscale x 2 x i64> %vec, %splat
+  %done = icmp eq i64 %i1, %n
+  br i1 %done, label %out, label %loop
+out:
+  ret double 0.0
+}""", "f")["record_steps"], [4096])
+        self.assertFalse(analyze_ir_function("""define double @f(ptr %m, ptr %e, i64 %w) {
+entry:
+  br label %outer
+outer:
+  %j = phi i64 [ 0, %entry ], [ %j1, %next ]
+  br label %inner
+inner:
+  %r = phi ptr [ %m, %outer ], [ %r1, %inner ]
+  %row = load ptr, ptr %r, align 8
+  %p = getelementptr inbounds [8 x i8], ptr %row, i64 %j
+  %v = load double, ptr %p, align 8
+  %sf = getelementptr inbounds i8, ptr %r, i64 8
+  %skip = load i64, ptr %sf, align 8
+  %r1 = getelementptr inbounds [16 x i8], ptr %r, i64 %skip
+  %c = icmp eq ptr %r1, %e
+  br i1 %c, label %next, label %inner
+next:
+  %j1 = add nuw nsw i64 %j, 1
+  %d = icmp eq i64 %j1, %w
+  br i1 %d, label %out, label %outer
+out:
+  ret double 0.0
+}""", "f")["row_pointer_step"])
         # The same walk, but an outer loop picks the column where the pointer starts.
         for name, march in itertools.product(("long", "double", "int"), MARCHES):
             with self.subTest("pointer down each column", type=name, march=march):

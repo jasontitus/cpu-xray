@@ -23,10 +23,13 @@ The corpus runner reports `advice_hit_rate` separately from speedup acceptance.
 A hit requires the expected top hotspot, regime and first recommendation.
 A dossier checks advice in isolation. It cannot establish a measured speedup.
 
-The classifier now considers address strides, calls, repeated work and inner
-loops. Process IPC and peak RSS give context. Neither identifies the cache
-footprint of a specific loop. Unknown working sets stay unknown. A loop with
-calls can yield useful advice even when LLVM MCA cannot rank it reliably.
+The classifier now considers address strides (fixed widths, loop-invariant
+run-time row widths, and row-pointer arrays across fixed SIMD, scalable SVE
+`@llvm.vscale`/`@llvm.stepvector` loops, and byte-array struct GEPs), calls,
+repeated work and inner loops. Process IPC and peak RSS give context. Neither
+identifies the cache footprint of a specific loop. Unknown working sets stay
+unknown. A loop with calls can yield useful advice even when LLVM MCA cannot
+rank it reliably.
 
 ## What counts as a win?
 

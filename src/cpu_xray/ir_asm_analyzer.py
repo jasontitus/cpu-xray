@@ -1794,7 +1794,9 @@ _RECORD = re.compile(rf"getelementptr (?:(?:inbounds|nuw|nusw) )*%(?:\"[^\"]*\"|
 _SPLAT = re.compile(r"shufflevector <[^<>]*> (%[\w.$]+), <[^<>]*> \w+, <[^<>]*> zeroinitializer")
 _INSERT = re.compile(rf"insertelement <[^<>]*> (?:poison|undef), \w+ {_VALUE}, i\d+ 0(?:, !|$)")
 _LOAD = re.compile(rf"load (?:atomic )?(?:volatile )?{_IR_TYPE}, ptr {_VALUE}")
-_GATHER = re.compile(rf"(?:tail )?call (?:\w+ )*<\d+ x (\w+)> @llvm\.masked\.gather[\w.]*\({_PTR_TYPE}(?: align \d+)? {_VALUE}")
+_GATHER = re.compile(rf"(?:tail )?call (?:\w+ )*<(?:vscale x )?\d+ x (\w+)> @llvm\.masked\.gather[\w.]*\({_PTR_TYPE}(?: align \d+)? {_VALUE}")
+_VSCALE = re.compile(r"(?:tail )?call [^@]*@llvm\.vscale\.i\d+\(\)(?:, !|$)")
+_STEPVECTOR = re.compile(r"(?:tail )?call [^@]*@llvm\.(?:experimental\.)?stepvector\.[\w.]+\(\)(?:, !|$)")
 _CALL = re.compile(r"(?:%\S+ = )?(?:(?:tail|musttail|notail) )?(?:call|invoke) (?!.*@llvm\.(?:prefetch|assume)\b)")
 _POINTER_ARGUMENT = re.compile(r"[(,] ?ptr (?:[^,()]|\([^()]*\))*?(%[\w.$]+)")
 _INCOMING = re.compile(rf"\[ {_VALUE}, %{_IR_LABEL} \]")
@@ -1899,6 +1901,10 @@ class _Addresses:
                 inner = re.match(r"\[\d+ x (.*)\]$", unit)
                 unit = inner[1] if inner else ""
             return address
+        if _VSCALE.match(text):  # matches `_type_bytes` (`vscale = 1`), keeping SVE vector steps out of `striders`
+            return _Address(offset=1)
+        if _STEPVECTOR.match(text):
+            return _Address((((_LANE,), 1),))
         splat = _SPLAT.match(text)
         if splat:
             insert = _INSERT.match(self.ssa.get(splat[1], ""))
@@ -1948,8 +1954,8 @@ def _load_patterns(block_insns, loops, header_phis) -> dict[str, Any]:
                 strides = {frozenset(t for t in v.terms if t != ((var,), 1)) if v and ((var,), 1) in v.terms else None
                            for v, again in values if again}
                 stride = strides.pop() if len(strides) == 1 else None
-                # Not backwards: a shell sort's `j -= gap` has no other order.
-                if stride and all(count > 0 for _, count in stride):
+                # Not backwards (`j -= gap` in shell sort) and not loaded inside the loop (`r += r->skip`).
+                if stride and all(count > 0 and home.get(v) not in nodes for vs, count in stride for v in vs):
                     striders[var] = header, {v for vs, _ in stride for v in vs}
                 continue
             if not rhs.startswith("ptr "):
@@ -2080,7 +2086,7 @@ def _load_patterns(block_insns, loops, header_phis) -> dict[str, Any]:
             elements[name] = abs(item), starts, loop, address.terms[0][0][0]
 
         moving = [(moves(values, header), values, count) for values, count in address.terms if moves(values, header)]
-        lanes = re.match(r"<(\d+) x", match[1])
+        lanes = re.match(r"<(?:vscale x )?(\d+) x", match[1])
         size = _type_bytes(match[1]), int(lanes[1]) if lanes else 0
         row = row_pointer(address.terms)
         if row and [vs for vs, _, _ in moving] == [[row]] and next_row(row, header):
